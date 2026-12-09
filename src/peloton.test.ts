@@ -22,16 +22,32 @@ function makeStraightRoute(lengthKm = 15): ReturnType<typeof buildRoute> {
 }
 
 describe('double paceline & multi-group simulation', () => {
-  it('rotates riders smoothly through advancing and dropping columns', () => {
+  it('rotates riders smoothly through advancing and dropping columns without overlapping at turnarounds', () => {
     const startFast = doublePacelineSlot(0, 10, -1);
-    const front = doublePacelineSlot(4.5, 10, -1);
+    const frontApex = doublePacelineSlot(4.375, 10, -1);
     const dropping = doublePacelineSlot(6, 10, -1);
+    const tailApex = doublePacelineSlot(9.375, 10, -1);
 
     expect(startFast.isAdvancing).toBe(true);
     expect(startFast.lateral).toBeLessThan(0);
-    expect(front.ds).toBeCloseTo(0, 3);
+    // Front turnaround pulls ahead (> 0.6 m) before peeling across; tail drops behind
+    expect(frontApex.ds).toBeGreaterThan(0.6);
+    expect(tailApex.ds).toBeLessThan(startFast.ds - 0.6);
     expect(dropping.isAdvancing).toBe(false);
     expect(dropping.lateral).toBeGreaterThan(0);
+
+    // Check pairwise 2D clearance across a full rotation (no rider overlaps another)
+    let minDist = Infinity;
+    for (let phase = 0; phase < 10; phase += 0.25) {
+      const slots = Array.from({ length: 10 }, (_, i) => doublePacelineSlot(i + phase, 10, -1));
+      for (let i = 0; i < slots.length; i++) {
+        for (let j = i + 1; j < slots.length; j++) {
+          const d = Math.hypot(slots[i].ds - slots[j].ds, slots[i].lateral - slots[j].lateral);
+          if (d < minDist) minDist = d;
+        }
+      }
+    }
+    expect(minDist).toBeGreaterThan(1.3);
   });
 
   it('launches groups on staggered 19:00 schedule and transitions from warmup to chaingang', () => {
