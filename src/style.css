@@ -115,6 +115,45 @@ button.active {
 }
 
 /* Notice toast */
+.notice-wrap {
+  position: fixed;
+  top: 128px;
+  left: 0;
+  right: 0;
+  display: flex;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.left-col {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.minimap-panel {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 7px;
+  cursor: pointer;
+}
+
+#minimap-canvas {
+  display: block;
+  border-radius: 8px;
+}
+
+.minimap-junction {
+  max-width: 184px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: #e2e8f0;
+}
+
 .notice-banner {
   align-self: center;
   margin-top: 6px;
