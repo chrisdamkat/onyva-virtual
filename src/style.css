@@ -1,0 +1,336 @@
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html,
+body,
+#app {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  font-family: 'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  background: #0f172a;
+  color: #f8fafc;
+  user-select: none;
+}
+
+#viewport {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.hud-layer {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 14px;
+  z-index: 10;
+}
+
+.panel {
+  pointer-events: auto;
+  background: rgba(15, 23, 42, 0.78);
+  backdrop-filter: blur(8px);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  border-radius: 12px;
+  padding: 10px 14px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.3);
+}
+
+/* Top Bar */
+.top-bar {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: nowrap;
+}
+
+.clock-panel {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.clock-time {
+  font-size: 1.35rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.03em;
+}
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 0.75rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.badge-assembly { background: #1d4ed8; color: #dbeafe; }
+.badge-warmup { background: #0f766e; color: #ccfbf1; }
+.badge-chaingang { background: #b91c1c; color: #fee2e2; }
+.badge-finished { background: #4d7c0f; color: #ecfccb; }
+.badge-solo { background: #92400e; color: #fef3c7; }
+
+.btn-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+button {
+  background: rgba(51, 65, 85, 0.9);
+  color: #f8fafc;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  border-radius: 7px;
+  padding: 5px 10px;
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+button:hover {
+  background: rgba(71, 85, 105, 0.95);
+  border-color: rgba(226, 232, 240, 0.6);
+}
+
+button.active {
+  background: #0284c7;
+  border-color: #38bdf8;
+}
+
+/* Notice toast */
+.notice-banner {
+  align-self: center;
+  margin-top: 6px;
+  background: rgba(15, 23, 42, 0.88);
+  border: 1px solid rgba(56, 189, 248, 0.55);
+  color: #e0f2fe;
+  padding: 7px 16px;
+  border-radius: 999px;
+  font-size: 0.85rem;
+  font-weight: 600;
+  opacity: 0;
+  transition: opacity 0.25s ease;
+}
+
+.notice-banner.visible {
+  opacity: 1;
+}
+
+/* Settings Panel (top-right) */
+.settings-panel {
+  width: 228px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  font-size: 0.76rem;
+}
+
+.settings-panel label {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  color: #cbd5e1;
+  font-weight: 600;
+}
+
+.settings-panel select,
+.settings-panel input[type='range'] {
+  width: 100%;
+  margin-top: 2px;
+  accent-color: #38bdf8;
+}
+
+.settings-panel select {
+  background: #1e293b;
+  color: #f8fafc;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  border-radius: 6px;
+  padding: 4px 6px;
+  font-size: 0.78rem;
+}
+
+/* Bottom Row */
+.bottom-row {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+/* Telemetry Card (bottom-left) */
+.telemetry-panel {
+  min-width: 220px;
+  flex: 0 1 255px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.primary-metrics {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+.metric-val {
+  font-size: 1.85rem;
+  font-weight: 800;
+  line-height: 1.05;
+  font-variant-numeric: tabular-nums;
+}
+
+.metric-unit {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: #94a3b8;
+  margin-left: 3px;
+}
+
+.metric-sub {
+  font-size: 0.74rem;
+  color: #94a3b8;
+  font-variant-numeric: tabular-nums;
+}
+
+.draft-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.draft-header {
+  display: flex;
+  justify-content: space-between;
+  font-size: 0.75rem;
+  font-weight: 700;
+}
+
+.draft-bar-bg {
+  height: 8px;
+  background: rgba(51, 65, 85, 0.85);
+  border-radius: 999px;
+  overflow: hidden;
+}
+
+.draft-bar-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: 999px;
+  transition: width 0.08s linear, background-color 0.15s ease;
+}
+
+.secondary-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(148, 163, 184, 0.18);
+  font-size: 0.75rem;
+}
+
+.secondary-metrics .label {
+  color: #94a3b8;
+  font-size: 0.68rem;
+  text-transform: uppercase;
+}
+
+.secondary-metrics .val {
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Controls Panel (bottom-center) */
+.controls-panel {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1 1 240px;
+  max-width: 380px;
+}
+
+.power-slider-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  flex-wrap: wrap;
+  justify-content: center;
+}
+
+.power-slider-row input[type='range'] {
+  flex: 1 1 100px;
+  min-width: 80px;
+  accent-color: #38bdf8;
+}
+
+.key-hints {
+  font-size: 0.72rem;
+  color: #94a3b8;
+  text-align: center;
+}
+
+.key-hints kbd {
+  background: rgba(51, 65, 85, 0.9);
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  border-radius: 4px;
+  padding: 1px 5px;
+  font-size: 0.7rem;
+  color: #e2e8f0;
+}
+
+/* 2D Paceline Radar (bottom-right) */
+.radar-panel {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 8px;
+}
+
+.radar-title {
+  font-size: 0.7rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: #94a3b8;
+}
+
+#radar-canvas {
+  display: block;
+  border-radius: 8px;
+  background: #1e293b;
+}
+
+/* Loading screen */
+#loading {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #0f172a;
+  color: #e2e8f0;
+  font-size: 1.1rem;
+  font-weight: 600;
+  z-index: 50;
+}

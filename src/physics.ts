@@ -1,0 +1,192 @@
+export interface WindConfig {
+  /** Wind speed at rider height / 10 m proxy, m/s. */
+  speedMs: number;
+  /** Meteorological FROM direction in degrees (0 = N, 90 = E, 180 = S, 225 = SW, 270 = W). */
+  fromDeg: number;
+}
+
+export interface RiderAeroConfig {
+  /** Total system mass (rider + bike), kg. */
+  massKg: number;
+  /** Base aerodynamic drag area in open air, m^2. */
+  baseCda: number;
+  /** Rolling resistance coefficient. */
+  crr: number;
+}
+
+export interface ApparentWind {
+  headwind: number;
+  /** Positive = wind blowing FROM the rider's right toward the left. */
+  crosswindFromRight: number;
+  airspeed: number;
+  yawRad: number;
+}
+
+export interface DraftNeighbor {
+  s: number;
+  lateral: number;
+  speed: number;
+}
+
+export const DEFAULT_WIND: WindConfig = {
+  speedMs: 3.8, // ERA5 2015–2024 annual mean for Eindhoven/Veldhoven
+  fromDeg: 225, // Prevailing SW wind
+};
+
+export const DEFAULT_RIDER_AERO: RiderAeroConfig = {
+  massKg: 83, // 75 kg rider + 8 kg bike
+  baseCda: 0.32,
+  crr: 0.004,
+};
+
+export const AIR_DENSITY = 1.225; // kg/m^3
+export const GRAVITY = 9.81; // m/s^2
+export const DRIVETRAIN_EFF = 0.97;
+export const CORNER_MU = 0.65;
+export const MAX_DRAFT_REDUCTION = 0.48;
+
+const DEG = Math.PI / 180;
+
+/** Compute headwind, crosswind, apparent airspeed, and yaw angle for a rider. */
+export function computeApparentWind(
+  speedMs: number,
+  headingRad: number,
+  wind: WindConfig,
+): ApparentWind {
+  const fromRad = wind.fromDeg * DEG;
+  const rel = fromRad - headingRad;
+  const headwind = wind.speedMs * Math.cos(rel);
+  const crosswindFromRight = wind.speedMs * Math.sin(rel);
+  const vaLong = speedMs + headwind;
+  const airspeed = Math.hypot(vaLong, crosswindFromRight);
+  const yawRad = Math.atan2(crosswindFromRight, Math.max(0.5, vaLong));
+  return { headwind, crosswindFromRight, airspeed, yawRad };
+}
+
+/**
+ * Compute aerodynamic CdA reduction [0, MAX_DRAFT_REDUCTION] from nearby riders,
+ * using a broad, fuzzy 2D turbulent wake aligned with the apparent wind vector
+ * (plus a small trailing-wheel pressure-wave benefit when a rider sits close behind).
+ */
+export function computeDraftReduction(
+  selfIndex: number,
+  riders: readonly DraftNeighbor[],
+  headingRad: number,
+  wind: WindConfig,
+): number {
+  const self = riders[selfIndex];
+  const aw = computeApparentWind(self.speed, headingRad, wind);
+  const vaLong = Math.max(2.0, self.speed + aw.headwind);
+  // Wake trails leeward: wind from right (crosswindFromRight > 0) pushes wake to negative lateral (left).
+  const wakeSlope = Math.max(-0.6, Math.min(0.6, -aw.crosswindFromRight / vaLong));
+
+  let totalDraft = 0;
+  for (let j = 0; j < riders.length; j++) {
+    if (j === selfIndex) continue;
+    const other = riders[j];
+    const ds = other.s - self.s;
+
+    // Small pressure-wave benefit (~3% max) when another rider sits closely behind our rear wheel
+    if (ds < -0.25 && ds > -2.0) {
+      const dLatBack = Math.abs(self.lateral - other.lateral);
+      if (dLatBack < 0.85) {
+        const backShelter = 0.03 * Math.exp(-Math.abs(ds + 0.6) / 0.8) * Math.exp(-0.5 * (dLatBack / 0.45) ** 2);
+        totalDraft += (1 - totalDraft) * backShelter;
+      }
+      continue;
+    }
+
+    if (ds <= 0.25 || ds >= 8.5) continue;
+
+    const wakeCenterLat = other.lateral + ds * wakeSlope;
+    const dLat = Math.abs(self.lateral - wakeCenterLat);
+
+    // Broad, fuzzy turbulent wake that widens downstream (gives realistic windward-wall coverage)
+    const sigmaLat = 0.52 + 0.11 * ds;
+    if (dLat > sigmaLat * 3.2) continue;
+
+    const longFactor =
+      ds < 0.8 ? (ds - 0.25) / 0.55 : Math.exp(-(ds - 0.8) / 3.4);
+    const latFactor = Math.exp(-0.5 * (dLat / sigmaLat) ** 2);
+    const shelter = 0.36 * longFactor * latFactor;
+
+    totalDraft += (1 - totalDraft) * shelter;
+    if (totalDraft >= MAX_DRAFT_REDUCTION) return MAX_DRAFT_REDUCTION;
+  }
+
+  return Math.min(MAX_DRAFT_REDUCTION, totalDraft);
+}
+
+/** Maximum safe cornering speed (m/s) for a given turn radius. */
+export function maxCornerSpeed(radiusM: number): number {
+  if (radiusM >= 500) return 35;
+  return Math.sqrt(CORNER_MU * GRAVITY * Math.max(6, radiusM));
+}
+
+/** Steady-state mechanical power (W) required to maintain speedMs. */
+export function requiredPowerForSpeed(
+  speedMs: number,
+  grade: number,
+  headingRad: number,
+  wind: WindConfig,
+  draftReduction: number,
+  aero: RiderAeroConfig = DEFAULT_RIDER_AERO,
+): number {
+  if (speedMs <= 0.1) return 0;
+  const aw = computeApparentWind(speedMs, headingRad, wind);
+  const vaLong = speedMs + aw.headwind;
+  const cdaEff = aero.baseCda * (1 - draftReduction);
+  const fAero = 0.5 * AIR_DENSITY * cdaEff * aw.airspeed * vaLong;
+  const slope = Math.atan(grade);
+  const fRoll = aero.massKg * GRAVITY * aero.crr * Math.cos(slope);
+  const fGrav = aero.massKg * GRAVITY * Math.sin(slope);
+  const totalForce = Math.max(0, fAero + fRoll + fGrav);
+  return (totalForce * speedMs) / DRIVETRAIN_EFF;
+}
+
+/** Integrate rider speed and route distance forward by dt seconds. */
+export function integrateRiderSpeed(
+  speedMs: number,
+  powerW: number,
+  grade: number,
+  radiusM: number,
+  headingRad: number,
+  wind: WindConfig,
+  draftReduction: number,
+  dt: number,
+  aero: RiderAeroConfig = DEFAULT_RIDER_AERO,
+): number {
+  const aw = computeApparentWind(speedMs, headingRad, wind);
+  const vaLong = speedMs + aw.headwind;
+  const cdaEff = aero.baseCda * (1 - draftReduction);
+  const fAero = 0.5 * AIR_DENSITY * cdaEff * aw.airspeed * vaLong;
+  const slope = Math.atan(grade);
+  const fRoll = aero.massKg * GRAVITY * aero.crr * Math.cos(slope);
+  const fGrav = aero.massKg * GRAVITY * Math.sin(slope);
+
+  // Effective wheel speed floor avoids infinite thrust from standstill
+  const vEff = Math.max(speedMs, 1.8);
+  const fDrive = Math.max(0, powerW) * DRIVETRAIN_EFF / vEff;
+
+  // Rotational inertia adds ~2% to effective mass
+  const massEff = aero.massKg * 1.02;
+  let accel = (fDrive - fAero - fRoll - fGrav) / massEff;
+
+  // Cornering speed cap
+  const vCorner = maxCornerSpeed(radiusM);
+  if (speedMs > vCorner) {
+    accel = Math.min(accel, -(speedMs - vCorner) * 3.0 - 2.0);
+  }
+
+  return Math.max(0, speedMs + accel * dt);
+}
+
+/** Convert meteorological wind direction (degrees) to 16-point compass string. */
+export function compassLabel(deg: number): string {
+  const dirs = [
+    'N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE',
+    'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW',
+  ];
+  const norm = ((deg % 360) + 360) % 360;
+  return dirs[Math.round(norm / 22.5) % 16];
+}

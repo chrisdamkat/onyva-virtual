@@ -1,0 +1,125 @@
+import { describe, expect, it } from 'vitest';
+import {
+  advanceSimTime,
+  createPelotonSim,
+  doublePacelineSlot,
+  echelonLateralForOffset,
+  stepPelotonSim,
+} from './peloton.ts';
+import { buildRoute, type GpxPoint } from './route.ts';
+
+function makeStraightRoute(lengthKm = 15): ReturnType<typeof buildRoute> {
+  const pts: GpxPoint[] = [];
+  const degPerKm = 1 / 111.195;
+  for (let i = 0; i <= lengthKm * 10; i++) {
+    pts.push({
+      lat: 51.45 + (i * 0.1) * degPerKm,
+      lon: 5.42,
+      ele: 17,
+    });
+  }
+  return buildRoute(pts, 5);
+}
+
+describe('double paceline & multi-group simulation', () => {
+  it('rotates riders smoothly through advancing and dropping columns', () => {
+    const startFast = doublePacelineSlot(0, 10, -1);
+    const front = doublePacelineSlot(4.5, 10, -1);
+    const dropping = doublePacelineSlot(6, 10, -1);
+
+    expect(startFast.isAdvancing).toBe(true);
+    expect(startFast.lateral).toBeLessThan(0);
+    expect(front.ds).toBeCloseTo(0, 3);
+    expect(dropping.isAdvancing).toBe(false);
+    expect(dropping.lateral).toBeGreaterThan(0);
+  });
+
+  it('launches groups on staggered 19:00 schedule and transitions from warmup to chaingang', () => {
+    const route = makeStraightRoute(15);
+    const waypoints = { collectionS: 500, startS: 1200, finishS: 12000 };
+    const sim = createPelotonSim(route, waypoints, { startGroupId: 1, startTimeSec: -10 });
+
+    expect(sim.groups[0].launched).toBe(false);
+    expect(sim.groups[1].launched).toBe(false);
+
+    // Advance past 19:00:00 (Group 1 rolls out, Group 2 still waiting)
+    advanceSimTime(sim, 15);
+    expect(sim.groups[0].launched).toBe(true);
+    expect(sim.groups[0].phase).toBe('warmup');
+    expect(sim.groups[1].launched).toBe(false);
+
+    // Advance past 19:02:00 (Group 2 rolls out; Group 1 reaches main chaingang segment)
+    advanceSimTime(sim, 125);
+    expect(sim.groups[1].launched).toBe(true);
+    expect(sim.groups[0].phase).toBe('chaingang');
+  });
+
+  it('forms a subtle crosswind echelon with windward receding coverage and leeward advancing row', () => {
+    // Wind from right -> leeward advancing row is left (fastLaneSign = -1), windward receding wall is right (+), wakeSlope < 0
+    const slowFront = echelonLateralForOffset(0, 'slow', -1, -0.35, 1);
+    const slowBack = echelonLateralForOffset(8, 'slow', -1, -0.35, 1);
+    const fastFront = echelonLateralForOffset(0, 'fast', -1, -0.35, 1);
+
+    // Windward receding row sits on the right (+), leeward advancing row sits tucked to its left (-)
+    expect(slowFront).toBeGreaterThan(fastFront + 0.8);
+    // Gentle diagonal cant across 8 m (between 0.3 m and 1.0 m total, not slammed across the road)
+    const slant = slowFront - slowBack;
+    expect(slant).toBeGreaterThan(0.3);
+    expect(slant).toBeLessThan(1.0);
+  });
+
+  it('stays smoothly in the group at 90 rpm in ERG mode and modulates power with cadence', () => {
+    const route = makeStraightRoute(15);
+    const waypoints = { collectionS: 500, startS: 900, finishS: 12000 };
+    const sim = createPelotonSim(route, waypoints, { startGroupId: 1, startTimeSec: 0 });
+
+    expect(sim.ergMode).toBe(true);
+    // Ride for 80 seconds at neutral 90 rpm through warmup and into 42 km/h chaingang
+    advanceSimTime(sim, 80);
+    expect(sim.player.groupId).toBe(1);
+    expect(sim.groups[0].phase).toBe('chaingang');
+    const powerAt90 = sim.player.powerW;
+
+    // Spin up cadence to 105 rpm -> power increases immediately
+    sim.playerTargetCadenceRpm = 105;
+    stepPelotonSim(sim, 0.1);
+    expect(sim.player.powerW).toBeGreaterThan(powerAt90 + 40);
+
+    // Drop cadence low (55 rpm) -> player eases off and gets dropped from Group 1
+    sim.playerTargetCadenceRpm = 55;
+    advanceSimTime(sim, 35);
+    expect(sim.player.groupId).toBeNull();
+  });
+
+  it('requires mechanical speed-matching to latch onto a catching group', () => {
+    const route = makeStraightRoute(15);
+    const waypoints = { collectionS: 500, startS: 1000, finishS: 12000 };
+    const sim = createPelotonSim(route, waypoints, { startGroupId: 1, startTimeSec: 0 });
+
+    // Switch to manual power and coast at 0 W while Group 1 rides away -> dropped
+    sim.ergMode = false;
+    sim.playerTargetPowerW = 0;
+    advanceSimTime(sim, 30);
+    expect(sim.player.groupId).toBeNull();
+
+    // Advance to t=130 while player stays at 0 km/h and Group 2 accelerates past from behind:
+    // stationary rider should NOT magically snap into a moving group
+    sim.player.s = 650; // ahead of collection so Group 2 is already at full warm-up speed (~8.3 m/s)
+    sim.player.speed = 0;
+    advanceSimTime(sim, 115); // t = 145, Group 2 passed 650 at ~8.3 m/s while player stood still
+    expect(sim.player.groupId).toBeNull();
+
+    // Now place player just ahead of Group 3 (launches at t=240) and spin up to match speed
+    advanceSimTime(sim, 95); // t = 240, Group 3 launches
+    advanceSimTime(sim, 20); // t = 260, Group 3 rolling at ~8.3 m/s around s=660
+    const g3 = sim.groups[2];
+    sim.player.s = g3.frontS + 4;
+    sim.player.speed = g3.speed - 1.0; // matched within REJOIN_MAX_SPEED_DIFF_MS
+    sim.playerTargetPowerW = 240;
+
+    for (let i = 0; i < 60 && sim.player.groupId === null; i++) {
+      stepPelotonSim(sim, 0.1);
+    }
+    expect(sim.player.groupId).toBe(3);
+  });
+});
