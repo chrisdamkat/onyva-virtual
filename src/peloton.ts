@@ -1,6 +1,7 @@
 import {
   DEFAULT_RIDER_AERO,
   DEFAULT_WIND,
+  DRIVETRAIN_EFF,
   computeApparentWind,
   computeDraftReduction,
   integrateRiderSpeed,
@@ -43,6 +44,8 @@ export interface GroupState {
   config: GroupConfig;
   leadS: number;
   speed: number;
+  /** Current longitudinal acceleration of the group leader (m/s^2). */
+  accel: number;
   rotationPhase: number; // continuous slot phase for double paceline
   slotCount: number; // active number of riders in this group
   fastLaneSign: -1 | 1; // -1 = left lane advances (wind from left/calm), +1 = right lane advances (wind from right)
@@ -252,6 +255,7 @@ export function createPelotonSim(
       config: { ...cfg },
       leadS: stageS,
       speed: 0,
+      accel: 0,
       rotationPhase: 0,
       slotCount: RIDERS_PER_GROUP,
       fastLaneSign: -1,
@@ -386,6 +390,7 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
     if (!g.launched) {
       g.phase = 'assembly';
       g.speed = 0;
+      g.accel = 0;
       g.frontS = g.leadS;
       g.tailS = g.leadS - (g.slotCount / 2 - 1) * PACELINE_SLOT_SPACING_M;
       continue;
@@ -431,10 +436,24 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
     const cornerCap = maxCornerSpeed(rAhead);
     desiredMs = Math.min(desiredMs, cornerCap);
 
-    // Smooth, realistic peloton acceleration (prevents rollout / segment-start surging)
-    const maxAccel = desiredMs > g.speed ? 0.55 : 2.2;
+    // Gradual, rideable peloton acceleration:
+    // - Gentle rollout from standstill (~28–32 s to 30 km/h)
+    // - Progressive ramp at Main Segment Start (~24 s from 30 → 42 km/h, ~120 W above cruise)
+    // - Smooth exit from corners
+    const isInitialRollout = g.phase === 'warmup' && g.speed < WARMUP_SPEED_KMH / 3.6 - 0.2;
+    const isMainRamp = g.phase === 'chaingang' && g.leadS < sim.waypoints.startS + 600;
+    const maxAccel =
+      desiredMs > g.speed
+        ? isMainRamp
+          ? 0.14
+          : isInitialRollout
+            ? 0.26
+            : 0.24
+        : 2.0;
+    const prevSpeed = g.speed;
     const dv = desiredMs - g.speed;
     g.speed += Math.sign(dv) * Math.min(Math.abs(dv), maxAccel * dt);
+    g.accel = dt > 0 ? (g.speed - prevSpeed) / dt : 0;
     g.leadS = Math.min(sim.route.length - 10, g.leadS + g.speed * dt);
 
     // Scale rotation smoothly once rolling above 3 m/s so rollout stays super tidy
@@ -570,20 +589,26 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
       const slotTargetS = currentGroup.leadS + slot.ds;
       const slotDesiredV = Math.max(0, currentGroup.speed + slotVelMs);
       const nearNeutral = sim.ergMode && Math.abs(cadDelta) <= 3;
+      const accelFeedforwardW =
+        currentGroup.accel > 0
+          ? (DEFAULT_RIDER_AERO.massKg * 1.02 * currentGroup.accel * Math.max(1.8, p.speed)) /
+            DRIVETRAIN_EFF
+          : 0;
 
       if (nearNeutral) {
         // Slot-coupled ERG: crisp spacing with virtual riders while feeling real draft/front watts!
         sim.playerLine = slot.isAdvancing ? 'fast' : 'slow';
         targetLat = slot.lateral;
 
-        const baseW = requiredPowerForSpeed(
-          slotDesiredV,
-          _sample.grade,
-          _sample.heading,
-          sim.wind,
-          p.draftReduction,
-          DEFAULT_RIDER_AERO,
-        );
+        const baseW =
+          requiredPowerForSpeed(
+            slotDesiredV,
+            _sample.grade,
+            _sample.heading,
+            sim.wind,
+            p.draftReduction,
+            DEFAULT_RIDER_AERO,
+          ) + accelFeedforwardW;
         sim.playerErgBaseW = baseW;
 
         const errS = slotTargetS - p.s;
@@ -615,14 +640,15 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
         );
 
         if (sim.ergMode) {
-          const baseW = requiredPowerForSpeed(
-            currentGroup.speed,
-            _sample.grade,
-            _sample.heading,
-            sim.wind,
-            p.draftReduction,
-            DEFAULT_RIDER_AERO,
-          );
+          const baseW =
+            requiredPowerForSpeed(
+              currentGroup.speed,
+              _sample.grade,
+              _sample.heading,
+              sim.wind,
+              p.draftReduction,
+              DEFAULT_RIDER_AERO,
+            ) + accelFeedforwardW;
           sim.playerErgBaseW = baseW;
           p.powerW = Math.max(0, Math.min(850, baseW + cadDelta * CADENCE_MOD_W_PER_RPM));
         } else {
