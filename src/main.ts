@@ -1,5 +1,5 @@
 import './style.css';
-import gpxRaw from '../Onyva.gpx?raw';
+import gpxRaw from '../ONYVA27.gpx?raw';
 import { createPelotonSim, stepPelotonSim } from './peloton.ts';
 import { buildRoute, computeWaypoints, parseGpx } from './route.ts';
 import { ChaingangScene } from './scene.ts';
@@ -8,7 +8,7 @@ import { ChaingangHud } from './hud.ts';
 function boot(): void {
   const app = document.querySelector<HTMLDivElement>('#app')!;
   app.innerHTML = `
-    <div id="loading">Loading Onyva.gpx route &amp; building Brabant 3D world…</div>
+    <div id="loading">Loading ONYVA27.gpx route &amp; building Brabant 3D world…</div>
     <div id="viewport"></div>
   `;
 

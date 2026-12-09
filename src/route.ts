@@ -50,7 +50,7 @@ export const SAMPLE_STEP_M = 5;
 const EARTH_RADIUS_M = 6371000;
 const DEG = Math.PI / 180;
 const ELE_SMOOTH_HALF = 10;
-const POS_SMOOTH_HALF = 2;
+const POS_SMOOTH_HALF = 1;
 const GRADE_HALF = 10;
 const CURVE_HALF = 4;
 const MAX_RADIUS_M = 10000;
@@ -127,9 +127,9 @@ export function buildRoute(points: GpxPoint[], step = SAMPLE_STEP_M): Route {
     eleRaw[j] = p.ele + (q.ele - p.ele) * t;
   }
 
-  // Light 2-pass moving average removes ±2–3 m raw 1 Hz GPS lateral jitter while preserving corners
-  const xSmooth = movingAverage(movingAverage(x, POS_SMOOTH_HALF), POS_SMOOTH_HALF);
-  const zSmooth = movingAverage(movingAverage(z, POS_SMOOTH_HALF), POS_SMOOTH_HALF);
+  // Very light single-pass smoothing to keep planned-route straights crisp while softening vertex corners
+  const xSmooth = movingAverage(x, POS_SMOOTH_HALF);
+  const zSmooth = movingAverage(z, POS_SMOOTH_HALF);
 
   const heading = new Float32Array(n);
   for (let j = 0; j < n; j++) {
@@ -200,13 +200,15 @@ export function nearestS(
 }
 
 export function computeWaypoints(route: Route): RouteWaypoints {
-  const collectionS = nearestS(
+  const rawCollectionS = nearestS(
     route,
     EVENT_COORDS.collection.lat,
     EVENT_COORDS.collection.lon,
     0,
     Math.min(route.length, 10000),
   );
+  // Leave at least 100 m behind Group 1 so all 6 staggered groups stage cleanly on the road
+  const collectionS = Math.max(100, rawCollectionS);
   const startS = nearestS(
     route,
     EVENT_COORDS.start.lat,
