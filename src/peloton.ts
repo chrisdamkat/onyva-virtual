@@ -7,7 +7,6 @@ import {
   integrateRiderSpeed,
   pelotonCornerSpeed,
   requiredPowerForSpeed,
-  steadySpeedForPower,
   type WindConfig,
 } from './physics.ts';
 import { sampleRoute, type Route, type RouteSample, type RouteWaypoints } from './route.ts';
@@ -87,6 +86,7 @@ export interface PelotonSim {
   notice: SimEventNotice | null;
   /** Accumulated ride metrics for the player. */
   playerRideSec: number;
+  playerDistM: number;
   playerEnergyJ: number;
   playerDraftSum: number;
   playerDraftSamples: number;
@@ -158,6 +158,29 @@ export function echelonLateralForOffset(
 }
 
 /**
+ * C1-smooth ramp on [0, 1] with cosine ease-in/out over `edge` at each end and constant speed in the middle.
+ * Returns both position `p` in [0, 1] and exact derivative `dpdt` (zero at t=0 and t=1, eliminating accel spikes).
+ */
+function smoothColumnRamp(t: number, edge = 0.22): { p: number; dpdt: number } {
+  const c = Math.max(0, Math.min(1, t));
+  const vMax = 1 / (1 - edge);
+  if (c < edge) {
+    const u = c / edge;
+    const p = (vMax * edge / 2) * (u - Math.sin(Math.PI * u) / Math.PI);
+    const dpdt = (vMax / 2) * (1 - Math.cos(Math.PI * u));
+    return { p, dpdt };
+  }
+  if (c > 1 - edge) {
+    const u = (1 - c) / edge;
+    const p = 1 - (vMax * edge / 2) * (u - Math.sin(Math.PI * u) / Math.PI);
+    const dpdt = (vMax / 2) * (1 - Math.cos(Math.PI * u));
+    return { p, dpdt };
+  }
+  const p = (vMax * edge) / 2 + vMax * (c - edge);
+  return { p, dpdt: vMax };
+}
+
+/**
  * Compute double-paceline / echelon slot offset (ds relative to group lead, lateral position)
  * for a continuous phase `u` in [0, count).
  */
@@ -176,14 +199,14 @@ export function doublePacelineSlot(
   const span = Math.max(0.25, half - trans);
 
   if (wrapped < half - trans) {
-    // Advancing (fast / windward) column: tail -> front
-    const frac = wrapped / span;
-    const dsBehind = packLength * (1 - frac);
+    // Advancing (leeward / sheltered) column: tail -> front with C1-smooth turnarounds
+    const { p, dpdt } = smoothColumnRamp(wrapped / span);
+    const dsBehind = packLength * (1 - p);
     return {
       ds: -dsBehind,
       lateral: echelonLateralForOffset(dsBehind, 'fast', fastLaneSign, wakeSlope, echelonStrength),
       isAdvancing: true,
-      dsPerSlot: packLength / span,
+      dsPerSlot: (packLength / span) * dpdt,
     };
   }
   if (wrapped < half) {
@@ -200,14 +223,14 @@ export function doublePacelineSlot(
     };
   }
   if (wrapped < safeCount - trans) {
-    // Dropping (slow / sheltered leeward) column: front -> tail
-    const frac = (wrapped - half) / span;
-    const dsBehind = packLength * frac;
+    // Dropping (windward / coverage) column: front -> tail with C1-smooth turnarounds
+    const { p, dpdt } = smoothColumnRamp((wrapped - half) / span);
+    const dsBehind = packLength * p;
     return {
       ds: -dsBehind,
       lateral: echelonLateralForOffset(dsBehind, 'slow', fastLaneSign, wakeSlope, echelonStrength),
       isAdvancing: false,
-      dsPerSlot: -packLength / span,
+      dsPerSlot: -(packLength / span) * dpdt,
     };
   }
   // Swinging back into fast column at the tail: slow -> fast
@@ -320,6 +343,7 @@ export function createPelotonSim(
     playerTargetPowerW: 250,
     notice: { text: 'Assembling at Collection Point — Rollout at 19:00', timeSec: startTimeSec },
     playerRideSec: 0,
+    playerDistM: 0,
     playerEnergyJ: 0,
     playerDraftSum: 0,
     playerDraftSamples: 0,
@@ -414,6 +438,7 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
     sampleRoute(sim.route, g.leadS, _sample);
     const localHeading = _sample.heading;
     const localGrade = _sample.grade;
+    const localRadius = _sample.radius;
     const aw = computeApparentWind(Math.max(5, g.speed), localHeading, sim.wind);
     // Wind from right (+crosswind) -> left (-1) is leeward/sheltered advancing row, right (+1) is windward receding wall
     if (aw.crosswindFromRight > 0.6) g.fastLaneSign = -1;
@@ -426,36 +451,7 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
     g.wakeSlope += (targetWakeSlope - g.wakeSlope) * adaptAlpha;
     g.echelonStrength += (targetEchelon - g.echelonStrength) * adaptAlpha;
 
-    // Power-driven group speed: targetKmh is the calm/flat baseline (average end result).
-    // Speed rises in tailwinds/descents and drops in headwinds/climbs.
-    let desiredMs = 0;
-    if (g.phase !== 'finished') {
-      const nominalKmh = g.phase === 'warmup' ? WARMUP_SPEED_KMH : g.config.targetKmh;
-      const baseFrontW = requiredPowerForSpeed(
-        nominalKmh / 3.6,
-        0,
-        0,
-        CALM_WIND,
-        0,
-        DEFAULT_RIDER_AERO,
-      );
-      // Slight realistic grit into headwinds/climbs and slight ease in fast tailwinds
-      const gritFactor = Math.max(
-        0.94,
-        Math.min(1.12, 1 + aw.headwind * 0.012 + Math.max(0, localGrade) * 2.0),
-      );
-      desiredMs = steadySpeedForPower(
-        baseFrontW * gritFactor,
-        localGrade,
-        localHeading,
-        sim.wind,
-        0,
-        DEFAULT_RIDER_AERO,
-      );
-      desiredMs = Math.max(4.5, Math.min(19.0, desiredMs));
-    }
-
-    // Look-ahead corner braking: slow smoothly into bends and accelerate back out after the apex
+    // Look-ahead corner braking: compute maximum safe speed for upcoming bends
     let cornerCap = 35;
     for (const lookM of CORNER_LOOKAHEAD_M) {
       sampleRoute(sim.route, g.leadS + lookM, _sample);
@@ -463,25 +459,81 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
       const vAllow = lookM === 0 ? vTurn : Math.sqrt(vTurn * vTurn + 2 * CORNER_BRAKE_DECEL * lookM);
       if (vAllow < cornerCap) cornerCap = vAllow;
     }
-    desiredMs = Math.min(desiredMs, cornerCap);
 
-    // Gradual, rideable peloton acceleration:
-    // - Gentle rollout from standstill (~30 s to warm-up cruise)
-    // - Progressive ramp at Main Segment Start (~24 s from warm-up -> chaingang)
-    // - Noticeable, smooth acceleration back up to speed out of corners
-    const isInitialRollout = g.phase === 'warmup' && g.leadS < sim.waypoints.collectionS + 350;
-    const isMainRamp = g.phase === 'chaingang' && g.leadS < sim.waypoints.startS + 600;
-    const maxAccel =
-      desiredMs > g.speed
-        ? isMainRamp
-          ? 0.14
-          : isInitialRollout
-            ? 0.26
-            : 0.42
-        : 2.0;
+    // Mass-integrated group-leader physics (F = m_eff * a):
+    // Carries real momentum into bridge ramps, accelerates naturally out of corners and into tailwinds.
+    let leadPowerW = 0;
+    let leadBrakeDecel = 0;
+
+    if (g.phase === 'finished') {
+      leadPowerW = 0;
+      leadBrakeDecel = 1.4;
+    } else {
+      const warmupW = requiredPowerForSpeed(
+        WARMUP_SPEED_KMH / 3.6,
+        0,
+        0,
+        CALM_WIND,
+        0,
+        DEFAULT_RIDER_AERO,
+      );
+      const chaingangW = requiredPowerForSpeed(
+        g.config.targetKmh / 3.6,
+        0,
+        0,
+        CALM_WIND,
+        0,
+        DEFAULT_RIDER_AERO,
+      );
+
+      // Gradual effort ramp on rollout from standstill and across the first 400 m of Main Start
+      let targetW: number;
+      if (g.phase === 'warmup') {
+        const rolloutFrac = Math.min(1, 0.35 + (g.speed / (WARMUP_SPEED_KMH / 3.6)) * 0.65);
+        targetW = warmupW * rolloutFrac;
+      } else {
+        const mainFrac = Math.max(0, Math.min(1, (g.leadS - sim.waypoints.startS) / 400));
+        targetW = warmupW + (chaingangW - warmupW) * mainFrac;
+      }
+
+      // Slight realistic grit into headwinds/climbs & gentle corner-exit kick when below nominal pace
+      const gritFactor = Math.max(
+        0.93,
+        Math.min(1.14, 1 + aw.headwind * 0.012 + Math.max(0, localGrade) * 2.2),
+      );
+      const isCornerExit =
+        g.phase === 'chaingang' &&
+        g.leadS >= sim.waypoints.startS + 400 &&
+        g.speed < (g.config.targetKmh / 3.6) * 0.92;
+      const exitBoost = isCornerExit ? 1.15 : 1.0;
+
+      // Ease off pedals on fast descents (> 18.5 m/s) or when braking for an upcoming corner
+      if (g.speed > cornerCap + 0.1) {
+        leadPowerW = 0;
+        leadBrakeDecel = Math.min(2.8, (g.speed - cornerCap) * 2.2 + 0.5);
+      } else if (g.speed > 18.5) {
+        leadPowerW = 0;
+      } else {
+        leadPowerW = targetW * gritFactor * exitBoost;
+      }
+    }
+
     const prevSpeed = g.speed;
-    const dv = desiredMs - g.speed;
-    g.speed += Math.sign(dv) * Math.min(Math.abs(dv), maxAccel * dt);
+    let nextSpeed = integrateRiderSpeed(
+      g.speed,
+      leadPowerW,
+      localGrade,
+      localRadius,
+      localHeading,
+      sim.wind,
+      0,
+      dt,
+      DEFAULT_RIDER_AERO,
+    );
+    if (leadBrakeDecel > 0) {
+      nextSpeed = Math.max(0, nextSpeed - leadBrakeDecel * dt);
+    }
+    g.speed = nextSpeed;
     g.accel = dt > 0 ? (g.speed - prevSpeed) / dt : 0;
     g.leadS = Math.min(sim.route.length - 10, g.leadS + g.speed * dt);
 
@@ -618,54 +670,49 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
       const slotTargetS = currentGroup.leadS + slot.ds;
       const slotDesiredV = Math.max(0, currentGroup.speed + slotVelMs);
       const nearNeutral = sim.ergMode && Math.abs(cadDelta) <= 3;
-      const clampedAccel = Math.max(0, Math.min(0.35, currentGroup.accel));
-      const accelFeedforwardW =
-        clampedAccel > 0
-          ? (DEFAULT_RIDER_AERO.massKg * 1.02 * clampedAccel * Math.max(1.8, p.speed)) /
-            DRIVETRAIN_EFF
-          : 0;
-
-      let targetPowerW: number;
-      let brakeDecel = 0;
 
       if (nearNeutral) {
-        // Slot-coupled ERG: crisp spacing with virtual riders while feeling smooth draft/front watts
+        // Critically damped slot-coupled ERG (zeta ~= 1.02 -> zero oscillation or brake-switch chatter).
+        // ERG power is the true physical wattage (wind + grade + 2D draft + inertia), smoothed for trainer feel.
         sim.playerLine = slot.isAdvancing ? 'fast' : 'slow';
         targetLat = slot.lateral;
 
-        // Base ERG power tracks group cruise speed (not discontinuous slot velocity jumps)
-        const baseW =
-          requiredPowerForSpeed(
-            currentGroup.speed,
-            _sample.grade,
-            _sample.heading,
-            sim.wind,
-            p.draftReduction,
-            DEFAULT_RIDER_AERO,
-          ) + accelFeedforwardW;
-        sim.playerErgBaseW = baseW;
-
-        const errS = slotTargetS - p.s;
+        const errS = slotTargetS + cadDelta * 0.25 - p.s;
         const errV = slotDesiredV - p.speed;
-        // Extra smooth catch-up headroom when behind the slot (e.g. swinging across at the tail)
-        const catchupGain = errS > 0.5 ? 70 : 48;
-        const slotTrackW = Math.max(-120, Math.min(260, errS * catchupGain + errV * 115));
-        targetPowerW = Math.max(0, Math.min(780, baseW + slotTrackW + cadDelta * CADENCE_MOD_W_PER_RPM));
+        const accel = Math.max(-3.5, Math.min(2.2, 2.0 * errS + 2.9 * errV));
+        p.speed = Math.max(0, p.speed + accel * dt);
+        p.s = Math.min(sim.route.length - 5, p.s + p.speed * dt);
 
-        // Feather brakes ONLY when ahead of the slot or when the pack itself is actively braking
-        const packBraking = currentGroup.accel < -0.15 && errS < 1.0;
-        const aheadOfSlot = errS < -0.6;
-        if (packBraking || aheadOfSlot) {
-          const overspeed = Math.max(0, p.speed - slotDesiredV);
-          const aheadGap = Math.max(0, -errS);
-          const packBrake = Math.max(0, -currentGroup.accel);
-          brakeDecel = Math.min(3.5, packBrake + overspeed * 1.4 + aheadGap * 0.9);
-          if (brakeDecel > 0.35) {
-            targetPowerW = Math.min(targetPowerW, 40);
-          }
-        }
+        const steadyW = requiredPowerForSpeed(
+          p.speed,
+          _sample.grade,
+          _sample.heading,
+          sim.wind,
+          p.draftReduction,
+          DEFAULT_RIDER_AERO,
+        );
+        // Gentle inertial wattage: cap acceleration contribution so paceline slot transitions stay smooth
+        const smoothAccel = Math.max(-0.22, Math.min(0.28, accel));
+        const inertialW =
+          (DEFAULT_RIDER_AERO.massKg * 1.02 * smoothAccel * p.speed) / DRIVETRAIN_EFF;
+        const physicalW = Math.max(0, Math.min(720, steadyW + inertialW + cadDelta * CADENCE_MOD_W_PER_RPM));
+        sim.playerErgBaseW = steadyW;
+
+        // ~1.6 s smoothing matches real 3s power-meter / smart-trainer ERG ramp feel
+        const alpha = Math.min(1, dt / 1.6);
+        p.powerW += (physicalW - p.powerW) * alpha;
+
+        const latErr = targetLat - p.lateral;
+        p.lateral += Math.sign(latErr) * Math.min(Math.abs(latErr), 1.8 * dt);
       } else {
-        // Active cadence modulation (>93 rpm or <87 rpm) or manual power mode
+        // Active cadence modulation (>93 rpm or <87 rpm) or manual power mode: full open-loop physics
+        const clampedAccel = Math.max(0, Math.min(0.35, currentGroup.accel));
+        const accelFeedforwardW =
+          clampedAccel > 0
+            ? (DEFAULT_RIDER_AERO.massKg * 1.02 * clampedAccel * Math.max(1.8, p.speed)) /
+              DRIVETRAIN_EFF
+            : 0;
+
         const dsBehind = Math.max(0, currentGroup.frontS - p.s);
         if (sim.playerLine === 'fast') {
           const wantsLongPull = sim.ergMode ? cadDelta > 3 : p.speed > currentGroup.speed + 0.45;
@@ -686,6 +733,7 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
           currentGroup.echelonStrength,
         );
 
+        let targetPowerW: number;
         if (sim.ergMode) {
           const baseW =
             requiredPowerForSpeed(
@@ -699,44 +747,34 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
           sim.playerErgBaseW = baseW;
           const cadScale = cadDelta > 0 ? 8.0 : CADENCE_MOD_W_PER_RPM;
           targetPowerW = Math.max(0, Math.min(850, baseW + cadDelta * cadScale));
+          const alpha = Math.min(1, dt / 0.75);
+          p.powerW += (targetPowerW - p.powerW) * alpha;
         } else {
           sim.playerErgBaseW = 0;
-          targetPowerW = sim.playerTargetPowerW;
+          p.powerW = sim.playerTargetPowerW;
         }
 
+        const latErr = targetLat - p.lateral;
+        p.lateral += Math.sign(latErr) * Math.min(Math.abs(latErr), 1.8 * dt);
+
+        p.speed = integrateRiderSpeed(
+          p.speed,
+          p.powerW,
+          _sample.grade,
+          _sample.radius,
+          _sample.heading,
+          sim.wind,
+          p.draftReduction,
+          dt,
+          DEFAULT_RIDER_AERO,
+        );
         // Still apply corner braking when approaching a tight bend with the pack
         if (currentGroup.accel < -0.4 && p.speed > currentGroup.speed + 0.4) {
-          brakeDecel = Math.min(3.0, -currentGroup.accel + (p.speed - currentGroup.speed) * 1.0);
+          const brakeDecel = Math.min(3.0, -currentGroup.accel + (p.speed - currentGroup.speed) * 1.0);
+          p.speed = Math.max(0, p.speed - brakeDecel * dt);
         }
+        p.s = Math.min(sim.route.length - 5, p.s + p.speed * dt);
       }
-
-      // Smooth human/ERG power response (~0.75 s time constant) to avoid jagged spikes
-      if (sim.ergMode) {
-        const alpha = Math.min(1, dt / 0.75);
-        p.powerW += (targetPowerW - p.powerW) * alpha;
-      } else {
-        p.powerW = targetPowerW;
-      }
-
-      // Smooth mechanical lateral tracking into the paceline / echelon lane
-      const latErr = targetLat - p.lateral;
-      p.lateral += Math.sign(latErr) * Math.min(Math.abs(latErr), 1.8 * dt);
-
-      p.speed = integrateRiderSpeed(
-        p.speed,
-        p.powerW,
-        _sample.grade,
-        _sample.radius,
-        _sample.heading,
-        sim.wind,
-        p.draftReduction,
-        dt,
-        DEFAULT_RIDER_AERO,
-      );
-      if (brakeDecel > 0) {
-        p.speed = Math.max(0, p.speed - brakeDecel * dt);
-      }
-      p.s = Math.min(sim.route.length - 5, p.s + p.speed * dt);
     } else {
       // Solo riding (dropped or finished)
       if (sim.ergMode) {
@@ -796,6 +834,7 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
 
     if (p.phase !== 'finished') {
       sim.playerRideSec += dt;
+      sim.playerDistM += p.speed * dt;
       sim.playerEnergyJ += p.powerW * dt;
       sim.playerDraftSum += p.draftReduction;
       sim.playerDraftSamples += 1;

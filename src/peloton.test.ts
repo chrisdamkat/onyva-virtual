@@ -185,7 +185,7 @@ describe('double paceline & multi-group simulation', () => {
     expect(minCornerSpeed).toBeLessThan(speedBefore - 7);
     expect(speedAfter).toBeGreaterThan(minCornerSpeed + 7);
     expect(maxAheadOfFront).toBeLessThan(2.5);
-    expect(maxPowerJump).toBeLessThan(85);
+    expect(maxPowerJump).toBeLessThan(35);
   });
 
   it('smoothly catches back up when swinging across at the tail or dangling behind the pack', () => {
