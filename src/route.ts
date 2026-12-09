@@ -15,8 +15,10 @@ export interface Route {
   kz: number;
   x: Float32Array;
   z: Float32Array;
-  /** Metres above sea level. */
+  /** Road surface height in metres above sea level (includes bridge/viaduct profiles). */
   ele: Float32Array;
+  /** Surrounding ground level (no bridge decks or underpass dips) for terrain, water and side roads. */
+  groundEle: Float32Array;
   /** Compass bearing of travel, radians (0 = north, clockwise). */
   heading: Float32Array;
   /** Rise over run, smoothed over about 100 m. */
@@ -28,7 +30,10 @@ export interface Route {
 export interface RouteSample {
   x: number;
   z: number;
+  /** Road surface height. */
   ele: number;
+  /** Surrounding ground height (differs from `ele` on bridge ramps and in underpasses). */
+  ground: number;
   heading: number;
   grade: number;
   radius: number;
@@ -167,6 +172,7 @@ export function buildRoute(points: GpxPoint[], step = SAMPLE_STEP_M): Route {
     x: Float32Array.from(xSmooth),
     z: Float32Array.from(zSmooth),
     ele: Float32Array.from(eleSmooth),
+    groundEle: Float32Array.from(eleSmooth),
     heading,
     grade,
     radius,
@@ -238,6 +244,7 @@ export function sampleRoute(route: Route, s: number, out: RouteSample): RouteSam
   out.x = route.x[j0] + (route.x[j1] - route.x[j0]) * t;
   out.z = route.z[j0] + (route.z[j1] - route.z[j0]) * t;
   out.ele = route.ele[j0] + (route.ele[j1] - route.ele[j0]) * t;
+  out.ground = route.groundEle[j0] + (route.groundEle[j1] - route.groundEle[j0]) * t;
   out.grade = route.grade[j0] + (route.grade[j1] - route.grade[j0]) * t;
   out.radius = route.radius[j0] + (route.radius[j1] - route.radius[j0]) * t;
 

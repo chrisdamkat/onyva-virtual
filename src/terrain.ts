@@ -3,6 +3,35 @@ import type { Route } from './route.ts';
 const CELL_M = 80;
 const MAX_RING = 6;
 
+/** Verge geometry shared by the road verge mesh and everything placed beside the road. */
+export const VERGE_INNER_M = 3.15;
+export const VERGE_OUTER_M = 12;
+const VERGE_BLEND_M = 4;
+/** Terrain sits slightly below the verge/side roads to avoid z-fighting. */
+export const TERRAIN_OFFSET_M = -0.18;
+
+/**
+ * Height of the ground beside the road at `lateral` metres from the centreline: equal to the road
+ * at the road edge, following the embankment (bridge ramp) or cutting (underpass) slope out to
+ * VERGE_OUTER_M, then blending back to the surrounding ground level.
+ */
+export function vergeHeight(roadEle: number, groundEle: number, lateral: number): number {
+  const d = Math.abs(lateral);
+  if (Math.abs(roadEle - groundEle) < 0.05) return groundEle;
+  const inner = roadEle - 0.03;
+  const outer = groundEle + TERRAIN_OFFSET_M + 0.02;
+  if (d <= VERGE_INNER_M) return inner;
+  if (d <= VERGE_OUTER_M) {
+    const t = (d - VERGE_INNER_M) / (VERGE_OUTER_M - VERGE_INNER_M);
+    return inner + (outer - inner) * t;
+  }
+  if (d <= VERGE_OUTER_M + VERGE_BLEND_M) {
+    const t = (d - VERGE_OUTER_M) / VERGE_BLEND_M;
+    return outer + (groundEle - outer) * t;
+  }
+  return groundEle;
+}
+
 /**
  * Approximate ground elevation away from the road: the elevation of the nearest route sample.
  * The route corridor is nearly flat, so this keeps the terrain, side roads and verges consistent
@@ -11,9 +40,12 @@ const MAX_RING = 6;
 export class RouteHeightField {
   private readonly grid = new Map<number, number[]>();
   private readonly route: Route;
+  private readonly isDeck: (s: number) => boolean;
 
-  constructor(route: Route) {
+  /** `isDeck(s)` marks bridge spans, where things beside/below the road stay at ground level. */
+  constructor(route: Route, isDeck: (s: number) => boolean = () => false) {
     this.route = route;
+    this.isDeck = isDeck;
     for (let i = 0; i < route.x.length; i++) {
       const key = cellKey(Math.floor(route.x[i] / CELL_M), Math.floor(route.z[i] / CELL_M));
       let bucket = this.grid.get(key);
@@ -55,7 +87,34 @@ export class RouteHeightField {
 
   heightAt(x: number, z: number, fallback: number): number {
     const i = this.nearestIndex(x, z);
-    return i >= 0 ? this.route.ele[i] : fallback;
+    return i >= 0 ? this.route.groundEle[i] : fallback;
+  }
+
+  /**
+   * Surface height at (x, z) for things that sit on the ground (side roads, markings): follows the
+   * embankment/cutting next to the route, but stays at ground level under bridge spans.
+   */
+  sideSurfaceAt(x: number, z: number, index: number, fallback: number): number {
+    if (index < 0) return fallback;
+    const ground = this.route.groundEle[index];
+    const road = this.route.ele[index];
+    if (Math.abs(road - ground) < 0.05) return ground;
+    if (road > ground && this.isDeck(index * this.route.step)) return ground;
+    const h = this.route.heading[index];
+    const lateral = (x - this.route.x[index]) * Math.cos(h) + (z - this.route.z[index]) * Math.sin(h);
+    return vergeHeight(road, ground, lateral);
+  }
+
+  /** Terrain surface: ground level, lowered only inside underpass cuttings (embankments are drawn by the verge). */
+  terrainAt(x: number, z: number, index: number, fallback: number): number {
+    if (index < 0) return fallback + TERRAIN_OFFSET_M;
+    const ground = this.route.groundEle[index];
+    if (this.route.ele[index] >= ground - 0.05) return ground + TERRAIN_OFFSET_M;
+    return Math.min(ground, this.sideSurfaceAt(x, z, index, ground)) + TERRAIN_OFFSET_M;
+  }
+
+  groundAtIndex(index: number, fallback: number): number {
+    return index >= 0 ? this.route.groundEle[index] : fallback;
   }
 }
 

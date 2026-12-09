@@ -1,5 +1,15 @@
 import { ROUTE_ENV, locationAt } from './environment.ts';
 import { ROAD_NETWORK, ROAD_STYLE, RoadKind, type RoadKindCode } from './roads.ts';
+import { WATER_BODIES, structureNear, type StructureType } from './structures.ts';
+
+const STRUCTURE_LABEL: Record<StructureType, string> = {
+  canal: 'Bridge',
+  movable: 'Lift bridge',
+  stream: 'Bridge',
+  minor: 'Bridge',
+  overroad: 'Viaduct over motorway',
+  underpass: 'Under motorway',
+};
 import {
   DEFAULT_GROUP_CONFIGS,
   NEUTRAL_CADENCE_RPM,
@@ -65,10 +75,11 @@ export class ChaingangHud {
   private readonly nextJunctionEl: HTMLElement;
   private minimapMode: 'local' | 'overview' = 'local';
   private routePath = new Path2D();
+  private readonly waterPath = new Path2D();
   /** Road paths bucketed by 400 m tile, one Path2D per road kind (draw order = array order). */
   private readonly roadTiles = new Map<number, Path2D[]>();
   private routeBounds = { minX: 0, minZ: 0, maxX: 1, maxZ: 1 };
-  private readonly sample: RouteSample = { x: 0, z: 0, ele: 0, heading: 0, grade: 0, radius: 10000 };
+  private readonly sample: RouteSample = { x: 0, z: 0, ele: 0, heading: 0, grade: 0, radius: 10000, ground: 0 };
 
   constructor(root: HTMLElement, sim: PelotonSim, callbacks: HudCallbacks) {
     const hud = document.createElement('div');
@@ -458,7 +469,14 @@ export class ChaingangHud {
     this.drawMinimap(sim);
 
     const nextJ = ROAD_NETWORK.nextJunction(p.s, 450);
-    if (nextJ) {
+    const st = structureNear(p.s, 600);
+    if (st) {
+      const label = STRUCTURE_LABEL[st.type];
+      const where = p.s >= st.s0 ? 'now' : `${Math.round(st.s0 - p.s)} m`;
+      const name = st.name && st.name !== 'Viaduct' ? ` ${st.name}` : '';
+      const rise = st.rise >= 0 ? `▲${st.rise.toFixed(1)} m` : `▼${Math.abs(st.rise).toFixed(1)} m`;
+      this.nextJunctionEl.textContent = `${where} · ${label}${name} ${rise}`;
+    } else if (nextJ) {
       const sideTxt = nextJ.side === 0 ? '↔' : nextJ.side < 0 ? '← L' : 'R →';
       const label = nextJ.name ?? (nextJ.kind === RoadKind.Cycle ? 'cycle path' : nextJ.kind === RoadKind.Unpaved ? 'track' : 'side road');
       this.nextJunctionEl.textContent = `${Math.round(nextJ.s - p.s)} m · ${label} ${sideTxt}`;
@@ -594,6 +612,13 @@ export class ChaingangHud {
     this.routePath = path;
     this.routeBounds = { minX, minZ, maxX, maxZ };
 
+    for (const body of WATER_BODIES) {
+      const r = body.ring;
+      this.waterPath.moveTo(r[0], r[1]);
+      for (let i = 2; i < r.length; i += 2) this.waterPath.lineTo(r[i], r[i + 1]);
+      this.waterPath.closePath();
+    }
+
     for (const road of ROAD_NETWORK.roads) {
       const p = road.points;
       const key = minimapTileKey((road.minX + road.maxX) / 2, (road.minZ + road.maxZ) / 2);
@@ -635,6 +660,9 @@ export class ChaingangHud {
       const cy = h * 0.6;
       ctx.setTransform(a, b, c, d, cx - (a * px + c * pz), cy - (b * px + d * pz));
 
+      ctx.fillStyle = '#2563eb';
+      ctx.fill(this.waterPath);
+
       const ptx = Math.floor(px / MINIMAP_TILE_M);
       const ptz = Math.floor(pz / MINIMAP_TILE_M);
       ctx.lineCap = 'round';
@@ -659,6 +687,8 @@ export class ChaingangHud {
       const ox = (w - bw * scale) / 2 - this.routeBounds.minX * scale;
       const oz = (h - bh * scale) / 2 - this.routeBounds.minZ * scale;
       ctx.setTransform(scale, 0, 0, scale, ox, oz);
+      ctx.fillStyle = '#2563eb';
+      ctx.fill(this.waterPath);
     }
 
     // The route itself
