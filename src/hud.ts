@@ -433,8 +433,7 @@ export class ChaingangHud {
       this.wkgValEl.textContent = `${(p.powerW / riderKg).toFixed(2)} W/kg`;
     }
     this.speedValEl.textContent = (p.speed * 3.6).toFixed(1);
-    const coveredM = Math.max(0, p.s - sim.waypoints.collectionS);
-    const avgKmh = sim.playerRideSec > 3 ? (coveredM / sim.playerRideSec) * 3.6 : 0;
+    const avgKmh = sim.playerRideSec > 3 ? (sim.playerDistM / sim.playerRideSec) * 3.6 : 0;
     this.cadenceValEl.textContent =
       avgKmh > 0.5
         ? `${Math.round(p.cadenceRpm)} rpm · avg ${avgKmh.toFixed(1)}`
