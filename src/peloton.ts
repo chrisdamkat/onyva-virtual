@@ -674,14 +674,20 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
           p.draftReduction,
           DEFAULT_RIDER_AERO,
         );
-        // Gentle inertial wattage: cap acceleration contribution so paceline slot transitions stay smooth
-        const smoothAccel = Math.max(-0.22, Math.min(0.28, accel));
-        const inertialW =
-          (DEFAULT_RIDER_AERO.massKg * 1.02 * smoothAccel * p.speed) / DRIVETRAIN_EFF;
-        const physicalW = Math.max(0, Math.min(720, steadyW + inertialW + cadDelta * CADENCE_MOD_W_PER_RPM));
+        // Allow real corner braking (coasting) & corner-exit surges while keeping KICKR-friendly ERG smoothness
+        let physicalW: number;
+        if (currentGroup.accel < -0.45 && accel < -0.25) {
+          // Braking into a corner: ease off the pedals
+          physicalW = 0;
+        } else {
+          const smoothAccel = Math.max(-0.55, Math.min(0.55, accel));
+          const inertialW =
+            (DEFAULT_RIDER_AERO.massKg * 1.02 * smoothAccel * p.speed) / DRIVETRAIN_EFF;
+          physicalW = Math.max(0, Math.min(720, steadyW + inertialW + cadDelta * CADENCE_MOD_W_PER_RPM));
+        }
         sim.playerErgBaseW = steadyW;
 
-        // ~1.6 s smoothing matches real 3s power-meter / smart-trainer ERG ramp feel
+        // ~1.6 s smoothing matches KICKR ERG mechanical response (2–3 s settle) without jagged spikes
         const alpha = Math.min(1, dt / 1.6);
         p.powerW += (physicalW - p.powerW) * alpha;
 
