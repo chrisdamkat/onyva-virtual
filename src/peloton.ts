@@ -158,31 +158,11 @@ export function echelonLateralForOffset(
 }
 
 /**
- * C1-smooth ramp on [0, 1] with cosine ease-in/out over `edge` at each end and constant speed in the middle.
- * Returns both position `p` in [0, 1] and exact derivative `dpdt` (zero at t=0 and t=1, eliminating accel spikes).
- */
-function smoothColumnRamp(t: number, edge = 0.22): { p: number; dpdt: number } {
-  const c = Math.max(0, Math.min(1, t));
-  const vMax = 1 / (1 - edge);
-  if (c < edge) {
-    const u = c / edge;
-    const p = (vMax * edge / 2) * (u - Math.sin(Math.PI * u) / Math.PI);
-    const dpdt = (vMax / 2) * (1 - Math.cos(Math.PI * u));
-    return { p, dpdt };
-  }
-  if (c > 1 - edge) {
-    const u = (1 - c) / edge;
-    const p = 1 - (vMax * edge / 2) * (u - Math.sin(Math.PI * u) / Math.PI);
-    const dpdt = (vMax / 2) * (1 - Math.cos(Math.PI * u));
-    return { p, dpdt };
-  }
-  const p = (vMax * edge) / 2 + vMax * (c - edge);
-  return { p, dpdt: vMax };
-}
-
-/**
  * Compute double-paceline / echelon slot offset (ds relative to group lead, lateral position)
  * for a continuous phase `u` in [0, count).
+ *
+ * Uses a C1-smooth stadium loop: riders pull ahead (~1 m) to clear the front wheel before
+ * peeling across, and drop behind (~1 m) to clear the rear wheel before swinging over at the tail.
  */
 export function doublePacelineSlot(
   u: number,
@@ -195,54 +175,57 @@ export function doublePacelineSlot(
   const half = safeCount / 2;
   const wrapped = ((u % safeCount) + safeCount) % safeCount;
   const packLength = Math.max(PACELINE_SLOT_SPACING_M, (half - 1) * PACELINE_SLOT_SPACING_M);
-  const trans = 0.65; // slot fraction spent smoothly changing lanes at front/tail
+  const trans = Math.min(1.25, half * 0.45);
   const span = Math.max(0.25, half - trans);
+  const vStraight = packLength / span;
+  // Exact C1 velocity match at both ends of the semicircular turnarounds
+  const arcExt = (vStraight * trans) / Math.PI;
 
-  if (wrapped < half - trans) {
-    // Advancing (leeward / sheltered) column: tail -> front with C1-smooth turnarounds
-    const { p, dpdt } = smoothColumnRamp(wrapped / span);
-    const dsBehind = packLength * (1 - p);
+  if (wrapped < span) {
+    // Advancing (leeward / sheltered) column: tail -> front
+    const dsBehind = packLength - vStraight * wrapped;
     return {
       ds: -dsBehind,
       lateral: echelonLateralForOffset(dsBehind, 'fast', fastLaneSign, wakeSlope, echelonStrength),
       isAdvancing: true,
-      dsPerSlot: (packLength / span) * dpdt,
+      dsPerSlot: vStraight,
     };
   }
   if (wrapped < half) {
-    // Peeling across at the front: fast -> slow
-    const t = (wrapped - (half - trans)) / trans;
+    // Front turnaround: pull ahead to clear the front wheel, then peel across fast -> slow
+    const t = (wrapped - span) / trans;
     const smooth = 0.5 - 0.5 * Math.cos(Math.PI * t);
+    const ds = arcExt * Math.sin(Math.PI * t);
     const fastLat = echelonLateralForOffset(0, 'fast', fastLaneSign, wakeSlope, echelonStrength);
     const slowLat = echelonLateralForOffset(0, 'slow', fastLaneSign, wakeSlope, echelonStrength);
     return {
-      ds: 0,
+      ds,
       lateral: fastLat + (slowLat - fastLat) * smooth,
-      isAdvancing: false,
-      dsPerSlot: 0,
+      isAdvancing: t < 0.5,
+      dsPerSlot: vStraight * Math.cos(Math.PI * t),
     };
   }
-  if (wrapped < safeCount - trans) {
-    // Dropping (windward / coverage) column: front -> tail with C1-smooth turnarounds
-    const { p, dpdt } = smoothColumnRamp((wrapped - half) / span);
-    const dsBehind = packLength * p;
+  if (wrapped < half + span) {
+    // Dropping (windward / coverage) column: front -> tail
+    const dsBehind = vStraight * (wrapped - half);
     return {
       ds: -dsBehind,
       lateral: echelonLateralForOffset(dsBehind, 'slow', fastLaneSign, wakeSlope, echelonStrength),
       isAdvancing: false,
-      dsPerSlot: -(packLength / span) * dpdt,
+      dsPerSlot: -vStraight,
     };
   }
-  // Swinging back into fast column at the tail: slow -> fast
-  const t = (wrapped - (safeCount - trans)) / trans;
+  // Tail turnaround: drop behind to clear the rear wheel, then swing across slow -> fast
+  const t = (wrapped - (half + span)) / trans;
   const smooth = 0.5 - 0.5 * Math.cos(Math.PI * t);
+  const ds = -packLength - arcExt * Math.sin(Math.PI * t);
   const slowLat = echelonLateralForOffset(packLength, 'slow', fastLaneSign, wakeSlope, echelonStrength);
   const fastLat = echelonLateralForOffset(packLength, 'fast', fastLaneSign, wakeSlope, echelonStrength);
   return {
-    ds: -packLength,
+    ds,
     lateral: slowLat + (fastLat - slowLat) * smooth,
-    isAdvancing: true,
-    dsPerSlot: 0,
+    isAdvancing: t > 0.5,
+    dsPerSlot: -vStraight * Math.cos(Math.PI * t),
   };
 }
 
