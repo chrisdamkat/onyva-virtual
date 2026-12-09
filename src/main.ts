@@ -2,6 +2,7 @@ import './style.css';
 import gpxRaw from '../ONYVA27.gpx?raw';
 import { createPelotonSim, stepPelotonSim } from './peloton.ts';
 import { buildRoute, computeWaypoints, parseGpx } from './route.ts';
+import { ROUTE_STRUCTURES, applyStructures } from './structures.ts';
 import { ChaingangScene } from './scene.ts';
 import { ChaingangHud } from './hud.ts';
 
@@ -14,6 +15,7 @@ function boot(): void {
 
   const points = parseGpx(gpxRaw);
   const route = buildRoute(points);
+  applyStructures(route, ROUTE_STRUCTURES);
   const waypoints = computeWaypoints(route);
   const sim = createPelotonSim(route, waypoints);
 

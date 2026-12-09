@@ -116,7 +116,7 @@ export const DEFAULT_GROUP_CONFIGS: readonly GroupConfig[] = [
   { id: 6, name: 'Peloton Plaisir', targetKmh: 32, rolloutSec: 600, colorHex: 0xa855f7, cssColor: '#a855f7' },
 ];
 
-const _sample: RouteSample = { x: 0, z: 0, ele: 0, heading: 0, grade: 0, radius: 10000 };
+const _sample: RouteSample = { x: 0, z: 0, ele: 0, heading: 0, grade: 0, radius: 10000, ground: 0 };
 
 function clampRoadLat(lat: number): number {
   const maxLat = ROAD_HALF_WIDTH_M - 0.45;
@@ -435,6 +435,12 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
 
     const cornerCap = maxCornerSpeed(rAhead);
     desiredMs = Math.min(desiredMs, cornerCap);
+
+    // Ease off on bridge / viaduct ramps (constant-ish effort rather than constant speed)
+    sampleRoute(sim.route, g.leadS + 15, _sample);
+    if (_sample.grade > 0.01) {
+      desiredMs = Math.max(desiredMs * 0.7, desiredMs - (_sample.grade - 0.01) * 60);
+    }
 
     // Gradual, rideable peloton acceleration:
     // - Gentle rollout from standstill (~28–32 s to 30 km/h)

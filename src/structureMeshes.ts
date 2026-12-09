@@ -1,0 +1,465 @@
+import * as THREE from 'three';
+import { ROAD_HALF_WIDTH_M } from './peloton.ts';
+import { routeToWorld, sampleRoute, type Route, type RouteSample } from './route.ts';
+import {
+  VIADUCT_CLEARANCE_M,
+  VIADUCT_DECK_M,
+  distToRing,
+  pointInRing,
+  type RouteStructure,
+  type WaterBody,
+} from './structures.ts';
+import type { RouteHeightField } from './terrain.ts';
+
+const CARVED_DEPTH_M = 1.6;
+const BANK_INSET_M = 2.5;
+const LIP_WIDTH_M = 32;
+const CARVE_DILATION_M = 8;
+const WATER_GRID_M = 200;
+
+/** Spatial index of water bodies with their bank/surface heights, used for carving and placement. */
+export class WaterIndex {
+  readonly bodies: readonly WaterBody[];
+  readonly level: Float32Array;
+  private readonly heightField: RouteHeightField;
+  private readonly fallbackEle: number;
+  private readonly grid = new Map<number, number[]>();
+
+  constructor(bodies: readonly WaterBody[], heightField: RouteHeightField, fallbackEle: number) {
+    this.bodies = bodies;
+    this.heightField = heightField;
+    this.fallbackEle = fallbackEle;
+    this.level = new Float32Array(bodies.length);
+    bodies.forEach((b, i) => {
+      let minGround = Infinity;
+      for (let k = 0; k < b.ring.length; k += 2) {
+        minGround = Math.min(minGround, this.groundAt(b.ring[k], b.ring[k + 1]));
+      }
+      // Water is flat: keep it just below the lowest bank so it never floats above the land
+      this.level[i] = b.carved ? minGround - CARVED_DEPTH_M : minGround - 0.04;
+    });
+
+    bodies.forEach((b, i) => {
+      const pad = b.carved ? LIP_WIDTH_M : 4;
+      for (let gx = Math.floor((b.minX - pad) / WATER_GRID_M); gx <= Math.floor((b.maxX + pad) / WATER_GRID_M); gx++) {
+        for (let gz = Math.floor((b.minZ - pad) / WATER_GRID_M); gz <= Math.floor((b.maxZ + pad) / WATER_GRID_M); gz++) {
+          const key = gx * 100000 + gz;
+          let bucket = this.grid.get(key);
+          if (!bucket) {
+            bucket = [];
+            this.grid.set(key, bucket);
+          }
+          bucket.push(i);
+        }
+      }
+    });
+  }
+
+  private candidates(x: number, z: number): number[] {
+    return this.grid.get(Math.floor(x / WATER_GRID_M) * 100000 + Math.floor(z / WATER_GRID_M)) ?? [];
+  }
+
+  /** Surrounding ground level at (x, z). */
+  groundAt(x: number, z: number): number {
+    return this.heightField.heightAt(x, z, this.fallbackEle);
+  }
+
+  /** Terrain height to use inside/near a carved channel, or null when the point is dry land. */
+  carvedHeightAt(x: number, z: number): number | null {
+    for (const i of this.candidates(x, z)) {
+      const b = this.bodies[i];
+      if (!b.carved || x < b.minX - CARVE_DILATION_M || x > b.maxX + CARVE_DILATION_M) continue;
+      if (z < b.minZ - CARVE_DILATION_M || z > b.maxZ + CARVE_DILATION_M) continue;
+      if (pointInRing(b.ring, x, z) || distToRing(b.ring, x, z) < CARVE_DILATION_M) {
+        return this.level[i] - 0.9;
+      }
+    }
+    return null;
+  }
+
+  /** True when (x, z) is on water or within `margin` metres of its edge. */
+  isWater(x: number, z: number, margin: number): boolean {
+    for (const i of this.candidates(x, z)) {
+      const b = this.bodies[i];
+      if (x < b.minX - margin || x > b.maxX + margin || z < b.minZ - margin || z > b.maxZ + margin) continue;
+      if (pointInRing(b.ring, x, z) || (margin > 0 && distToRing(b.ring, x, z) < margin)) return true;
+    }
+    return false;
+  }
+
+  /** True when (x, z) lies inside a carved body other than `except`. */
+  insideOtherCarved(x: number, z: number, except: number): boolean {
+    for (const i of this.candidates(x, z)) {
+      if (i === except || !this.bodies[i].carved) continue;
+      const b = this.bodies[i];
+      if (x < b.minX || x > b.maxX || z < b.minZ || z > b.maxZ) continue;
+      if (pointInRing(b.ring, x, z)) return true;
+    }
+    return false;
+  }
+}
+
+/** Insert vertices so no ring edge is longer than `maxSeg` metres. */
+function densifyRing(ring: readonly number[], maxSeg: number): number[] {
+  const n = ring.length / 2;
+  const out: number[] = [];
+  for (let i = 0; i < n; i++) {
+    const j = (i + 1) % n;
+    const ax = ring[i * 2];
+    const az = ring[i * 2 + 1];
+    const dx = ring[j * 2] - ax;
+    const dz = ring[j * 2 + 1] - az;
+    const k = Math.max(1, Math.ceil(Math.hypot(dx, dz) / maxSeg));
+    for (let q = 0; q < k; q++) out.push(ax + (dx * q) / k, az + (dz * q) / k);
+  }
+  return out;
+}
+
+/** Offset each ring vertex along its outward miter normal (negative distance = inward). */
+function offsetRing(ring: readonly number[], dist: number): number[] {
+  const n = ring.length / 2;
+  let area = 0;
+  for (let i = 0; i < n; i++) {
+    const j = (i + 1) % n;
+    area += ring[i * 2] * ring[j * 2 + 1] - ring[j * 2] * ring[i * 2 + 1];
+  }
+  // Outward normal of edge (dx, dz) is (dz, -dx) for counter-clockwise rings in (x, z)
+  const sign = area >= 0 ? 1 : -1;
+  const out: number[] = new Array(ring.length);
+  for (let i = 0; i < n; i++) {
+    const p = (i - 1 + n) % n;
+    const q = (i + 1) % n;
+    let e0x = ring[i * 2] - ring[p * 2];
+    let e0z = ring[i * 2 + 1] - ring[p * 2 + 1];
+    let e1x = ring[q * 2] - ring[i * 2];
+    let e1z = ring[q * 2 + 1] - ring[i * 2 + 1];
+    const l0 = Math.hypot(e0x, e0z) || 1;
+    const l1 = Math.hypot(e1x, e1z) || 1;
+    e0x /= l0;
+    e0z /= l0;
+    e1x /= l1;
+    e1z /= l1;
+    let nx = sign * (e0z + e1z);
+    let nz = sign * (-e0x - e1x);
+    const nl = Math.hypot(nx, nz) || 1;
+    nx /= nl;
+    nz /= nl;
+    // Miter length correction, clamped to avoid spikes at sharp corners
+    const cosHalf = Math.max(0.5, nx * sign * e1z - nz * sign * e1x);
+    const d = dist / cosHalf;
+    out[i * 2] = ring[i * 2] + nx * d;
+    out[i * 2 + 1] = ring[i * 2 + 1] + nz * d;
+  }
+  return out;
+}
+
+/** Real TOP10NL canals, streams and ponds: water surface, sloped banks and a grass lip over the carved terrain. */
+export function buildWaterMeshes(
+  water: WaterIndex,
+  groundMaterial: THREE.Material,
+  groundColor: (x: number, z: number) => THREE.Color,
+  grassUvTileM: number,
+): THREE.Group {
+  const group = new THREE.Group();
+  const surfPos: number[] = [];
+  const surfIdx: number[] = [];
+  const bankPos: number[] = [];
+  const bankIdx: number[] = [];
+  const lipPos: number[] = [];
+  const lipCol: number[] = [];
+  const lipUv: number[] = [];
+  const lipIdx: number[] = [];
+
+  water.bodies.forEach((b, bi) => {
+    const n = b.ring.length / 2;
+    const level = water.level[bi];
+
+    // Water surface (triangulated polygon)
+    const contour: THREE.Vector2[] = [];
+    for (let i = 0; i < n; i++) contour.push(new THREE.Vector2(b.ring[i * 2], b.ring[i * 2 + 1]));
+    const tris = THREE.ShapeUtils.triangulateShape(contour, []);
+    const base = surfPos.length / 3;
+    for (let i = 0; i < n; i++) surfPos.push(b.ring[i * 2], level, b.ring[i * 2 + 1]);
+    for (const t of tris) surfIdx.push(base + t[0], base + t[1], base + t[2]);
+
+    if (!b.carved) return;
+
+    // Banks and lip follow the local ground, so densify long straight canal edges first
+    const ring = densifyRing(b.ring, 15);
+    const m = ring.length / 2;
+    const ringY = new Float32Array(m);
+    for (let i = 0; i < m; i++) ringY[i] = water.groundAt(ring[i * 2], ring[i * 2 + 1]) - 0.12;
+
+    // Sloped bank from the ring edge down to just below the water surface
+    const inner = offsetRing(ring, -BANK_INSET_M);
+    const bBase = bankPos.length / 3;
+    for (let i = 0; i < m; i++) {
+      bankPos.push(ring[i * 2], ringY[i], ring[i * 2 + 1]);
+      bankPos.push(inner[i * 2], level - 0.15, inner[i * 2 + 1]);
+    }
+    for (let i = 0; i < m; i++) {
+      const j = (i + 1) % m;
+      const a0 = bBase + i * 2;
+      const a1 = bBase + j * 2;
+      bankIdx.push(a0, a0 + 1, a1, a0 + 1, a1 + 1, a1);
+    }
+
+    // Grass lip covering the coarse terrain carve around the channel
+    const outer = offsetRing(ring, LIP_WIDTH_M);
+    const lBase = lipPos.length / 3;
+    for (let i = 0; i < m; i++) {
+      let ox = outer[i * 2];
+      let oz = outer[i * 2 + 1];
+      if (water.insideOtherCarved(ox, oz, bi)) {
+        ox = ring[i * 2];
+        oz = ring[i * 2 + 1];
+      }
+      const c0 = groundColor(ring[i * 2], ring[i * 2 + 1]);
+      lipPos.push(ring[i * 2], ringY[i], ring[i * 2 + 1], ox, water.groundAt(ox, oz) - 0.12, oz);
+      lipCol.push(c0.r, c0.g, c0.b, c0.r, c0.g, c0.b);
+      lipUv.push(ring[i * 2] / grassUvTileM, ring[i * 2 + 1] / grassUvTileM, ox / grassUvTileM, oz / grassUvTileM);
+    }
+    for (let i = 0; i < m; i++) {
+      const j = (i + 1) % m;
+      const a0 = lBase + i * 2;
+      const a1 = lBase + j * 2;
+      lipIdx.push(a0, a0 + 1, a1, a0 + 1, a1 + 1, a1);
+    }
+  });
+
+  const surfGeo = new THREE.BufferGeometry();
+  surfGeo.setAttribute('position', new THREE.Float32BufferAttribute(surfPos, 3));
+  surfGeo.setIndex(surfIdx);
+  surfGeo.computeVertexNormals();
+  const surface = new THREE.Mesh(
+    surfGeo,
+    new THREE.MeshPhongMaterial({
+      color: 0x2b5876,
+      specular: 0x9fc6e0,
+      shininess: 90,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
+    }),
+  );
+
+  const bankGeo = new THREE.BufferGeometry();
+  bankGeo.setAttribute('position', new THREE.Float32BufferAttribute(bankPos, 3));
+  bankGeo.setIndex(bankIdx);
+  bankGeo.computeVertexNormals();
+  const bank = new THREE.Mesh(bankGeo, new THREE.MeshLambertMaterial({ color: 0x5d6b3f, side: THREE.DoubleSide }));
+
+  const lipGeo = new THREE.BufferGeometry();
+  lipGeo.setAttribute('position', new THREE.Float32BufferAttribute(lipPos, 3));
+  lipGeo.setAttribute('color', new THREE.Float32BufferAttribute(lipCol, 3));
+  lipGeo.setAttribute('uv', new THREE.Float32BufferAttribute(lipUv, 2));
+  lipGeo.setIndex(lipIdx);
+  lipGeo.computeVertexNormals();
+  const lip = new THREE.Mesh(lipGeo, groundMaterial);
+
+  for (const m of [surface, bank, lip]) {
+    m.frustumCulled = false;
+    group.add(m);
+  }
+  return group;
+}
+
+/** True when route distance s is on the deck of a bridge/viaduct (no verge or embankment there). */
+export function isOnDeck(structures: readonly RouteStructure[], s: number, pad = 1): boolean {
+  for (const st of structures) {
+    if (st.type !== 'underpass' && s >= st.s0 - pad && s <= st.s1 + pad) return true;
+  }
+  return false;
+}
+
+/** Bridge decks, girders, railings and abutments for the route, plus viaducts over underpasses. */
+export function buildStructureMeshes(
+  route: Route,
+  structures: readonly RouteStructure[],
+  startS: number,
+  endS: number,
+): THREE.Group {
+  const group = new THREE.Group();
+  const sample: RouteSample = { x: 0, z: 0, ele: 0, heading: 0, grade: 0, radius: 10000, ground: 0 };
+  const world = { x: 0, y: 0, z: 0 };
+  const dummy = new THREE.Object3D();
+  const concrete = new THREE.MeshLambertMaterial({ color: 0xa3a8ae, side: THREE.DoubleSide });
+  const darkConcrete = new THREE.MeshLambertMaterial({ color: 0x7b8087 });
+  const steel = new THREE.MeshLambertMaterial({ color: 0x5b6573 });
+  const white = new THREE.MeshLambertMaterial({ color: 0xeef2f6 });
+  const red = new THREE.MeshLambertMaterial({ color: 0xc62828 });
+
+  const girderPos: number[] = [];
+  const girderIdx: number[] = [];
+  const railPos: number[] = [];
+  const railIdx: number[] = [];
+  const posts: Array<{ x: number; y: number; z: number; rot: number; white: boolean }> = [];
+  const halfW = ROAD_HALF_WIDTH_M + 0.55;
+
+  for (const st of structures) {
+    if (st.s1 < startS || st.s0 > endS) continue;
+
+    if (st.type === 'underpass') {
+      group.add(buildViaduct(route, st, concrete, darkConcrete, sample));
+      continue;
+    }
+
+    const depth = st.type === 'stream' || st.type === 'minor' ? 0.55 : 1.3;
+    const isWhite = st.type === 'stream' || st.type === 'minor';
+    const sStart = st.s0 - 1;
+    const sEnd = st.s1 + 1;
+    const steps = Math.max(2, Math.ceil((sEnd - sStart) / 2));
+
+    for (const side of [-1, 1]) {
+      const gBase = girderPos.length / 3;
+      const rBase = railPos.length / 3;
+      for (let k = 0; k <= steps; k++) {
+        const s = sStart + ((sEnd - sStart) * k) / steps;
+        sampleRoute(route, s, sample);
+        routeToWorld(sample, side * halfW, world);
+        const top = sample.ele + 0.06;
+        // Girder face (outer side) and underside to the centreline
+        girderPos.push(world.x, top, world.z, world.x, top - depth, world.z);
+        routeToWorld(sample, 0, world);
+        girderPos.push(world.x, top - depth, world.z);
+        // Railing top bar
+        routeToWorld(sample, side * (halfW + 0.05), world);
+        railPos.push(world.x, top + 0.95, world.z, world.x, top + 1.12, world.z);
+        posts.push({ x: world.x, y: top, z: world.z, rot: -sample.heading, white: isWhite });
+      }
+      for (let k = 0; k < steps; k++) {
+        const a = gBase + k * 3;
+        const b = a + 3;
+        girderIdx.push(a, a + 1, b, a + 1, b + 1, b);
+        girderIdx.push(a + 1, a + 2, b + 1, a + 2, b + 2, b + 1);
+        const r = rBase + k * 2;
+        railIdx.push(r, r + 1, r + 2, r + 1, r + 3, r + 2);
+      }
+    }
+
+    // Abutments at both ends, from the deck down into the ground / canal bank
+    for (const s of [st.s0, st.s1]) {
+      sampleRoute(route, s, sample);
+      const bottom = sample.ground - (st.type === 'canal' || st.type === 'movable' ? 2.2 : 1.0);
+      const height = sample.ele - depth - bottom;
+      if (height <= 0.1) continue;
+      const abut = new THREE.Mesh(new THREE.BoxGeometry(halfW * 2 + 0.8, height, 1.4), darkConcrete);
+      abut.position.set(sample.x, bottom + height / 2, sample.z);
+      abut.rotation.y = -sample.heading;
+      group.add(abut);
+    }
+
+    // Lift towers make the movable Wilhelminakanaal bridge recognisable from afar
+    if (st.type === 'movable') {
+      for (const s of [st.s0 + 1.5, st.s1 - 1.5]) {
+        sampleRoute(route, s, sample);
+        const towerH = 11;
+        for (const side of [-1, 1]) {
+          routeToWorld(sample, side * (halfW + 0.7), world);
+          const tower = new THREE.Mesh(new THREE.BoxGeometry(0.9, towerH, 0.9), white);
+          tower.position.set(world.x, sample.ele + towerH / 2, world.z);
+          tower.rotation.y = -sample.heading;
+          const cap = new THREE.Mesh(new THREE.BoxGeometry(1.1, 1.2, 1.1), red);
+          cap.position.set(world.x, sample.ele + towerH + 0.6, world.z);
+          cap.rotation.y = -sample.heading;
+          group.add(tower, cap);
+        }
+        const beam = new THREE.Mesh(new THREE.BoxGeometry(halfW * 2 + 2.4, 0.8, 0.8), white);
+        beam.position.set(sample.x, sample.ele + towerH - 0.4, sample.z);
+        beam.rotation.y = -sample.heading;
+        group.add(beam);
+      }
+    }
+  }
+
+  const girderGeo = new THREE.BufferGeometry();
+  girderGeo.setAttribute('position', new THREE.Float32BufferAttribute(girderPos, 3));
+  girderGeo.setIndex(girderIdx);
+  girderGeo.computeVertexNormals();
+  const girders = new THREE.Mesh(girderGeo, concrete);
+
+  const railGeo = new THREE.BufferGeometry();
+  railGeo.setAttribute('position', new THREE.Float32BufferAttribute(railPos, 3));
+  railGeo.setIndex(railIdx);
+  railGeo.computeVertexNormals();
+  const rails = new THREE.Mesh(railGeo, new THREE.MeshLambertMaterial({ color: 0x8b96a3, side: THREE.DoubleSide }));
+
+  for (const m of [girders, rails]) {
+    m.frustumCulled = false;
+    group.add(m);
+  }
+
+  for (const isWhite of [false, true]) {
+    const list = posts.filter((p) => p.white === isWhite);
+    if (list.length === 0) continue;
+    const inst = new THREE.InstancedMesh(new THREE.BoxGeometry(0.07, 1.1, 0.07), isWhite ? white : steel, list.length);
+    list.forEach((p, i) => {
+      dummy.position.set(p.x, p.y + 0.55, p.z);
+      dummy.rotation.set(0, p.rot, 0);
+      dummy.updateMatrix();
+      inst.setMatrixAt(i, dummy.matrix);
+    });
+    inst.instanceMatrix.needsUpdate = true;
+    inst.frustumCulled = false;
+    group.add(inst);
+  }
+  return group;
+}
+
+/** Concrete motorway viaduct deck over an underpass, with parapets and side walls along the route. */
+function buildViaduct(
+  route: Route,
+  st: RouteStructure,
+  concrete: THREE.Material,
+  darkConcrete: THREE.Material,
+  sample: RouteSample,
+): THREE.Group {
+  const g = new THREE.Group();
+  const mid = (st.s0 + st.s1) / 2;
+  sampleRoute(route, mid, sample);
+  const ground = sample.ground;
+  const roadLow = ground + st.rise;
+  const deckBottom = roadLow + VIADUCT_CLEARANCE_M;
+  const deckTop = deckBottom + VIADUCT_DECK_M;
+  const dirX = st.dirX ?? Math.cos(sample.heading);
+  const dirZ = st.dirZ ?? Math.sin(sample.heading);
+  const cx = st.crossX ?? sample.x;
+  const cz = st.crossZ ?? sample.z;
+
+  // Footprint width measured perpendicular to the viaduct direction
+  const routeDirX = Math.sin(sample.heading);
+  const routeDirZ = -Math.cos(sample.heading);
+  const sinA = Math.max(0.35, Math.abs(routeDirX * dirZ - routeDirZ * dirX));
+  const deckWidth = Math.max(14, (st.s1 - st.s0) * sinA);
+  const deckLen = 60;
+  const yaw = -Math.atan2(dirZ, dirX);
+
+  const deck = new THREE.Mesh(new THREE.BoxGeometry(deckLen, VIADUCT_DECK_M, deckWidth), concrete);
+  deck.position.set(cx, (deckBottom + deckTop) / 2, cz);
+  deck.rotation.y = yaw;
+  g.add(deck);
+
+  for (const side of [-1, 1]) {
+    const parapet = new THREE.Mesh(new THREE.BoxGeometry(deckLen, 1.0, 0.35), darkConcrete);
+    // Local +z after yaw maps to the viaduct's right-hand side
+    const ox = -dirZ * side * (deckWidth / 2 - 0.2);
+    const oz = dirX * side * (deckWidth / 2 - 0.2);
+    parapet.position.set(cx + ox, deckTop + 0.5, cz + oz);
+    parapet.rotation.y = yaw;
+    g.add(parapet);
+  }
+
+  // Abutment walls along both sides of the route under the deck
+  const wallLen = (st.s1 - st.s0) + 2;
+  const wallH = deckBottom - roadLow + 0.4;
+  for (const side of [-1, 1]) {
+    const latX = Math.cos(sample.heading) * side * (ROAD_HALF_WIDTH_M + 2.2);
+    const latZ = Math.sin(sample.heading) * side * (ROAD_HALF_WIDTH_M + 2.2);
+    const wall = new THREE.Mesh(new THREE.BoxGeometry(0.9, wallH, wallLen), darkConcrete);
+    wall.position.set(sample.x + latX, roadLow - 0.4 + wallH / 2, sample.z + latZ);
+    wall.rotation.y = -sample.heading;
+    g.add(wall);
+  }
+  return g;
+}

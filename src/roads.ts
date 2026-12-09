@@ -16,6 +16,8 @@ export interface SideRoad {
   width: number;
   /** Elevated level (1 = viaduct over the route), 0 = ground level. */
   level: number;
+  /** Index into ROUTE_STRUCTURES when this road is lifted onto a viaduct over the route. */
+  overpass?: number;
   name?: string;
   /** Flat [x0, z0, x1, z1, ...] in the route's local metre frame. */
   points: number[];
@@ -34,7 +36,7 @@ export interface RouteJunction {
 }
 
 interface RawRoads {
-  roads: Array<{ k: number; w: number; l?: number; n?: string; p: number[] }>;
+  roads: Array<{ k: number; w: number; l?: number; n?: string; o?: number; p: number[] }>;
   junctions: Array<{ s: number; d: number; k: number; n?: string }>;
 }
 
@@ -72,6 +74,7 @@ export class RoadNetwork {
         kind: r.k as RoadKindCode,
         width: r.w,
         level: r.l ?? 0,
+        overpass: r.o,
         name: r.n,
         points: r.p,
         minX,

@@ -1,7 +1,15 @@
 import * as THREE from 'three';
 import { ROUTE_ENV, biomeAt, type BiomeType } from './environment.ts';
 import { ROAD_NETWORK, ROAD_STYLE, RoadKind, type RoadNetwork } from './roads.ts';
-import { RouteHeightField } from './terrain.ts';
+import { ROUTE_STRUCTURES, WATER_BODIES, overpassLift, rampLength } from './structures.ts';
+import { WaterIndex, buildStructureMeshes, buildWaterMeshes, isOnDeck } from './structureMeshes.ts';
+import {
+  RouteHeightField,
+  TERRAIN_OFFSET_M,
+  VERGE_INNER_M,
+  VERGE_OUTER_M,
+  vergeHeight,
+} from './terrain.ts';
 import {
   DEFAULT_GROUP_CONFIGS,
   ROAD_HALF_WIDTH_M,
@@ -106,7 +114,6 @@ function createGrassTexture(): THREE.CanvasTexture {
 }
 
 const GRASS_UV_TILE_M = 22;
-const TERRAIN_OFFSET_M = -0.18;
 
 const BIOME_GROUND: Record<BiomeType, THREE.Color> = {
   forest: new THREE.Color(0x3d5f31),
@@ -135,15 +142,24 @@ function createGroundMaterial(): THREE.MeshLambertMaterial {
 class TerrainTile {
   readonly mesh: THREE.Mesh;
   private readonly heightField: RouteHeightField;
+  private readonly water: WaterIndex;
   private readonly route: Route;
   private readonly size: number;
   private readonly segments: number;
   private centerX = Infinity;
   private centerZ = Infinity;
 
-  constructor(route: Route, heightField: RouteHeightField, material: THREE.Material, size = 1800, segments = 60) {
+  constructor(
+    route: Route,
+    heightField: RouteHeightField,
+    water: WaterIndex,
+    material: THREE.Material,
+    size = 1800,
+    segments = 90,
+  ) {
     this.route = route;
     this.heightField = heightField;
+    this.water = water;
     this.size = size;
     this.segments = segments;
     const geo = new THREE.PlaneGeometry(size, size, segments, segments);
@@ -171,8 +187,10 @@ class TerrainTile {
         const x = this.centerX - half + ix * cell;
         const z = this.centerZ - half + iz * cell;
         const ni = this.heightField.nearestIndex(x, z);
-        const ele = ni >= 0 ? this.route.ele[ni] : fallbackEle;
-        pos.setXYZ(idx, x, ele + TERRAIN_OFFSET_M, z);
+        // Canals are carved into the ground; underpass cuttings follow the dipping road
+        const carved = this.water.carvedHeightAt(x, z);
+        const ele = carved ?? this.heightField.terrainAt(x, z, ni, fallbackEle);
+        pos.setXYZ(idx, x, ele, z);
         uv.setXY(idx, x / GRASS_UV_TILE_M, z / GRASS_UV_TILE_M);
         const c = BIOME_GROUND[ni >= 0 ? biomeAt(ROUTE_ENV, ni * this.route.step) : 'farmland'];
         col.setXYZ(idx, c.r, c.g, c.b);
@@ -231,8 +249,8 @@ function buildRoadAndVerge(
   const vergeCol = new Float32Array(count * 4 * 3);
   const vergeIdx = new Uint32Array((count - 1) * 18);
 
-  const halfW = ROAD_HALF_WIDTH_M + 0.55; // includes red fietspad shoulder
-  const vergeOuterW = 12;
+  const halfW = VERGE_INNER_M; // road incl. red fietspad shoulder; verge starts here
+  const vergeOuterW = VERGE_OUTER_M;
   const uvTileM = 12;
 
   for (let i = 0; i < count; i++) {
@@ -265,7 +283,7 @@ function buildRoadAndVerge(
     const ox = cosH * vergeOuterW;
     const oz = sinH * vergeOuterW;
     const innerY = route.ele[j] - 0.03;
-    const outerY = route.ele[j] + TERRAIN_OFFSET_M + 0.02;
+    const outerY = route.groundEle[j] + TERRAIN_OFFSET_M + 0.02;
     const vx = [x - ox, x - rx, x + rx, x + ox];
     const vz = [z - oz, z - rz, z + rz, z + oz];
     const vy = [outerY, innerY, innerY, outerY];
@@ -296,11 +314,16 @@ function buildRoadAndVerge(
       indices[idx + 4] = d;
       indices[idx + 5] = c;
 
-      // 3 quads across the 4 verge vertices
+      // 3 quads across the 4 verge vertices (none on bridge decks, where the span is open)
+      const onDeck = isOnDeck(ROUTE_STRUCTURES, j * step) || isOnDeck(ROUTE_STRUCTURES, (j + 1) * step);
       const base = i * 4;
       const next = (i + 1) * 4;
       let vi = i * 18;
       for (let q = 0; q < 3; q++) {
+        if (onDeck) {
+          for (let k = 0; k < 6; k++) vergeIdx[vi++] = base;
+          continue;
+        }
         vergeIdx[vi++] = base + q;
         vergeIdx[vi++] = base + q + 1;
         vergeIdx[vi++] = next + q;
@@ -358,6 +381,13 @@ function buildSideRoads(
   const sMin = startS - 400;
   const sMax = endS + 400;
   const maxPieceM = 20;
+  const reliefPieceM = 3;
+  // Short pieces where the road crosses a bridge embankment or underpass cutting, so it follows the slope
+  const nearRelief = (x: number, z: number): boolean => {
+    const ni = heightField.nearestIndex(x, z);
+    if (ni < 0 || Math.abs(route.ele[ni] - route.groundEle[ni]) < 0.05) return false;
+    return Math.hypot(x - route.x[ni], z - route.z[ni]) < VERGE_OUTER_M + 25;
+  };
 
   for (const road of network.roads) {
     const p = road.points;
@@ -367,7 +397,9 @@ function buildSideRoads(
     for (let i = 0; i + 3 < p.length; i += 2) {
       const dx = p[i + 2] - p[i];
       const dz = p[i + 3] - p[i + 1];
-      const n = Math.max(1, Math.ceil(Math.hypot(dx, dz) / maxPieceM));
+      let relief = false;
+      for (let q = 0; q <= 4 && !relief; q++) relief = nearRelief(p[i] + (dx * q) / 4, p[i + 1] + (dz * q) / 4);
+      const n = Math.max(1, Math.ceil(Math.hypot(dx, dz) / (relief ? reliefPieceM : maxPieceM)));
       for (let k = 0; k < n; k++) {
         xs.push(p[i] + (dx * k) / n);
         zs.push(p[i + 1] + (dz * k) / n);
@@ -382,6 +414,16 @@ function buildSideRoads(
 
     const half = road.width / 2;
     const lift = road.level > 0 ? 5.5 : 0.02;
+    const fallback = route.groundEle[Math.max(0, midIdx)];
+    // Ground-level roads follow embankments/cuttings beside the route; viaduct roads ramp over it
+    const heightAt = (x: number, z: number): number => {
+      const ni = heightField.nearestIndex(x, z);
+      if (road.overpass !== undefined) {
+        return heightField.groundAtIndex(ni, fallback) + lift + overpassLift(road.overpass, x, z);
+      }
+      if (road.level > 0) return heightField.groundAtIndex(ni, fallback) + lift;
+      return heightField.sideSurfaceAt(x, z, ni, fallback) + lift;
+    };
     color.setHex(ROAD_STYLE[road.kind].color);
     const base = positions.length / 3;
     const n = xs.length;
@@ -396,9 +438,11 @@ function buildSideRoads(
       // Right-hand perpendicular in this frame
       const rx = -dz * half;
       const rz = dx * half;
-      const ni = heightField.nearestIndex(xs[i], zs[i]);
-      const y = (ni >= 0 ? route.ele[ni] : route.ele[midIdx]) + lift;
-      positions.push(xs[i] - rx, y, zs[i] - rz, xs[i] + rx, y, zs[i] + rz);
+      const lx = xs[i] - rx;
+      const lz = zs[i] - rz;
+      const qx = xs[i] + rx;
+      const qz = zs[i] + rz;
+      positions.push(lx, heightAt(lx, lz), lz, qx, heightAt(qx, qz), qz);
       colors.push(color.r, color.g, color.b, color.r, color.g, color.b);
       if (i < n - 1) {
         const v = base + i * 2;
@@ -427,7 +471,7 @@ function buildSideRoads(
 /** White give-way "shark teeth" and Dutch street-name signs where real side roads join the route. */
 function buildJunctions(network: RoadNetwork, route: Route, startS: number, endS: number): THREE.Group {
   const group = new THREE.Group();
-  const sample: RouteSample = { x: 0, z: 0, ele: 0, heading: 0, grade: 0, radius: 10000 };
+  const sample: RouteSample = { x: 0, z: 0, ele: 0, heading: 0, grade: 0, radius: 10000, ground: 0 };
   const world = { x: 0, y: 0, z: 0 };
   const dummy = new THREE.Object3D();
 
@@ -447,15 +491,18 @@ function buildJunctions(network: RoadNetwork, route: Route, startS: number, endS
 
   const teeth: Array<{ x: number; y: number; z: number; rot: number }> = [];
   for (const j of network.junctions) {
-    if (j.s < startS || j.s > endS || j.kind === RoadKind.Foot) continue;
+    if (j.s < startS || j.s > endS || j.kind === RoadKind.Foot || isOnDeck(ROUTE_STRUCTURES, j.s, 2)) continue;
     const sides: Array<-1 | 1> = j.side === 0 ? [-1, 1] : [j.side];
     const span = j.kind === RoadKind.Major ? 3.2 : j.kind === RoadKind.Cycle ? 1.3 : 1.9;
     for (const side of sides) {
       for (let d = -span; d <= span + 0.01; d += 0.65) {
         sampleRoute(route, j.s + d, sample);
-        routeToWorld(sample, side * (ROAD_HALF_WIDTH_M + 0.95), world);
+        const lateral = side * (ROAD_HALF_WIDTH_M + 0.95);
+        routeToWorld(sample, lateral, world);
+        // Sit on the side road surface, which follows any bridge embankment or underpass cutting
+        const y = vergeHeight(sample.ele, sample.ground, Math.abs(lateral) + 0.27) + 0.05;
         // Teeth point away from the main road, toward the yielding side-road traffic
-        teeth.push({ x: world.x, y: world.y + 0.05, z: world.z, rot: -sample.heading + side * (Math.PI / 2) });
+        teeth.push({ x: world.x, y, z: world.z, rot: -sample.heading + side * (Math.PI / 2) });
       }
       if (j.name) {
         group.add(createRoadsideSign(route, j.s - 7, j.name, '#1e3a8a', '#ffffff', side, true));
@@ -486,7 +533,7 @@ function buildGantry(
   bgColor: string,
   fgColor: string,
 ): THREE.Group {
-  const sample: RouteSample = { x: 0, z: 0, ele: 0, heading: 0, grade: 0, radius: 10000 };
+  const sample: RouteSample = { x: 0, z: 0, ele: 0, heading: 0, grade: 0, radius: 10000, ground: 0 };
   sampleRoute(route, s, sample);
 
   const group = new THREE.Group();
@@ -522,13 +569,16 @@ function createRoadsideSign(
   side: -1 | 1 = 1,
   small = false,
 ): THREE.Group {
-  const sample: RouteSample = { x: 0, z: 0, ele: 0, heading: 0, grade: 0, radius: 10000 };
+  const sample: RouteSample = { x: 0, z: 0, ele: 0, heading: 0, grade: 0, radius: 10000, ground: 0 };
   const world = { x: 0, y: 0, z: 0 };
+  const lateral = side * (ROAD_HALF_WIDTH_M + (small ? 1.6 : 2.1));
   sampleRoute(route, s, sample);
-  routeToWorld(sample, side * (ROAD_HALF_WIDTH_M + (small ? 1.6 : 2.1)), world);
+  routeToWorld(sample, lateral, world);
+  // Stand on the verge (embankment/cutting slope), except on bridge decks where it is mounted at deck level
+  const baseY = isOnDeck(ROUTE_STRUCTURES, s, 0) ? sample.ele : vergeHeight(sample.ele, sample.ground, lateral);
 
   const g = new THREE.Group();
-  g.position.set(world.x, world.y, world.z);
+  g.position.set(world.x, baseY, world.z);
   g.rotation.y = -sample.heading;
 
   const poleH = small ? 2.4 : 2.7;
@@ -602,10 +652,11 @@ function buildBrabantScenery(
   startS: number,
   endS: number,
   network: RoadNetwork,
+  water: WaterIndex,
 ): THREE.Group {
   const group = new THREE.Group();
   const rand = mulberry32(1900);
-  const sample: RouteSample = { x: 0, z: 0, ele: 0, heading: 0, grade: 0, radius: 10000 };
+  const sample: RouteSample = { x: 0, z: 0, ele: 0, heading: 0, grade: 0, radius: 10000, ground: 0 };
   const world = { x: 0, y: 0, z: 0 };
   const dummy = new THREE.Object3D();
 
@@ -616,15 +667,21 @@ function buildBrabantScenery(
   for (let s = startS; s <= endS; s += 20) {
     const biome = biomeAt(ROUTE_ENV, s);
     sampleRoute(route, s, sample);
+    // Keep trees off real roads, out of water, and clear of bridge embankments / underpass cuttings
+    const raised = Math.abs(sample.ele - sample.ground) > 0.4;
+    const place = (offset: number, margin: number): boolean => {
+      if (raised && Math.abs(offset) < 16) return false;
+      routeToWorld(sample, offset, world);
+      world.y = sample.ground;
+      return !network.isNearRoad(world.x, world.z, margin) && !water.isWater(world.x, world.z, 2.5);
+    };
 
     if (biome === 'forest') {
       // Dense Kempen woods on both sides (3 rows deep)
       for (const side of [-1, 1]) {
         for (let row = 0; row < 3; row++) {
           if (rand() < 0.16) continue;
-          const offset = side * (7.2 + row * 10 + rand() * 8.5);
-          routeToWorld(sample, offset, world);
-          if (network.isNearRoad(world.x, world.z, 1.8)) continue;
+          if (!place(side * (7.2 + row * 10 + rand() * 8.5), 1.8)) continue;
           const item = { x: world.x, y: world.y, z: world.z, scale: 0.85 + rand() * 0.8, tint: rand() };
           if (rand() < 0.58) pines.push(item);
           else oaks.push(item);
@@ -634,18 +691,14 @@ function buildBrabantScenery(
       // Open Brabant polder: occasional avenue oaks so crosswind openness is felt
       for (const side of [-1, 1]) {
         if (rand() < 0.72) continue;
-        const offset = side * (6.8 + rand() * 24);
-        routeToWorld(sample, offset, world);
-        if (network.isNearRoad(world.x, world.z, 1.8)) continue;
+        if (!place(side * (6.8 + rand() * 24), 1.8)) continue;
         oaks.push({ x: world.x, y: world.y, z: world.z, scale: 0.75 + rand() * 0.7, tint: rand() });
       }
     } else if (biome === 'urban') {
       // Sparse street trees
       for (const side of [-1, 1]) {
         if (rand() < 0.78) continue;
-        const offset = side * (6.5 + rand() * 6);
-        routeToWorld(sample, offset, world);
-        if (network.isNearRoad(world.x, world.z, 1.5)) continue;
+        if (!place(side * (6.5 + rand() * 6), 1.5)) continue;
         oaks.push({ x: world.x, y: world.y, z: world.z, scale: 0.65 + rand() * 0.4, tint: rand() });
       }
     }
@@ -719,13 +772,15 @@ function buildBrabantScenery(
     group.add(pTrunks, pCones);
   }
 
-  // 2. Instanced Dutch roadside reflector posts (strong speed cue!)
+  // 2. Instanced Dutch roadside reflector posts (strong speed cue!), replaced by railings on bridges
   const posts: Array<{ x: number; y: number; z: number; h: number }> = [];
   for (let s = startS; s <= endS; s += 45) {
+    if (isOnDeck(ROUTE_STRUCTURES, s, 4)) continue;
     sampleRoute(route, s, sample);
     for (const side of [-1, 1]) {
-      routeToWorld(sample, side * (ROAD_HALF_WIDTH_M + 1.05), world);
-      posts.push({ x: world.x, y: world.y, z: world.z, h: sample.heading });
+      const lateral = side * (ROAD_HALF_WIDTH_M + 1.05);
+      routeToWorld(sample, lateral, world);
+      posts.push({ x: world.x, y: vergeHeight(sample.ele, sample.ground, lateral), z: world.z, h: sample.heading });
     }
   }
   const postGeo = new THREE.BoxGeometry(0.12, 0.85, 0.08);
@@ -756,10 +811,10 @@ function buildBrabantScenery(
     for (const side of sides) {
       const dist = biome === 'urban' ? 14 + rand() * 14 : 26 + rand() * 34;
       routeToWorld(sample, side * dist, world);
-      if (network.isNearRoad(world.x, world.z, 6.5)) continue;
+      if (network.isNearRoad(world.x, world.z, 6.5) || water.isWater(world.x, world.z, 7)) continue;
       houses.push({
         x: world.x,
-        y: world.y,
+        y: sample.ground,
         z: world.z,
         rot: -sample.heading + (biome === 'urban' ? 0 : rand() > 0.5 ? 0 : Math.PI / 2),
         scale: biome === 'urban' ? 0.72 + rand() * 0.35 : 0.9 + rand() * 0.45,
@@ -808,44 +863,17 @@ function buildBrabantScenery(
       placedVillageChurch.add(town.name);
       sampleRoute(route, town.s + 160, sample);
       routeToWorld(sample, -48, world);
-      group.add(buildChurchSpire(world.x, world.y, world.z, -sample.heading));
+      group.add(buildChurchSpire(world.x, sample.ground, world.z, -sample.heading));
     }
   }
 
-  // 5. Real Canal & River Crossings (Beatrixkanaal, Wilhelminakanaal, Beerze, etc.)
-  const waterMat = new THREE.MeshLambertMaterial({
-    color: 0x2563eb,
-    side: THREE.DoubleSide,
-    polygonOffset: true,
-    polygonOffsetFactor: -1,
-    polygonOffsetUnits: -1,
-  });
-  const railMat = new THREE.MeshLambertMaterial({ color: 0x94a3b8 });
-  for (const wc of ROUTE_ENV.waters) {
-    if (wc.s < startS || wc.s > endS) continue;
-    sampleRoute(route, wc.s, sample);
-    const canalWidth = wc.isCanal ? 26 : 11;
-    const waterPlane = new THREE.Mesh(new THREE.PlaneGeometry(240, canalWidth), waterMat);
-    waterPlane.rotation.order = 'YXZ';
-    waterPlane.rotation.y = -sample.heading;
-    waterPlane.rotation.x = -Math.PI / 2;
-    waterPlane.position.set(sample.x, sample.ele - 0.01, sample.z);
-    group.add(waterPlane);
-
-    // Steel bridge railings on both sides of the road over the water
-    const bridgeGroup = new THREE.Group();
-    bridgeGroup.position.set(sample.x, sample.ele, sample.z);
-    bridgeGroup.rotation.y = -sample.heading;
-    const railGeo = new THREE.BoxGeometry(0.16, 1.05, canalWidth + 4);
-    const leftRail = new THREE.Mesh(railGeo, railMat);
-    leftRail.position.set(-(ROAD_HALF_WIDTH_M + 0.7), 0.55, 0);
-    const rightRail = new THREE.Mesh(railGeo, railMat);
-    rightRail.position.set(ROAD_HALF_WIDTH_M + 0.7, 0.55, 0);
-    bridgeGroup.add(leftRail, rightRail);
-    group.add(bridgeGroup);
-
-    // Waterway name sign just before the bridge
-    group.add(createRoadsideSign(route, Math.max(startS, wc.s - 22), wc.name, '#0369a1', '#e0f2fe', -1));
+  // 5. Name signs ahead of real canal / stream bridges and viaducts
+  for (const st of ROUTE_STRUCTURES) {
+    if (st.s0 < startS || st.s0 > endS) continue;
+    const label = st.type === 'underpass' || st.type === 'overroad' ? 'Viaduct' : st.name;
+    if (!label) continue;
+    const signS = Math.max(startS, st.s0 - rampLength(st) - 12);
+    group.add(createRoadsideSign(route, signS, label, '#0369a1', '#e0f2fe', -1));
   }
 
   // 6. Special PDOK landmarks (Kapel, Eindhoven Airport control tower & hangar)
@@ -1017,8 +1045,8 @@ export class ChaingangScene {
   private readonly tmpScale = new THREE.Vector3();
   private readonly upAxis = new THREE.Vector3(0, 1, 0);
 
-  private readonly sample: RouteSample = { x: 0, z: 0, ele: 0, heading: 0, grade: 0, radius: 10000 };
-  private readonly sampleAhead: RouteSample = { x: 0, z: 0, ele: 0, heading: 0, grade: 0, radius: 10000 };
+  private readonly sample: RouteSample = { x: 0, z: 0, ele: 0, heading: 0, grade: 0, radius: 10000, ground: 0 };
+  private readonly sampleAhead: RouteSample = { x: 0, z: 0, ele: 0, heading: 0, grade: 0, radius: 10000, ground: 0 };
   private readonly worldPos = { x: 0, y: 0, z: 0 };
   private readonly camPos = new THREE.Vector3();
   private readonly camLook = new THREE.Vector3();
@@ -1062,19 +1090,26 @@ export class ChaingangScene {
     sun.position.set(-140, 85, -90); // Low golden-hour WNW evening sun
     this.scene.add(sun);
 
-    // Elevation-following, biome-coloured terrain tile that re-centres on the rider
+    // Elevation-following, biome-coloured terrain tile (with carved canals) that re-centres on the rider
     const groundMaterial = createGroundMaterial();
-    const heightField = new RouteHeightField(route);
-    this.terrain = new TerrainTile(route, heightField, groundMaterial);
+    const heightField = new RouteHeightField(route, (s) => isOnDeck(ROUTE_STRUCTURES, s));
+    const water = new WaterIndex(WATER_BODIES, heightField, route.groundEle[0]);
+    this.terrain = new TerrainTile(route, heightField, water, groundMaterial);
     this.scene.add(this.terrain.mesh);
 
-    // Road ribbon + verge, real TOP10NL side roads & junctions, and the Brabant environment
+    // Road ribbon + verge/embankments, bridges & viaducts, real canals, side roads & junctions
     const minS = Math.max(0, waypoints.collectionS - 300);
     const maxS = Math.min(route.length, waypoints.finishS + 300);
+    const groundColor = (x: number, z: number): THREE.Color => {
+      const ni = heightField.nearestIndex(x, z);
+      return BIOME_GROUND[ni >= 0 ? biomeAt(ROUTE_ENV, ni * route.step) : 'farmland'];
+    };
     this.scene.add(buildRoadAndVerge(route, minS, maxS, groundMaterial));
+    this.scene.add(buildStructureMeshes(route, ROUTE_STRUCTURES, minS, maxS));
+    this.scene.add(buildWaterMeshes(water, groundMaterial, groundColor, GRASS_UV_TILE_M));
     this.scene.add(buildSideRoads(ROAD_NETWORK, heightField, route, minS, maxS));
     this.scene.add(buildJunctions(ROAD_NETWORK, route, minS, maxS));
-    this.scene.add(buildBrabantScenery(route, minS, maxS, ROAD_NETWORK));
+    this.scene.add(buildBrabantScenery(route, minS, maxS, ROAD_NETWORK, water));
 
     // Event gantries
     this.scene.add(buildGantry(route, waypoints.collectionS, 'ONYVA 19:00 COLLECTION', '#1d4ed8', '#ffffff'));
