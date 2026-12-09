@@ -80,9 +80,9 @@ describe('double paceline & multi-group simulation', () => {
     expect(sim.groups[0].phase).toBe('chaingang');
     const powerAt90 = sim.player.powerW;
 
-    // Spin up cadence to 105 rpm -> power increases immediately
+    // Spin up cadence to 105 rpm -> power ramps smoothly upward
     sim.playerTargetCadenceRpm = 105;
-    stepPelotonSim(sim, 0.1);
+    advanceSimTime(sim, 1.5);
     expect(sim.player.powerW).toBeGreaterThan(powerAt90 + 40);
 
     // Drop cadence low (55 rpm) -> player eases off and gets dropped from Group 1
@@ -121,5 +121,94 @@ describe('double paceline & multi-group simulation', () => {
       stepPelotonSim(sim, 0.1);
     }
     expect(sim.player.groupId).toBe(3);
+  });
+
+  it('varies pack speed with wind direction and slows through corners before accelerating out', () => {
+    // Route heading north (0 rad) with a 90-degree turn to east at km 3.0
+    const pts: GpxPoint[] = [];
+    const degLat = 1 / 111.195;
+    const degLon = 1 / (111.195 * Math.cos((51.45 * Math.PI) / 180));
+    for (let i = 0; i <= 300; i++) {
+      pts.push({ lat: 51.45 + i * 0.01 * degLat, lon: 5.42, ele: 17 });
+    }
+    for (let i = 1; i <= 300; i++) {
+      pts.push({ lat: 51.45 + 3.0 * degLat, lon: 5.42 + i * 0.01 * degLon, ele: 17 });
+    }
+    const route = buildRoute(pts, 5);
+    const wp = { collectionS: 100, startS: 200, finishS: 5500 };
+
+    // Compare headwind (from N = 0 deg) vs tailwind (from S = 180 deg) on the north-bound straight
+    const simHead = createPelotonSim(route, wp, {
+      startGroupId: 1,
+      startTimeSec: 0,
+      wind: { speedMs: 4.5, fromDeg: 0 },
+    });
+    const simTail = createPelotonSim(route, wp, {
+      startGroupId: 1,
+      startTimeSec: 0,
+      wind: { speedMs: 4.5, fromDeg: 180 },
+    });
+    advanceSimTime(simHead, 120);
+    advanceSimTime(simTail, 120);
+    expect(simTail.groups[0].speed * 3.6).toBeGreaterThan(simHead.groups[0].speed * 3.6 + 8);
+
+    // Calm wind: approach the 90-degree corner at s=3000 m, verify slowdown at apex, speedup after,
+    // AND verify the player stays cleanly inside the peloton (never gaps off the front) with smooth power
+    const simCorner = createPelotonSim(route, wp, {
+      startGroupId: 1,
+      startTimeSec: 0,
+      wind: { speedMs: 0, fromDeg: 0 },
+    });
+    let speedBefore = 0;
+    let minCornerSpeed = Infinity;
+    let speedAfter = 0;
+    let maxAheadOfFront = -Infinity;
+    let maxPowerJump = 0;
+    let prevPower = 0;
+    for (let i = 0; i < 4500; i++) {
+      stepPelotonSim(simCorner, 0.1);
+      const g = simCorner.groups[0];
+      const s = g.leadS;
+      const kmh = g.speed * 3.6;
+      if (s > 2600 && s < 2700) speedBefore = Math.max(speedBefore, kmh);
+      if (s > 2960 && s < 3040) minCornerSpeed = Math.min(minCornerSpeed, kmh);
+      if (s > 3400 && s < 3600) speedAfter = Math.max(speedAfter, kmh);
+      if (s > 2500 && s < 3600) {
+        maxAheadOfFront = Math.max(maxAheadOfFront, simCorner.player.s - g.frontS);
+        if (prevPower > 0) {
+          maxPowerJump = Math.max(maxPowerJump, Math.abs(simCorner.player.powerW - prevPower));
+        }
+        prevPower = simCorner.player.powerW;
+      }
+    }
+    expect(speedBefore).toBeGreaterThan(40);
+    expect(minCornerSpeed).toBeLessThan(speedBefore - 7);
+    expect(speedAfter).toBeGreaterThan(minCornerSpeed + 7);
+    expect(maxAheadOfFront).toBeLessThan(2.5);
+    expect(maxPowerJump).toBeLessThan(85);
+  });
+
+  it('smoothly catches back up when swinging across at the tail or dangling behind the pack', () => {
+    const route = makeStraightRoute(15);
+    const wp = { collectionS: 100, startS: 200, finishS: 12000 };
+    const sim = createPelotonSim(route, wp, {
+      startGroupId: 1,
+      startTimeSec: 0,
+      wind: { speedMs: 3.8, fromDeg: 225 },
+    });
+
+    // Ride up to full chaingang speed
+    advanceSimTime(sim, 90);
+    expect(sim.player.groupId).toBe(1);
+
+    // Place player 6 m behind the tail of the group (dangling in last position)
+    const g = sim.groups[0];
+    sim.player.s = g.tailS - 6;
+    sim.player.speed = g.speed - 0.8;
+
+    // At neutral 90 rpm ERG, player should smoothly close the gap back into the pack within 20 s
+    advanceSimTime(sim, 20);
+    expect(sim.player.groupId).toBe(1);
+    expect(sim.player.s).toBeGreaterThan(g.tailS - 1.5);
   });
 });

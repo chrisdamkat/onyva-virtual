@@ -43,6 +43,7 @@ export const AIR_DENSITY = 1.225; // kg/m^3
 export const GRAVITY = 9.81; // m/s^2
 export const DRIVETRAIN_EFF = 0.97;
 export const CORNER_MU = 0.65;
+export const PELOTON_CORNER_MU = 0.30;
 export const MAX_DRAFT_REDUCTION = 0.48;
 
 const DEG = Math.PI / 180;
@@ -117,10 +118,16 @@ export function computeDraftReduction(
   return Math.min(MAX_DRAFT_REDUCTION, totalDraft);
 }
 
-/** Maximum safe cornering speed (m/s) for a given turn radius. */
+/** Maximum safe cornering speed (m/s) for a solo rider at a given turn radius. */
 export function maxCornerSpeed(radiusM: number): number {
   if (radiusM >= 500) return 35;
   return Math.sqrt(CORNER_MU * GRAVITY * Math.max(6, radiusM));
+}
+
+/** Realistic cornering speed (m/s) for a 10-rider double paceline riding two-abreast. */
+export function pelotonCornerSpeed(radiusM: number): number {
+  if (radiusM >= 250) return 35;
+  return Math.sqrt(PELOTON_CORNER_MU * GRAVITY * Math.max(6, radiusM));
 }
 
 /** Steady-state mechanical power (W) required to maintain speedMs. */
@@ -142,6 +149,29 @@ export function requiredPowerForSpeed(
   const fGrav = aero.massKg * GRAVITY * Math.sin(slope);
   const totalForce = Math.max(0, fAero + fRoll + fGrav);
   return (totalForce * speedMs) / DRIVETRAIN_EFF;
+}
+
+/**
+ * Solve for steady-state speed (m/s) at a given mechanical power, grade, heading, and wind.
+ * Naturally speeds up in tailwinds/descents and slows down in headwinds/climbs.
+ */
+export function steadySpeedForPower(
+  powerW: number,
+  grade: number,
+  headingRad: number,
+  wind: WindConfig,
+  draftReduction: number,
+  aero: RiderAeroConfig = DEFAULT_RIDER_AERO,
+): number {
+  let lo = 0.5;
+  let hi = 22.0; // ~79 km/h upper bound
+  for (let i = 0; i < 18; i++) {
+    const mid = 0.5 * (lo + hi);
+    const pMid = requiredPowerForSpeed(mid, grade, headingRad, wind, draftReduction, aero);
+    if (pMid < powerW) lo = mid;
+    else hi = mid;
+  }
+  return 0.5 * (lo + hi);
 }
 
 /** Integrate rider speed and route distance forward by dt seconds. */

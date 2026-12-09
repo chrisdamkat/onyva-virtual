@@ -5,6 +5,7 @@ import {
   integrateRiderSpeed,
   maxCornerSpeed,
   requiredPowerForSpeed,
+  steadySpeedForPower,
 } from './physics.ts';
 
 describe('cycling physics & drafting', () => {
@@ -67,6 +68,17 @@ describe('cycling physics & drafting', () => {
       wind,
     );
     expect(leewardDraft).toBeGreaterThan(windwardDraft + 0.15);
+  });
+
+  it('solves higher steady speed in tailwind and lower in headwind for the same power', () => {
+    const pCalm = requiredPowerForSpeed(42 / 3.6, 0, 0, { speedMs: 0, fromDeg: 0 }, 0);
+    const vCalm = steadySpeedForPower(pCalm, 0, 0, { speedMs: 0, fromDeg: 0 }, 0) * 3.6;
+    const vHead = steadySpeedForPower(pCalm, 0, 0, { speedMs: 4, fromDeg: 0 }, 0) * 3.6;
+    const vTail = steadySpeedForPower(pCalm, 0, 0, { speedMs: 4, fromDeg: 180 }, 0) * 3.6;
+
+    expect(vCalm).toBeCloseTo(42, 1);
+    expect(vHead).toBeLessThan(37);
+    expect(vTail).toBeGreaterThan(47);
   });
 
   it('caps speed through sharp corners', () => {

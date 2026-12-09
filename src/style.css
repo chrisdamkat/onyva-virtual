@@ -296,6 +296,17 @@ button.active {
   font-variant-numeric: tabular-nums;
 }
 
+/* Bottom-center stack: controls + temporal power graph */
+.bottom-center-col {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 280px;
+  max-width: 420px;
+}
+
 /* Controls Panel (bottom-center) */
 .controls-panel {
   display: flex;
@@ -303,8 +314,27 @@ button.active {
   align-items: center;
   gap: 7px;
   min-width: 0;
-  flex: 1 1 240px;
-  max-width: 380px;
+}
+
+/* Temporal Power Graph */
+.power-graph-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 7px 10px;
+}
+
+.power-graph-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+#power-graph-canvas {
+  display: block;
+  width: 100%;
+  height: 68px;
+  border-radius: 6px;
 }
 
 .power-slider-row {

@@ -69,6 +69,11 @@ export class ChaingangHud {
 
   private readonly radarCanvas: HTMLCanvasElement;
   private readonly radarCtx: CanvasRenderingContext2D;
+  private readonly powerGraphCanvas: HTMLCanvasElement;
+  private readonly powerGraphCtx: CanvasRenderingContext2D;
+  private readonly powerAvgEl: HTMLElement;
+  private readonly powerHistory: Array<{ t: number; w: number }> = [];
+  private lastPowerSampleT = -Infinity;
   private readonly minimapCanvas: HTMLCanvasElement;
   private readonly minimapCtx: CanvasRenderingContext2D;
   private readonly minimapTitleEl: HTMLElement;
@@ -176,18 +181,28 @@ export class ChaingangHud {
           <div class="metric-sub" id="hud-wind-info">Wind: SW 3.8 m/s</div>
         </div>
 
-        <div class="panel controls-panel">
-          <div class="power-slider-row">
-            <button id="btn-ctrl-down">-5 rpm</button>
-            <input id="rng-control" type="range" min="50" max="120" step="1" value="${sim.playerTargetCadenceRpm}" />
-            <button id="btn-ctrl-up">+5 rpm</button>
-            <button id="btn-erg-mode" class="active">ERG: ON</button>
+        <div class="bottom-center-col">
+          <div class="panel controls-panel">
+            <div class="power-slider-row">
+              <button id="btn-ctrl-down">-5 rpm</button>
+              <input id="rng-control" type="range" min="50" max="120" step="1" value="${sim.playerTargetCadenceRpm}" />
+              <button id="btn-ctrl-up">+5 rpm</button>
+              <button id="btn-erg-mode" class="active">ERG: ON</button>
+            </div>
+            <div class="key-hints" id="hud-key-hints">
+              <kbd>W</kbd>/<kbd>S</kbd> Cadence &nbsp;·&nbsp;
+              <kbd>R</kbd> 90 rpm &nbsp;·&nbsp;
+              <kbd>Shift</kbd> Surge &nbsp;·&nbsp;
+              <kbd>C</kbd> Camera
+            </div>
           </div>
-          <div class="key-hints" id="hud-key-hints">
-            <kbd>W</kbd>/<kbd>S</kbd> Cadence &nbsp;·&nbsp;
-            <kbd>R</kbd> 90 rpm &nbsp;·&nbsp;
-            <kbd>Shift</kbd> Surge &nbsp;·&nbsp;
-            <kbd>C</kbd> Camera
+
+          <div class="panel power-graph-panel">
+            <div class="power-graph-header">
+              <span class="radar-title">Power · 3 min</span>
+              <span class="metric-sub" id="hud-power-avg">Avg 0 W</span>
+            </div>
+            <canvas id="power-graph-canvas" width="380" height="68"></canvas>
           </div>
         </div>
 
@@ -232,6 +247,9 @@ export class ChaingangHud {
 
     this.radarCanvas = hud.querySelector('#radar-canvas')!;
     this.radarCtx = this.radarCanvas.getContext('2d')!;
+    this.powerGraphCanvas = hud.querySelector('#power-graph-canvas')!;
+    this.powerGraphCtx = this.powerGraphCanvas.getContext('2d')!;
+    this.powerAvgEl = hud.querySelector('#hud-power-avg')!;
 
     this.minimapCanvas = hud.querySelector('#minimap-canvas')!;
     this.minimapCtx = this.minimapCanvas.getContext('2d')!;
@@ -371,7 +389,7 @@ export class ChaingangHud {
     if (p.groupId !== null) {
       const g = sim.groups[p.groupId - 1];
       const echelonTag = g.echelonStrength > 0.35 ? ' · Echelon' : '';
-      this.groupBadgeEl.textContent = `${g.config.name} · ${g.config.targetKmh} km/h${echelonTag}`;
+      this.groupBadgeEl.textContent = `${g.config.name} · ~${g.config.targetKmh} km/h${echelonTag}`;
       this.groupBadgeEl.className = 'badge';
       this.groupBadgeEl.style.background = g.config.cssColor;
       this.groupBadgeEl.style.color = '#ffffff';
@@ -415,7 +433,12 @@ export class ChaingangHud {
       this.wkgValEl.textContent = `${(p.powerW / riderKg).toFixed(2)} W/kg`;
     }
     this.speedValEl.textContent = (p.speed * 3.6).toFixed(1);
-    this.cadenceValEl.textContent = `${Math.round(p.cadenceRpm)} rpm`;
+    const coveredM = Math.max(0, p.s - sim.waypoints.collectionS);
+    const avgKmh = sim.playerRideSec > 3 ? (coveredM / sim.playerRideSec) * 3.6 : 0;
+    this.cadenceValEl.textContent =
+      avgKmh > 0.5
+        ? `${Math.round(p.cadenceRpm)} rpm · avg ${avgKmh.toFixed(1)}`
+        : `${Math.round(p.cadenceRpm)} rpm`;
 
     this.controlSlider.value = sim.ergMode
       ? String(Math.round(sim.playerTargetCadenceRpm))
@@ -467,6 +490,7 @@ export class ChaingangHud {
 
     this.drawRadar(sim, aw.crosswindFromRight, aw.headwind);
     this.drawMinimap(sim);
+    this.updatePowerGraph(sim);
 
     const nextJ = ROAD_NETWORK.nextJunction(p.s, 450);
     const st = structureNear(p.s, 600);
@@ -769,6 +793,94 @@ export class ChaingangHud {
       ctx.stroke();
     }
   }
+
+  private updatePowerGraph(sim: PelotonSim): void {
+    const windowSec = 180;
+    const now = sim.simTimeSec;
+
+    // Reset if time jumped backwards; otherwise sample every 0.5 s
+    if (now < this.lastPowerSampleT) {
+      this.powerHistory.length = 0;
+      this.lastPowerSampleT = -Infinity;
+    }
+    if (now - this.lastPowerSampleT >= 0.5) {
+      this.powerHistory.push({ t: now, w: sim.player.powerW });
+      this.lastPowerSampleT = now;
+      const cutoff = now - windowSec;
+      while (this.powerHistory.length > 0 && this.powerHistory[0].t < cutoff) {
+        this.powerHistory.shift();
+      }
+    }
+
+    const avgW = sim.playerRideSec > 1 ? sim.playerEnergyJ / sim.playerRideSec : 0;
+    this.powerAvgEl.textContent = `Avg ${Math.round(avgW)} W`;
+
+    const ctx = this.powerGraphCtx;
+    const w = this.powerGraphCanvas.width;
+    const h = this.powerGraphCanvas.height;
+    ctx.clearRect(0, 0, w, h);
+
+    // Subtle dark background
+    ctx.fillStyle = '#151e2e';
+    ctx.fillRect(0, 0, w, h);
+
+    // Dynamic ceiling: at least 500 W, expands smoothly for big sprints
+    let maxW = 500;
+    for (let i = 0; i < this.powerHistory.length; i++) {
+      if (this.powerHistory[i].w > maxW) maxW = Math.ceil(this.powerHistory[i].w / 100) * 100;
+    }
+
+    // Horizontal reference grid lines (150 W, 300 W, 450 W)
+    ctx.font = '9px system-ui, sans-serif';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'bottom';
+    for (const refW of [150, 300, 450]) {
+      if (refW >= maxW) continue;
+      const y = h - (refW / maxW) * (h - 6) - 2;
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.16)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.lineTo(w, y);
+      ctx.stroke();
+      ctx.fillStyle = 'rgba(148, 163, 184, 0.55)';
+      ctx.fillText(`${refW}`, 3, y - 1);
+    }
+
+    // Draw power bars colored by cycling zone
+    const startT = now - windowSec;
+    const barW = Math.max(1.8, (w / windowSec) * 0.65);
+    for (let i = 0; i < this.powerHistory.length; i++) {
+      const pt = this.powerHistory[i];
+      const x = ((pt.t - startT) / windowSec) * w;
+      if (x < -barW || x > w) continue;
+      const barH = Math.max(1, (pt.w / maxW) * (h - 6));
+      ctx.fillStyle = powerZoneColor(pt.w);
+      ctx.fillRect(x, h - barH - 2, barW, barH);
+    }
+
+    // Dashed ride-average power line
+    if (avgW > 5) {
+      const avgY = h - Math.min(1, avgW / maxW) * (h - 6) - 2;
+      ctx.strokeStyle = 'rgba(248, 250, 252, 0.72)';
+      ctx.lineWidth = 1.2;
+      ctx.setLineDash([4, 4]);
+      ctx.beginPath();
+      ctx.moveTo(0, avgY);
+      ctx.lineTo(w, avgY);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+  }
+}
+
+function powerZoneColor(watts: number): string {
+  if (watts < 150) return '#94a3b8'; // Z1 Recovery
+  if (watts < 210) return '#38bdf8'; // Z2 Endurance
+  if (watts < 265) return '#22c55e'; // Z3 Tempo
+  if (watts < 320) return '#eab308'; // Z4 Threshold
+  if (watts < 390) return '#f97316'; // Z5 VO2 Max
+  return '#ef4444'; // Z6 Anaerobic
 }
 
 const MINIMAP_TILE_M = 400;
