@@ -1,3 +1,5 @@
+import { ROUTE_ENV, locationAt } from './environment.ts';
+import { ROAD_NETWORK, ROAD_STYLE, RoadKind, type RoadKindCode } from './roads.ts';
 import {
   DEFAULT_GROUP_CONFIGS,
   NEUTRAL_CADENCE_RPM,
@@ -38,6 +40,7 @@ export class ChaingangHud {
   private readonly distValEl: HTMLElement;
   private readonly remValEl: HTMLElement;
   private readonly gradeValEl: HTMLElement;
+  private readonly locationInfoEl: HTMLElement;
   private readonly windInfoEl: HTMLElement;
 
   private readonly controlSlider: HTMLInputElement;
@@ -56,6 +59,15 @@ export class ChaingangHud {
 
   private readonly radarCanvas: HTMLCanvasElement;
   private readonly radarCtx: CanvasRenderingContext2D;
+  private readonly minimapCanvas: HTMLCanvasElement;
+  private readonly minimapCtx: CanvasRenderingContext2D;
+  private readonly minimapTitleEl: HTMLElement;
+  private readonly nextJunctionEl: HTMLElement;
+  private minimapMode: 'local' | 'overview' = 'local';
+  private routePath = new Path2D();
+  /** Road paths bucketed by 400 m tile, one Path2D per road kind (draw order = array order). */
+  private readonly roadTiles = new Map<number, Path2D[]>();
+  private routeBounds = { minX: 0, minZ: 0, maxX: 1, maxZ: 1 };
   private readonly sample: RouteSample = { x: 0, z: 0, ele: 0, heading: 0, grade: 0, radius: 10000 };
 
   constructor(root: HTMLElement, sim: PelotonSim, callbacks: HudCallbacks) {
@@ -64,6 +76,7 @@ export class ChaingangHud {
     hud.innerHTML = `
       <div>
         <div class="top-bar">
+          <div class="left-col">
           <div class="panel clock-panel">
             <span class="clock-time" id="hud-clock">18:58:30</span>
             <span class="badge badge-assembly" id="hud-phase">Assembly</span>
@@ -74,6 +87,12 @@ export class ChaingangHud {
               <button id="btn-skip-start">Main Start</button>
               <button id="btn-cam">Cam: Chase</button>
             </div>
+          </div>
+          <div class="panel minimap-panel" title="Click to toggle local map / route overview">
+            <div class="radar-title" id="hud-minimap-title">Map · Local</div>
+            <canvas id="minimap-canvas" width="184" height="184"></canvas>
+            <div class="metric-sub minimap-junction" id="hud-next-junction">&nbsp;</div>
+          </div>
           </div>
 
           <div class="panel settings-panel">
@@ -100,7 +119,7 @@ export class ChaingangHud {
             </div>
           </div>
         </div>
-        <div style="display:flex;justify-content:center;">
+        <div class="notice-wrap">
           <div class="notice-banner" id="hud-notice"></div>
         </div>
       </div>
@@ -142,6 +161,7 @@ export class ChaingangHud {
               <div class="val" id="hud-grade">0.0%</div>
             </div>
           </div>
+          <div class="metric-sub" id="hud-location-info" style="color:#e2e8f0;font-weight:600;">Eindhoven</div>
           <div class="metric-sub" id="hud-wind-info">Wind: SW 3.8 m/s</div>
         </div>
 
@@ -182,6 +202,7 @@ export class ChaingangHud {
     this.distValEl = hud.querySelector('#hud-dist')!;
     this.remValEl = hud.querySelector('#hud-rem')!;
     this.gradeValEl = hud.querySelector('#hud-grade')!;
+    this.locationInfoEl = hud.querySelector('#hud-location-info')!;
     this.windInfoEl = hud.querySelector('#hud-wind-info')!;
 
     this.controlSlider = hud.querySelector('#rng-control')!;
@@ -200,6 +221,16 @@ export class ChaingangHud {
 
     this.radarCanvas = hud.querySelector('#radar-canvas')!;
     this.radarCtx = this.radarCanvas.getContext('2d')!;
+
+    this.minimapCanvas = hud.querySelector('#minimap-canvas')!;
+    this.minimapCtx = this.minimapCanvas.getContext('2d')!;
+    this.minimapTitleEl = hud.querySelector('#hud-minimap-title')!;
+    this.nextJunctionEl = hud.querySelector('#hud-next-junction')!;
+    this.buildMinimapPaths(sim);
+    hud.querySelector('.minimap-panel')!.addEventListener('click', () => {
+      this.minimapMode = this.minimapMode === 'local' ? 'overview' : 'local';
+      this.minimapTitleEl.textContent = this.minimapMode === 'local' ? 'Map · Local' : 'Map · Route';
+    });
 
     // Wire UI controls
     hud.querySelector('#btn-skip-30')!.addEventListener('click', () => {
@@ -398,7 +429,7 @@ export class ChaingangHud {
       this.draftBarEl.style.backgroundColor = '#ef4444';
     }
 
-    // Route & wind info
+    // Route, real-world location & wind info
     sampleRoute(sim.route, p.s, this.sample);
     const coveredKm = Math.max(0, (p.s - sim.waypoints.collectionS) / 1000);
     const remKm = Math.max(0, (sim.waypoints.finishS - p.s) / 1000);
@@ -406,12 +437,34 @@ export class ChaingangHud {
     this.remValEl.textContent = `${remKm.toFixed(2)} km`;
     this.gradeValEl.textContent = `${(this.sample.grade * 100).toFixed(1)}%`;
 
+    const loc = locationAt(ROUTE_ENV, p.s);
+    const biomeLabel: Record<typeof loc.biome, string> = {
+      forest: 'Woods',
+      farmland: 'Polder',
+      urban: 'Village',
+      airport: 'Eindhoven Airport',
+      heath: 'Heath',
+    };
+    const roadPart = loc.road ? ` · ${loc.road}` : '';
+    const extraPart = loc.nearbyWater ? ` · ${loc.nearbyWater}` : ` · ${biomeLabel[loc.biome]}`;
+    this.locationInfoEl.textContent = `${loc.town}${roadPart}${extraPart}`;
+
     const aw = computeApparentWind(p.speed, this.sample.heading, sim.wind);
     const headSign = aw.headwind >= 0 ? 'Head' : 'Tail';
     const crossDir = aw.crosswindFromRight >= 0 ? 'R→L' : 'L→R';
     this.windInfoEl.textContent = `Wind ${compassLabel(sim.wind.fromDeg)} ${sim.wind.speedMs.toFixed(1)} m/s · ${headSign} ${Math.abs(aw.headwind).toFixed(1)} · Cross ${Math.abs(aw.crosswindFromRight).toFixed(1)} (${crossDir})`;
 
     this.drawRadar(sim, aw.crosswindFromRight, aw.headwind);
+    this.drawMinimap(sim);
+
+    const nextJ = ROAD_NETWORK.nextJunction(p.s, 450);
+    if (nextJ) {
+      const sideTxt = nextJ.side === 0 ? '↔' : nextJ.side < 0 ? '← L' : 'R →';
+      const label = nextJ.name ?? (nextJ.kind === RoadKind.Cycle ? 'cycle path' : nextJ.kind === RoadKind.Unpaved ? 'track' : 'side road');
+      this.nextJunctionEl.textContent = `${Math.round(nextJ.s - p.s)} m · ${label} ${sideTxt}`;
+    } else {
+      this.nextJunctionEl.textContent = '\u00a0';
+    }
   }
 
   private drawRadar(sim: PelotonSim, crossFromRight: number, headwind: number): void {
@@ -520,4 +573,184 @@ export class ChaingangHud {
       ctx.stroke();
     }
   }
+
+  private buildMinimapPaths(sim: PelotonSim): void {
+    const route = sim.route;
+    const path = new Path2D();
+    let minX = Infinity;
+    let minZ = Infinity;
+    let maxX = -Infinity;
+    let maxZ = -Infinity;
+    for (let i = 0; i < route.x.length; i += 4) {
+      const x = route.x[i];
+      const z = route.z[i];
+      if (i === 0) path.moveTo(x, z);
+      else path.lineTo(x, z);
+      minX = Math.min(minX, x);
+      maxX = Math.max(maxX, x);
+      minZ = Math.min(minZ, z);
+      maxZ = Math.max(maxZ, z);
+    }
+    this.routePath = path;
+    this.routeBounds = { minX, minZ, maxX, maxZ };
+
+    for (const road of ROAD_NETWORK.roads) {
+      const p = road.points;
+      const key = minimapTileKey((road.minX + road.maxX) / 2, (road.minZ + road.maxZ) / 2);
+      let tile = this.roadTiles.get(key);
+      if (!tile) {
+        tile = MINIMAP_KIND_ORDER.map(() => new Path2D());
+        this.roadTiles.set(key, tile);
+      }
+      const target = tile[MINIMAP_KIND_ORDER.indexOf(road.kind)];
+      target.moveTo(p[0], p[1]);
+      for (let i = 2; i < p.length; i += 2) target.lineTo(p[i], p[i + 1]);
+    }
+  }
+
+  private drawMinimap(sim: PelotonSim): void {
+    const ctx = this.minimapCtx;
+    const w = this.minimapCanvas.width;
+    const h = this.minimapCanvas.height;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.fillStyle = '#18222f';
+    ctx.fillRect(0, 0, w, h);
+
+    const route = sim.route;
+    const p = sim.player;
+    sampleRoute(route, p.s, this.sample);
+    const px = this.sample.x;
+    const pz = this.sample.z;
+    const heading = this.sample.heading;
+
+    let scale: number;
+    if (this.minimapMode === 'local') {
+      // Heading-up local map, ~430 m radius
+      scale = w / 2 / 430;
+      const a = scale * Math.cos(heading);
+      const b = -scale * Math.sin(heading);
+      const c = scale * Math.sin(heading);
+      const d = scale * Math.cos(heading);
+      const cx = w / 2;
+      const cy = h * 0.6;
+      ctx.setTransform(a, b, c, d, cx - (a * px + c * pz), cy - (b * px + d * pz));
+
+      const ptx = Math.floor(px / MINIMAP_TILE_M);
+      const ptz = Math.floor(pz / MINIMAP_TILE_M);
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      for (let k = 0; k < MINIMAP_KIND_ORDER.length; k++) {
+        const style = ROAD_STYLE[MINIMAP_KIND_ORDER[k]];
+        ctx.strokeStyle = style.css;
+        ctx.lineWidth = Math.max(1, style.minimapWidth) / scale;
+        for (let gx = ptx - 2; gx <= ptx + 2; gx++) {
+          for (let gz = ptz - 2; gz <= ptz + 2; gz++) {
+            const tile = this.roadTiles.get(gx * 100000 + gz);
+            if (tile) ctx.stroke(tile[k]);
+          }
+        }
+      }
+    } else {
+      // North-up whole-route overview
+      const pad = 10;
+      const bw = this.routeBounds.maxX - this.routeBounds.minX;
+      const bh = this.routeBounds.maxZ - this.routeBounds.minZ;
+      scale = Math.min((w - pad * 2) / bw, (h - pad * 2) / bh);
+      const ox = (w - bw * scale) / 2 - this.routeBounds.minX * scale;
+      const oz = (h - bh * scale) / 2 - this.routeBounds.minZ * scale;
+      ctx.setTransform(scale, 0, 0, scale, ox, oz);
+    }
+
+    // The route itself
+    ctx.strokeStyle = '#fbbf24';
+    ctx.lineWidth = (this.minimapMode === 'local' ? 3.4 : 2.2) / scale;
+    ctx.stroke(this.routePath);
+
+    // Start / finish markers
+    const marker = (s: number, color: string) => {
+      sampleRoute(route, s, this.sample);
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      ctx.arc(this.sample.x, this.sample.z, 4 / scale, 0, Math.PI * 2);
+      ctx.fill();
+    };
+    marker(sim.waypoints.startS, '#22c55e');
+    marker(sim.waypoints.finishS, '#f8fafc');
+
+    // Groups (by their leader) and the player
+    for (const g of sim.groups) {
+      sampleRoute(route, Math.max(0, g.leadS), this.sample);
+      ctx.fillStyle = g.config.cssColor;
+      ctx.beginPath();
+      ctx.arc(this.sample.x, this.sample.z, 3.6 / scale, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    if (this.minimapMode === 'local') {
+      // Player arrow at the anchor point, pointing up (heading-up map)
+      const cx = w / 2;
+      const cy = h * 0.6;
+      ctx.fillStyle = '#38bdf8';
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(cx, cy - 8);
+      ctx.lineTo(cx + 5.5, cy + 6);
+      ctx.lineTo(cx, cy + 3);
+      ctx.lineTo(cx - 5.5, cy + 6);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // North indicator: world north (0, -1) rotated into the heading-up frame
+      const nx = -Math.sin(heading);
+      const ny = -Math.cos(heading);
+      ctx.fillStyle = '#e2e8f0';
+      ctx.font = 'bold 11px system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('N', w / 2 + nx * (w / 2 - 10), h / 2 + ny * (h / 2 - 10));
+
+      // Scale bar (200 m)
+      const barPx = 200 * scale;
+      ctx.strokeStyle = '#cbd5e1';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(8, h - 8);
+      ctx.lineTo(8 + barPx, h - 8);
+      ctx.stroke();
+      ctx.fillStyle = '#cbd5e1';
+      ctx.font = '10px system-ui, sans-serif';
+      ctx.textAlign = 'left';
+      ctx.fillText('200 m', 10 + barPx, h - 8);
+    } else {
+      sampleRoute(route, p.s, this.sample);
+      const bw = this.routeBounds.maxX - this.routeBounds.minX;
+      const bh = this.routeBounds.maxZ - this.routeBounds.minZ;
+      const ox = (w - bw * scale) / 2 - this.routeBounds.minX * scale;
+      const oz = (h - bh * scale) / 2 - this.routeBounds.minZ * scale;
+      ctx.fillStyle = '#38bdf8';
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(this.sample.x * scale + ox, this.sample.z * scale + oz, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
+  }
+}
+
+const MINIMAP_TILE_M = 400;
+const MINIMAP_KIND_ORDER: readonly RoadKindCode[] = [
+  RoadKind.Foot,
+  RoadKind.Unpaved,
+  RoadKind.Cycle,
+  RoadKind.Paved,
+  RoadKind.Major,
+  RoadKind.Airfield,
+];
+
+function minimapTileKey(x: number, z: number): number {
+  return Math.floor(x / MINIMAP_TILE_M) * 100000 + Math.floor(z / MINIMAP_TILE_M);
 }

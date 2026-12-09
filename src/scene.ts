@@ -1,4 +1,7 @@
 import * as THREE from 'three';
+import { ROUTE_ENV, biomeAt, type BiomeType } from './environment.ts';
+import { ROAD_NETWORK, ROAD_STYLE, RoadKind, type RoadNetwork } from './roads.ts';
+import { RouteHeightField } from './terrain.ts';
 import {
   DEFAULT_GROUP_CONFIGS,
   ROAD_HALF_WIDTH_M,
@@ -70,58 +73,147 @@ function createRoadTexture(): THREE.CanvasTexture {
   return tex;
 }
 
+/** Neutral (near-white) grass detail texture; hue comes from per-vertex biome colors. */
 function createGrassTexture(): THREE.CanvasTexture {
   const canvas = document.createElement('canvas');
   canvas.width = 256;
   canvas.height = 256;
   const ctx = canvas.getContext('2d')!;
 
-  ctx.fillStyle = '#4e7a43';
+  ctx.fillStyle = '#f2f2f2';
   ctx.fillRect(0, 0, 256, 256);
 
-  // Subtle Dutch polder pasture stripes
-  ctx.fillStyle = '#47723d';
+  // Subtle mowing / pasture stripes
+  ctx.fillStyle = '#e4e4e4';
   for (let i = 0; i < 256; i += 32) {
     ctx.fillRect(0, i, 256, 16);
   }
 
   const rand = mulberry32(99);
-  for (let i = 0; i < 1600; i++) {
+  for (let i = 0; i < 2200; i++) {
     const x = rand() * 256;
     const y = rand() * 256;
-    ctx.fillStyle = rand() > 0.5 ? 'rgba(95,140,70,0.22)' : 'rgba(45,75,38,0.22)';
+    ctx.fillStyle = rand() > 0.5 ? 'rgba(255,255,255,0.35)' : 'rgba(150,150,150,0.25)';
     ctx.fillRect(x, y, 3, 3);
   }
 
   const tex = new THREE.CanvasTexture(canvas);
   tex.wrapS = THREE.RepeatWrapping;
   tex.wrapT = THREE.RepeatWrapping;
-  tex.repeat.set(80, 80);
+  tex.anisotropy = 4;
   tex.colorSpace = THREE.SRGBColorSpace;
   return tex;
 }
 
-function createBannerTexture(label: string, bg: string, fg: string): THREE.CanvasTexture {
+const GRASS_UV_TILE_M = 22;
+const TERRAIN_OFFSET_M = -0.18;
+
+const BIOME_GROUND: Record<BiomeType, THREE.Color> = {
+  forest: new THREE.Color(0x3d5f31),
+  farmland: new THREE.Color(0x6b9a48),
+  urban: new THREE.Color(0x5f7f4c),
+  airport: new THREE.Color(0x7c9563),
+  heath: new THREE.Color(0x857f52),
+};
+
+function createGroundMaterial(): THREE.MeshLambertMaterial {
+  return new THREE.MeshLambertMaterial({
+    map: createGrassTexture(),
+    vertexColors: true,
+    side: THREE.DoubleSide,
+    polygonOffset: true,
+    polygonOffsetFactor: 2,
+    polygonOffsetUnits: 2,
+  });
+}
+
+/**
+ * Elevation-following ground tile that re-centres on the rider. Heights follow the nearest route
+ * sample and colours follow the real TOP10NL land-use biome, so the polder, woods and airport read
+ * differently even far from the road.
+ */
+class TerrainTile {
+  readonly mesh: THREE.Mesh;
+  private readonly heightField: RouteHeightField;
+  private readonly route: Route;
+  private readonly size: number;
+  private readonly segments: number;
+  private centerX = Infinity;
+  private centerZ = Infinity;
+
+  constructor(route: Route, heightField: RouteHeightField, material: THREE.Material, size = 1800, segments = 60) {
+    this.route = route;
+    this.heightField = heightField;
+    this.size = size;
+    this.segments = segments;
+    const geo = new THREE.PlaneGeometry(size, size, segments, segments);
+    geo.rotateX(-Math.PI / 2);
+    geo.setAttribute('color', new THREE.BufferAttribute(new Float32Array(geo.attributes.position.count * 3), 3));
+    this.mesh = new THREE.Mesh(geo, material);
+    this.mesh.frustumCulled = false;
+  }
+
+  update(px: number, pz: number, fallbackEle: number): void {
+    if (Math.hypot(px - this.centerX, pz - this.centerZ) < 240) return;
+    const cell = this.size / this.segments;
+    this.centerX = Math.round(px / cell) * cell;
+    this.centerZ = Math.round(pz / cell) * cell;
+
+    const geo = this.mesh.geometry as THREE.BufferGeometry;
+    const pos = geo.attributes.position as THREE.BufferAttribute;
+    const uv = geo.attributes.uv as THREE.BufferAttribute;
+    const col = geo.attributes.color as THREE.BufferAttribute;
+    const half = this.size / 2;
+    const verts = this.segments + 1;
+    for (let iz = 0; iz < verts; iz++) {
+      for (let ix = 0; ix < verts; ix++) {
+        const idx = iz * verts + ix;
+        const x = this.centerX - half + ix * cell;
+        const z = this.centerZ - half + iz * cell;
+        const ni = this.heightField.nearestIndex(x, z);
+        const ele = ni >= 0 ? this.route.ele[ni] : fallbackEle;
+        pos.setXYZ(idx, x, ele + TERRAIN_OFFSET_M, z);
+        uv.setXY(idx, x / GRASS_UV_TILE_M, z / GRASS_UV_TILE_M);
+        const c = BIOME_GROUND[ni >= 0 ? biomeAt(ROUTE_ENV, ni * this.route.step) : 'farmland'];
+        col.setXYZ(idx, c.r, c.g, c.b);
+      }
+    }
+    pos.needsUpdate = true;
+    uv.needsUpdate = true;
+    col.needsUpdate = true;
+    geo.computeVertexNormals();
+  }
+}
+
+function createBannerTexture(label: string, bg: string, fg: string, small = false): THREE.CanvasTexture {
   const canvas = document.createElement('canvas');
-  canvas.width = 512;
-  canvas.height = 128;
+  const w = small ? 256 : 512;
+  const h = small ? 64 : 128;
+  canvas.width = w;
+  canvas.height = h;
   const ctx = canvas.getContext('2d')!;
   ctx.fillStyle = bg;
-  ctx.fillRect(0, 0, 512, 128);
+  ctx.fillRect(0, 0, w, h);
   ctx.strokeStyle = fg;
-  ctx.lineWidth = 6;
-  ctx.strokeRect(8, 8, 496, 112);
+  ctx.lineWidth = small ? 3 : 6;
+  ctx.strokeRect(w / 64, h / 16, w - w / 32, h - h / 8);
   ctx.fillStyle = fg;
-  ctx.font = 'bold 30px system-ui, sans-serif';
+  const fontPx = small ? Math.min(26, Math.floor(400 / Math.max(8, label.length))) : 30;
+  ctx.font = `bold ${fontPx}px system-ui, sans-serif`;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.fillText(label, 256, 66);
+  ctx.fillText(label, w / 2, h / 2 + 2);
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
   return tex;
 }
 
-function buildRoadAndVerge(route: Route, startS: number, endS: number): THREE.Group {
+function buildRoadAndVerge(
+  route: Route,
+  startS: number,
+  endS: number,
+  groundMaterial: THREE.Material,
+): THREE.Group {
   const container = new THREE.Group();
   const step = route.step;
   const j0 = Math.max(0, Math.floor(startS / step));
@@ -133,12 +225,14 @@ function buildRoadAndVerge(route: Route, startS: number, endS: number): THREE.Gr
   const uvs = new Float32Array(count * 2 * 2);
   const indices = new Uint32Array((count - 1) * 6);
 
-  // 2. Grass verge skirt following the exact road elevation (prevents ground from ever poking through)
+  // 2. Grass verge skirt following the road elevation, blending down into the terrain tile
   const vergePos = new Float32Array(count * 4 * 3);
+  const vergeUv = new Float32Array(count * 4 * 2);
+  const vergeCol = new Float32Array(count * 4 * 3);
   const vergeIdx = new Uint32Array((count - 1) * 18);
 
   const halfW = ROAD_HALF_WIDTH_M + 0.55; // includes red fietspad shoulder
-  const vergeOuterW = 36;
+  const vergeOuterW = 12;
   const uvTileM = 12;
 
   for (let i = 0; i < count; i++) {
@@ -170,24 +264,24 @@ function buildRoadAndVerge(route: Route, startS: number, endS: number): THREE.Gr
     // Verge: 4 vertices per cross-section: far-left, inner-left, inner-right, far-right
     const ox = cosH * vergeOuterW;
     const oz = sinH * vergeOuterW;
-    const vy = route.ele[j] - 0.02;
-    const bIdx = i * 12;
-    // 0: far left (sloped slightly down into polder)
-    vergePos[bIdx] = x - ox;
-    vergePos[bIdx + 1] = vy - 1.2;
-    vergePos[bIdx + 2] = z - oz;
-    // 1: inner left
-    vergePos[bIdx + 3] = x - rx;
-    vergePos[bIdx + 4] = vy;
-    vergePos[bIdx + 5] = z - rz;
-    // 2: inner right
-    vergePos[bIdx + 6] = x + rx;
-    vergePos[bIdx + 7] = vy;
-    vergePos[bIdx + 8] = z + rz;
-    // 3: far right
-    vergePos[bIdx + 9] = x + ox;
-    vergePos[bIdx + 10] = vy - 1.2;
-    vergePos[bIdx + 11] = z + oz;
+    const innerY = route.ele[j] - 0.03;
+    const outerY = route.ele[j] + TERRAIN_OFFSET_M + 0.02;
+    const vx = [x - ox, x - rx, x + rx, x + ox];
+    const vz = [z - oz, z - rz, z + rz, z + oz];
+    const vy = [outerY, innerY, innerY, outerY];
+    const ground = BIOME_GROUND[biomeAt(ROUTE_ENV, j * step)];
+    for (let k = 0; k < 4; k++) {
+      const p = (i * 4 + k) * 3;
+      vergePos[p] = vx[k];
+      vergePos[p + 1] = vy[k];
+      vergePos[p + 2] = vz[k];
+      vergeCol[p] = ground.r;
+      vergeCol[p + 1] = ground.g;
+      vergeCol[p + 2] = ground.b;
+      const u = (i * 4 + k) * 2;
+      vergeUv[u] = vx[k] / GRASS_UV_TILE_M;
+      vergeUv[u + 1] = vz[k] / GRASS_UV_TILE_M;
+    }
 
     if (i < count - 1) {
       const a = i * 2;
@@ -226,23 +320,163 @@ function buildRoadAndVerge(route: Route, startS: number, endS: number): THREE.Gr
   const mat = new THREE.MeshLambertMaterial({
     map: createRoadTexture(),
     side: THREE.DoubleSide,
+    polygonOffset: true,
+    polygonOffsetFactor: -2,
+    polygonOffsetUnits: -4,
   });
   const roadMesh = new THREE.Mesh(geo, mat);
   roadMesh.frustumCulled = false;
 
   const vergeGeo = new THREE.BufferGeometry();
   vergeGeo.setAttribute('position', new THREE.BufferAttribute(vergePos, 3));
+  vergeGeo.setAttribute('uv', new THREE.BufferAttribute(vergeUv, 2));
+  vergeGeo.setAttribute('color', new THREE.BufferAttribute(vergeCol, 3));
   vergeGeo.setIndex(new THREE.BufferAttribute(vergeIdx, 1));
   vergeGeo.computeVertexNormals();
-  const vergeMat = new THREE.MeshLambertMaterial({
-    color: 0x4c7842,
-    side: THREE.DoubleSide,
-  });
-  const vergeMesh = new THREE.Mesh(vergeGeo, vergeMat);
+  const vergeMesh = new THREE.Mesh(vergeGeo, groundMaterial);
   vergeMesh.frustumCulled = false;
 
   container.add(vergeMesh, roadMesh);
   return container;
+}
+
+/**
+ * Real side roads, farm lanes, red cycle paths, forest tracks and the airport runway from TOP10NL,
+ * merged into one mesh with per-vertex surface colours.
+ */
+function buildSideRoads(
+  network: RoadNetwork,
+  heightField: RouteHeightField,
+  route: Route,
+  startS: number,
+  endS: number,
+): THREE.Mesh {
+  const positions: number[] = [];
+  const colors: number[] = [];
+  const indices: number[] = [];
+  const color = new THREE.Color();
+  const sMin = startS - 400;
+  const sMax = endS + 400;
+  const maxPieceM = 20;
+
+  for (const road of network.roads) {
+    const p = road.points;
+    // Densify so heights follow the terrain on long straight segments
+    const xs: number[] = [];
+    const zs: number[] = [];
+    for (let i = 0; i + 3 < p.length; i += 2) {
+      const dx = p[i + 2] - p[i];
+      const dz = p[i + 3] - p[i + 1];
+      const n = Math.max(1, Math.ceil(Math.hypot(dx, dz) / maxPieceM));
+      for (let k = 0; k < n; k++) {
+        xs.push(p[i] + (dx * k) / n);
+        zs.push(p[i + 1] + (dz * k) / n);
+      }
+    }
+    xs.push(p[p.length - 2]);
+    zs.push(p[p.length - 1]);
+
+    const midIdx = heightField.nearestIndex(xs[xs.length >> 1], zs[zs.length >> 1]);
+    const midS = midIdx >= 0 ? midIdx * route.step : -1;
+    if (midS < sMin || midS > sMax) continue;
+
+    const half = road.width / 2;
+    const lift = road.level > 0 ? 5.5 : 0.02;
+    color.setHex(ROAD_STYLE[road.kind].color);
+    const base = positions.length / 3;
+    const n = xs.length;
+    for (let i = 0; i < n; i++) {
+      const a = Math.max(0, i - 1);
+      const b = Math.min(n - 1, i + 1);
+      let dx = xs[b] - xs[a];
+      let dz = zs[b] - zs[a];
+      const len = Math.hypot(dx, dz) || 1;
+      dx /= len;
+      dz /= len;
+      // Right-hand perpendicular in this frame
+      const rx = -dz * half;
+      const rz = dx * half;
+      const ni = heightField.nearestIndex(xs[i], zs[i]);
+      const y = (ni >= 0 ? route.ele[ni] : route.ele[midIdx]) + lift;
+      positions.push(xs[i] - rx, y, zs[i] - rz, xs[i] + rx, y, zs[i] + rz);
+      colors.push(color.r, color.g, color.b, color.r, color.g, color.b);
+      if (i < n - 1) {
+        const v = base + i * 2;
+        indices.push(v, v + 1, v + 2, v + 1, v + 3, v + 2);
+      }
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  const mat = new THREE.MeshLambertMaterial({
+    vertexColors: true,
+    side: THREE.DoubleSide,
+    polygonOffset: true,
+    polygonOffsetFactor: -1,
+    polygonOffsetUnits: -2,
+  });
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.frustumCulled = false;
+  return mesh;
+}
+
+/** White give-way "shark teeth" and Dutch street-name signs where real side roads join the route. */
+function buildJunctions(network: RoadNetwork, route: Route, startS: number, endS: number): THREE.Group {
+  const group = new THREE.Group();
+  const sample: RouteSample = { x: 0, z: 0, ele: 0, heading: 0, grade: 0, radius: 10000 };
+  const world = { x: 0, y: 0, z: 0 };
+  const dummy = new THREE.Object3D();
+
+  const toothGeo = new THREE.BufferGeometry();
+  toothGeo.setAttribute(
+    'position',
+    new THREE.Float32BufferAttribute([-0.22, 0, 0, 0.22, 0, 0, 0, 0, 0.55], 3),
+  );
+  toothGeo.computeVertexNormals();
+  const toothMat = new THREE.MeshBasicMaterial({
+    color: 0xf8fafc,
+    side: THREE.DoubleSide,
+    polygonOffset: true,
+    polygonOffsetFactor: -3,
+    polygonOffsetUnits: -6,
+  });
+
+  const teeth: Array<{ x: number; y: number; z: number; rot: number }> = [];
+  for (const j of network.junctions) {
+    if (j.s < startS || j.s > endS || j.kind === RoadKind.Foot) continue;
+    const sides: Array<-1 | 1> = j.side === 0 ? [-1, 1] : [j.side];
+    const span = j.kind === RoadKind.Major ? 3.2 : j.kind === RoadKind.Cycle ? 1.3 : 1.9;
+    for (const side of sides) {
+      for (let d = -span; d <= span + 0.01; d += 0.65) {
+        sampleRoute(route, j.s + d, sample);
+        routeToWorld(sample, side * (ROAD_HALF_WIDTH_M + 0.95), world);
+        // Teeth point away from the main road, toward the yielding side-road traffic
+        teeth.push({ x: world.x, y: world.y + 0.05, z: world.z, rot: -sample.heading + side * (Math.PI / 2) });
+      }
+      if (j.name) {
+        group.add(createRoadsideSign(route, j.s - 7, j.name, '#1e3a8a', '#ffffff', side, true));
+      }
+    }
+  }
+
+  if (teeth.length > 0) {
+    const inst = new THREE.InstancedMesh(toothGeo, toothMat, teeth.length);
+    for (let i = 0; i < teeth.length; i++) {
+      const t = teeth[i];
+      dummy.position.set(t.x, t.y, t.z);
+      dummy.rotation.set(0, t.rot, 0);
+      dummy.updateMatrix();
+      inst.setMatrixAt(i, dummy.matrix);
+    }
+    inst.instanceMatrix.needsUpdate = true;
+    inst.frustumCulled = false;
+    group.add(inst);
+  }
+  return group;
 }
 
 function buildGantry(
@@ -279,63 +513,211 @@ function buildGantry(
   return group;
 }
 
-function buildBrabantScenery(route: Route, startS: number, endS: number): THREE.Group {
+function createRoadsideSign(
+  route: Route,
+  s: number,
+  label: string,
+  bgColor: string,
+  fgColor: string,
+  side: -1 | 1 = 1,
+  small = false,
+): THREE.Group {
+  const sample: RouteSample = { x: 0, z: 0, ele: 0, heading: 0, grade: 0, radius: 10000 };
+  const world = { x: 0, y: 0, z: 0 };
+  sampleRoute(route, s, sample);
+  routeToWorld(sample, side * (ROAD_HALF_WIDTH_M + (small ? 1.6 : 2.1)), world);
+
+  const g = new THREE.Group();
+  g.position.set(world.x, world.y, world.z);
+  g.rotation.y = -sample.heading;
+
+  const poleH = small ? 2.4 : 2.7;
+  const poleGeo = new THREE.CylinderGeometry(small ? 0.04 : 0.055, small ? 0.04 : 0.055, poleH, 6);
+  const poleMat = new THREE.MeshLambertMaterial({ color: 0xcbd5e1 });
+  const pole = new THREE.Mesh(poleGeo, poleMat);
+  pole.position.set(0, poleH / 2, 0);
+
+  const boardW = small
+    ? Math.min(1.9, Math.max(0.9, label.length * 0.085 + 0.3))
+    : Math.min(3.4, Math.max(2.0, label.length * 0.145 + 0.6));
+  const boardGeo = new THREE.BoxGeometry(boardW, small ? 0.26 : 0.72, small ? 0.04 : 0.07);
+  const boardMat = new THREE.MeshLambertMaterial({
+    map: createBannerTexture(label, bgColor, fgColor, small),
+  });
+  const board = new THREE.Mesh(boardGeo, boardMat);
+  board.position.set(0, small ? poleH - 0.1 : 2.45, 0);
+
+  g.add(pole, board);
+  return g;
+}
+
+function buildChurchSpire(x: number, y: number, z: number, rotY: number): THREE.Group {
+  const g = new THREE.Group();
+  g.position.set(x, y, z);
+  g.rotation.y = rotY;
+
+  const brickMat = new THREE.MeshLambertMaterial({ color: 0x8f4c3c });
+  const roofMat = new THREE.MeshLambertMaterial({ color: 0x334155 });
+
+  const nave = new THREE.Mesh(new THREE.BoxGeometry(9, 7, 15), brickMat);
+  nave.position.set(0, 3.5, 0);
+  const tower = new THREE.Mesh(new THREE.BoxGeometry(4.2, 16, 4.2), brickMat);
+  tower.position.set(0, 8, -7.5);
+  const spire = new THREE.Mesh(new THREE.ConeGeometry(2.6, 12, 4), roofMat);
+  spire.rotation.y = Math.PI / 4;
+  spire.position.set(0, 22, -7.5);
+
+  g.add(nave, tower, spire);
+  return g;
+}
+
+function buildAirportTower(x: number, y: number, z: number, rotY: number): THREE.Group {
+  const g = new THREE.Group();
+  g.position.set(x, y, z);
+  g.rotation.y = rotY;
+
+  const concreteMat = new THREE.MeshLambertMaterial({ color: 0xe2e8f0 });
+  const glassMat = new THREE.MeshLambertMaterial({ color: 0x38bdf8 });
+  const accentMat = new THREE.MeshLambertMaterial({ color: 0x1e293b });
+
+  const shaft = new THREE.Mesh(new THREE.CylinderGeometry(2.4, 3.1, 24, 10), concreteMat);
+  shaft.position.set(0, 12, 0);
+  const cab = new THREE.Mesh(new THREE.CylinderGeometry(4.6, 3.4, 4.2, 10), glassMat);
+  cab.position.set(0, 25.5, 0);
+  const cap = new THREE.Mesh(new THREE.CylinderGeometry(5.0, 5.0, 1.1, 10), accentMat);
+  cap.position.set(0, 28.0, 0);
+
+  // Adjacent airport hangar
+  const hangar = new THREE.Mesh(new THREE.BoxGeometry(34, 9.5, 22), concreteMat);
+  hangar.position.set(-28, 4.75, 0);
+  const hangarStripe = new THREE.Mesh(new THREE.BoxGeometry(34.2, 1.8, 22.2), glassMat);
+  hangarStripe.position.set(-28, 7.6, 0);
+
+  g.add(shaft, cab, cap, hangar, hangarStripe);
+  return g;
+}
+
+function buildBrabantScenery(
+  route: Route,
+  startS: number,
+  endS: number,
+  network: RoadNetwork,
+): THREE.Group {
   const group = new THREE.Group();
   const rand = mulberry32(1900);
   const sample: RouteSample = { x: 0, z: 0, ele: 0, heading: 0, grade: 0, radius: 10000 };
   const world = { x: 0, y: 0, z: 0 };
   const dummy = new THREE.Object3D();
 
-  // 1. Instanced Dutch roadside trees (oaks & birches along avenues)
-  const treePositions: Array<{ x: number; y: number; z: number; scale: number; tint: number }> = [];
-  for (let s = startS; s <= endS; s += 28) {
+  // 1. Biome-driven trees: deciduous oaks/birches + Kempen pines in forest stretches (never on real roads)
+  const oaks: Array<{ x: number; y: number; z: number; scale: number; tint: number }> = [];
+  const pines: Array<{ x: number; y: number; z: number; scale: number; tint: number }> = [];
+
+  for (let s = startS; s <= endS; s += 20) {
+    const biome = biomeAt(ROUTE_ENV, s);
     sampleRoute(route, s, sample);
-    for (const side of [-1, 1]) {
-      if (rand() < 0.35) continue;
-      const offset = side * (6.2 + rand() * 18);
-      routeToWorld(sample, offset, world);
-      treePositions.push({
-        x: world.x,
-        y: world.y,
-        z: world.z,
-        scale: 0.75 + rand() * 0.75,
-        tint: rand(),
-      });
+
+    if (biome === 'forest') {
+      // Dense Kempen woods on both sides (3 rows deep)
+      for (const side of [-1, 1]) {
+        for (let row = 0; row < 3; row++) {
+          if (rand() < 0.16) continue;
+          const offset = side * (7.2 + row * 10 + rand() * 8.5);
+          routeToWorld(sample, offset, world);
+          if (network.isNearRoad(world.x, world.z, 1.8)) continue;
+          const item = { x: world.x, y: world.y, z: world.z, scale: 0.85 + rand() * 0.8, tint: rand() };
+          if (rand() < 0.58) pines.push(item);
+          else oaks.push(item);
+        }
+      }
+    } else if (biome === 'farmland' || biome === 'heath') {
+      // Open Brabant polder: occasional avenue oaks so crosswind openness is felt
+      for (const side of [-1, 1]) {
+        if (rand() < 0.72) continue;
+        const offset = side * (6.8 + rand() * 24);
+        routeToWorld(sample, offset, world);
+        if (network.isNearRoad(world.x, world.z, 1.8)) continue;
+        oaks.push({ x: world.x, y: world.y, z: world.z, scale: 0.75 + rand() * 0.7, tint: rand() });
+      }
+    } else if (biome === 'urban') {
+      // Sparse street trees
+      for (const side of [-1, 1]) {
+        if (rand() < 0.78) continue;
+        const offset = side * (6.5 + rand() * 6);
+        routeToWorld(sample, offset, world);
+        if (network.isNearRoad(world.x, world.z, 1.5)) continue;
+        oaks.push({ x: world.x, y: world.y, z: world.z, scale: 0.65 + rand() * 0.4, tint: rand() });
+      }
     }
+    // 'airport' biome intentionally stays open along the runway perimeter
   }
 
-  const trunkGeo = new THREE.CylinderGeometry(0.18, 0.26, 3.2, 6);
-  const trunkMat = new THREE.MeshLambertMaterial({ color: 0x5c4632 });
-  const trunks = new THREE.InstancedMesh(trunkGeo, trunkMat, treePositions.length);
-
-  const canopyGeo = new THREE.IcosahedronGeometry(2.3, 1);
-  const canopyMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
-  const canopies = new THREE.InstancedMesh(canopyGeo, canopyMat, treePositions.length);
   const color = new THREE.Color();
+  if (oaks.length > 0) {
+    const trunkGeo = new THREE.CylinderGeometry(0.18, 0.26, 3.2, 6);
+    const trunkMat = new THREE.MeshLambertMaterial({ color: 0x5c4632 });
+    const trunks = new THREE.InstancedMesh(trunkGeo, trunkMat, oaks.length);
 
-  for (let i = 0; i < treePositions.length; i++) {
-    const t = treePositions[i];
-    dummy.position.set(t.x, t.y + 1.6 * t.scale, t.z);
-    dummy.rotation.set(0, t.tint * Math.PI * 2, 0);
-    dummy.scale.set(t.scale, t.scale, t.scale);
-    dummy.updateMatrix();
-    trunks.setMatrixAt(i, dummy.matrix);
+    const canopyGeo = new THREE.IcosahedronGeometry(2.3, 1);
+    const canopyMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
+    const canopies = new THREE.InstancedMesh(canopyGeo, canopyMat, oaks.length);
 
-    dummy.position.set(t.x, t.y + 4.3 * t.scale, t.z);
-    dummy.scale.set(t.scale * 1.05, t.scale * 1.15, t.scale * 1.05);
-    dummy.updateMatrix();
-    canopies.setMatrixAt(i, dummy.matrix);
+    for (let i = 0; i < oaks.length; i++) {
+      const t = oaks[i];
+      dummy.position.set(t.x, t.y + 1.6 * t.scale, t.z);
+      dummy.rotation.set(0, t.tint * Math.PI * 2, 0);
+      dummy.scale.set(t.scale, t.scale, t.scale);
+      dummy.updateMatrix();
+      trunks.setMatrixAt(i, dummy.matrix);
 
-    // Varied Brabant summer greens
-    color.setHSL(0.28 + t.tint * 0.06, 0.38, 0.27 + t.tint * 0.09);
-    canopies.setColorAt(i, color);
+      dummy.position.set(t.x, t.y + 4.3 * t.scale, t.z);
+      dummy.scale.set(t.scale * 1.05, t.scale * 1.15, t.scale * 1.05);
+      dummy.updateMatrix();
+      canopies.setMatrixAt(i, dummy.matrix);
+
+      color.setHSL(0.27 + t.tint * 0.06, 0.38, 0.26 + t.tint * 0.09);
+      canopies.setColorAt(i, color);
+    }
+    trunks.frustumCulled = false;
+    canopies.frustumCulled = false;
+    trunks.instanceMatrix.needsUpdate = true;
+    canopies.instanceMatrix.needsUpdate = true;
+    if (canopies.instanceColor) canopies.instanceColor.needsUpdate = true;
+    group.add(trunks, canopies);
   }
-  trunks.frustumCulled = false;
-  canopies.frustumCulled = false;
-  trunks.instanceMatrix.needsUpdate = true;
-  canopies.instanceMatrix.needsUpdate = true;
-  if (canopies.instanceColor) canopies.instanceColor.needsUpdate = true;
-  group.add(trunks, canopies);
+
+  if (pines.length > 0) {
+    const pTrunkGeo = new THREE.CylinderGeometry(0.14, 0.22, 3.6, 5);
+    const pTrunkMat = new THREE.MeshLambertMaterial({ color: 0x4a3525 });
+    const pTrunks = new THREE.InstancedMesh(pTrunkGeo, pTrunkMat, pines.length);
+
+    const pConeGeo = new THREE.ConeGeometry(2.1, 6.8, 7);
+    const pConeMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
+    const pCones = new THREE.InstancedMesh(pConeGeo, pConeMat, pines.length);
+
+    for (let i = 0; i < pines.length; i++) {
+      const t = pines[i];
+      dummy.position.set(t.x, t.y + 1.8 * t.scale, t.z);
+      dummy.rotation.set(0, t.tint * Math.PI * 2, 0);
+      dummy.scale.set(t.scale, t.scale, t.scale);
+      dummy.updateMatrix();
+      pTrunks.setMatrixAt(i, dummy.matrix);
+
+      dummy.position.set(t.x, t.y + 5.8 * t.scale, t.z);
+      dummy.scale.set(t.scale, t.scale * 1.1, t.scale);
+      dummy.updateMatrix();
+      pCones.setMatrixAt(i, dummy.matrix);
+
+      color.setHSL(0.34 + t.tint * 0.04, 0.36, 0.17 + t.tint * 0.07);
+      pCones.setColorAt(i, color);
+    }
+    pTrunks.frustumCulled = false;
+    pCones.frustumCulled = false;
+    pTrunks.instanceMatrix.needsUpdate = true;
+    pCones.instanceMatrix.needsUpdate = true;
+    if (pCones.instanceColor) pCones.instanceColor.needsUpdate = true;
+    group.add(pTrunks, pCones);
+  }
 
   // 2. Instanced Dutch roadside reflector posts (strong speed cue!)
   const posts: Array<{ x: number; y: number; z: number; h: number }> = [];
@@ -361,48 +743,123 @@ function buildBrabantScenery(route: Route, startS: number, endS: number): THREE.
   postMesh.instanceMatrix.needsUpdate = true;
   group.add(postMesh);
 
-  // 3. Instanced Brabant brick farmhouses / barns
+  // 3. Biome-driven Brabant buildings (clustered in urban villages, scattered farmhouses in farmland)
   const houses: Array<{ x: number; y: number; z: number; rot: number; scale: number }> = [];
-  for (let s = startS; s <= endS; s += 260) {
-    if (rand() < 0.35) continue;
+  for (let s = startS; s <= endS; s += 38) {
+    const biome = biomeAt(ROUTE_ENV, s);
+    if (biome === 'forest' || biome === 'airport') continue;
+    if (biome === 'farmland' && rand() < 0.84) continue;
+    if (biome === 'urban' && rand() < 0.35) continue;
+
     sampleRoute(route, s, sample);
-    const side = rand() > 0.5 ? 1 : -1;
-    routeToWorld(sample, side * (28 + rand() * 38), world);
-    houses.push({
-      x: world.x,
-      y: world.y,
-      z: world.z,
-      rot: -sample.heading + (rand() > 0.5 ? 0 : Math.PI / 2),
-      scale: 0.85 + rand() * 0.5,
-    });
+    const sides = biome === 'urban' ? [-1, 1] : [rand() > 0.5 ? 1 : -1];
+    for (const side of sides) {
+      const dist = biome === 'urban' ? 14 + rand() * 14 : 26 + rand() * 34;
+      routeToWorld(sample, side * dist, world);
+      if (network.isNearRoad(world.x, world.z, 6.5)) continue;
+      houses.push({
+        x: world.x,
+        y: world.y,
+        z: world.z,
+        rot: -sample.heading + (biome === 'urban' ? 0 : rand() > 0.5 ? 0 : Math.PI / 2),
+        scale: biome === 'urban' ? 0.72 + rand() * 0.35 : 0.9 + rand() * 0.45,
+      });
+    }
   }
-  const wallGeo = new THREE.BoxGeometry(10, 4.2, 6.5);
-  const wallMat = new THREE.MeshLambertMaterial({ color: 0x9e5b48 });
-  const wallMesh = new THREE.InstancedMesh(wallGeo, wallMat, houses.length);
+  if (houses.length > 0) {
+    const wallGeo = new THREE.BoxGeometry(10, 4.2, 6.5);
+    const wallMat = new THREE.MeshLambertMaterial({ color: 0x9e5b48 });
+    const wallMesh = new THREE.InstancedMesh(wallGeo, wallMat, houses.length);
 
-  const roofGeo = new THREE.ConeGeometry(7.2, 3.2, 4);
-  roofGeo.rotateY(Math.PI / 4);
-  const roofMat = new THREE.MeshLambertMaterial({ color: 0x7c3626 });
-  const roofMesh = new THREE.InstancedMesh(roofGeo, roofMat, houses.length);
+    const roofGeo = new THREE.ConeGeometry(7.2, 3.2, 4);
+    roofGeo.rotateY(Math.PI / 4);
+    const roofMat = new THREE.MeshLambertMaterial({ color: 0x7c3626 });
+    const roofMesh = new THREE.InstancedMesh(roofGeo, roofMat, houses.length);
 
-  for (let i = 0; i < houses.length; i++) {
-    const h = houses[i];
-    dummy.position.set(h.x, h.y + 2.1 * h.scale, h.z);
-    dummy.rotation.set(0, h.rot, 0);
-    dummy.scale.set(h.scale, h.scale, h.scale);
-    dummy.updateMatrix();
-    wallMesh.setMatrixAt(i, dummy.matrix);
+    for (let i = 0; i < houses.length; i++) {
+      const h = houses[i];
+      dummy.position.set(h.x, h.y + 2.1 * h.scale, h.z);
+      dummy.rotation.set(0, h.rot, 0);
+      dummy.scale.set(h.scale, h.scale, h.scale);
+      dummy.updateMatrix();
+      wallMesh.setMatrixAt(i, dummy.matrix);
 
-    dummy.position.set(h.x, h.y + 5.7 * h.scale, h.z);
-    dummy.scale.set(h.scale * 1.15, h.scale, h.scale * 0.8);
-    dummy.updateMatrix();
-    roofMesh.setMatrixAt(i, dummy.matrix);
+      dummy.position.set(h.x, h.y + 5.7 * h.scale, h.z);
+      dummy.scale.set(h.scale * 1.15, h.scale, h.scale * 0.8);
+      dummy.updateMatrix();
+      roofMesh.setMatrixAt(i, dummy.matrix);
+    }
+    wallMesh.frustumCulled = false;
+    roofMesh.frustumCulled = false;
+    wallMesh.instanceMatrix.needsUpdate = true;
+    roofMesh.instanceMatrix.needsUpdate = true;
+    group.add(wallMesh, roofMesh);
   }
-  wallMesh.frustumCulled = false;
-  roofMesh.frustumCulled = false;
-  wallMesh.instanceMatrix.needsUpdate = true;
-  roofMesh.instanceMatrix.needsUpdate = true;
-  group.add(wallMesh, roofMesh);
+
+  // 4. Real Dutch Komborden (town-entry signs) + village church spires
+  const villageChurches = new Set(['Oirschot', 'Oost West en Middelbeers', 'Vessem', 'Wintelre', 'Hoogeloon']);
+  const placedVillageChurch = new Set<string>();
+  for (const town of ROUTE_ENV.towns) {
+    if (town.s < startS || town.s > endS) continue;
+    if (town.s > 300) {
+      group.add(createRoadsideSign(route, town.s, town.name, '#1e3a8a', '#ffffff', 1));
+    }
+    if (villageChurches.has(town.name) && !placedVillageChurch.has(town.name)) {
+      placedVillageChurch.add(town.name);
+      sampleRoute(route, town.s + 160, sample);
+      routeToWorld(sample, -48, world);
+      group.add(buildChurchSpire(world.x, world.y, world.z, -sample.heading));
+    }
+  }
+
+  // 5. Real Canal & River Crossings (Beatrixkanaal, Wilhelminakanaal, Beerze, etc.)
+  const waterMat = new THREE.MeshLambertMaterial({
+    color: 0x2563eb,
+    side: THREE.DoubleSide,
+    polygonOffset: true,
+    polygonOffsetFactor: -1,
+    polygonOffsetUnits: -1,
+  });
+  const railMat = new THREE.MeshLambertMaterial({ color: 0x94a3b8 });
+  for (const wc of ROUTE_ENV.waters) {
+    if (wc.s < startS || wc.s > endS) continue;
+    sampleRoute(route, wc.s, sample);
+    const canalWidth = wc.isCanal ? 26 : 11;
+    const waterPlane = new THREE.Mesh(new THREE.PlaneGeometry(240, canalWidth), waterMat);
+    waterPlane.rotation.order = 'YXZ';
+    waterPlane.rotation.y = -sample.heading;
+    waterPlane.rotation.x = -Math.PI / 2;
+    waterPlane.position.set(sample.x, sample.ele - 0.01, sample.z);
+    group.add(waterPlane);
+
+    // Steel bridge railings on both sides of the road over the water
+    const bridgeGroup = new THREE.Group();
+    bridgeGroup.position.set(sample.x, sample.ele, sample.z);
+    bridgeGroup.rotation.y = -sample.heading;
+    const railGeo = new THREE.BoxGeometry(0.16, 1.05, canalWidth + 4);
+    const leftRail = new THREE.Mesh(railGeo, railMat);
+    leftRail.position.set(-(ROAD_HALF_WIDTH_M + 0.7), 0.55, 0);
+    const rightRail = new THREE.Mesh(railGeo, railMat);
+    rightRail.position.set(ROAD_HALF_WIDTH_M + 0.7, 0.55, 0);
+    bridgeGroup.add(leftRail, rightRail);
+    group.add(bridgeGroup);
+
+    // Waterway name sign just before the bridge
+    group.add(createRoadsideSign(route, Math.max(startS, wc.s - 22), wc.name, '#0369a1', '#e0f2fe', -1));
+  }
+
+  // 6. Special PDOK landmarks (Kapel, Eindhoven Airport control tower & hangar)
+  for (const lm of ROUTE_ENV.landmarks) {
+    if (lm.s < startS || lm.s > endS) continue;
+    sampleRoute(route, lm.s, sample);
+    routeToWorld(sample, lm.lateral, world);
+    if (lm.kind === 'church') {
+      group.add(buildChurchSpire(world.x, world.y, world.z, -sample.heading));
+    } else if (lm.kind === 'airport') {
+      group.add(buildAirportTower(world.x, world.y, world.z, -sample.heading));
+      group.add(createRoadsideSign(route, Math.max(startS, lm.s - 350), 'Eindhoven Airport', '#0f172a', '#facc15', -1));
+    }
+  }
 
   return group;
 }
@@ -530,7 +987,7 @@ export class ChaingangScene {
   private readonly renderer: THREE.WebGLRenderer;
   private readonly scene: THREE.Scene;
   private readonly camera: THREE.PerspectiveCamera;
-  private readonly ground: THREE.Mesh;
+  private readonly terrain: TerrainTile;
 
   // Instanced road bikes & articulated cyclists
   private readonly frameInst: THREE.InstancedMesh;
@@ -605,18 +1062,19 @@ export class ChaingangScene {
     sun.position.set(-140, 85, -90); // Low golden-hour WNW evening sun
     this.scene.add(sun);
 
-    // Distant polder ground plane (sits below the road verge so downhills never clip)
-    const groundGeo = new THREE.PlaneGeometry(2400, 2400);
-    groundGeo.rotateX(-Math.PI / 2);
-    const groundMat = new THREE.MeshLambertMaterial({ map: createGrassTexture() });
-    this.ground = new THREE.Mesh(groundGeo, groundMat);
-    this.scene.add(this.ground);
+    // Elevation-following, biome-coloured terrain tile that re-centres on the rider
+    const groundMaterial = createGroundMaterial();
+    const heightField = new RouteHeightField(route);
+    this.terrain = new TerrainTile(route, heightField, groundMaterial);
+    this.scene.add(this.terrain.mesh);
 
-    // Road ribbon + elevation-following verge & Brabant environment covering collection -> finish
+    // Road ribbon + verge, real TOP10NL side roads & junctions, and the Brabant environment
     const minS = Math.max(0, waypoints.collectionS - 300);
     const maxS = Math.min(route.length, waypoints.finishS + 300);
-    this.scene.add(buildRoadAndVerge(route, minS, maxS));
-    this.scene.add(buildBrabantScenery(route, minS, maxS));
+    this.scene.add(buildRoadAndVerge(route, minS, maxS, groundMaterial));
+    this.scene.add(buildSideRoads(ROAD_NETWORK, heightField, route, minS, maxS));
+    this.scene.add(buildJunctions(ROAD_NETWORK, route, minS, maxS));
+    this.scene.add(buildBrabantScenery(route, minS, maxS, ROAD_NETWORK));
 
     // Event gantries
     this.scene.add(buildGantry(route, waypoints.collectionS, 'ONYVA 19:00 COLLECTION', '#1d4ed8', '#ffffff'));
@@ -894,16 +1352,12 @@ export class ChaingangScene {
     if (this.torsoInst.instanceColor) this.torsoInst.instanceColor.needsUpdate = true;
     if (this.helmetInst.instanceColor) this.helmetInst.instanceColor.needsUpdate = true;
 
-    // Update camera & ground plane around player
+    // Update camera & terrain tile around player
     const p = sim.player;
     sampleRoute(this.route, p.s, this.sample);
     routeToWorld(this.sample, p.lateral, this.worldPos);
 
-    this.ground.position.set(
-      Math.round(this.worldPos.x / 40) * 40,
-      this.worldPos.y - 2.6,
-      Math.round(this.worldPos.z / 40) * 40,
-    );
+    this.terrain.update(this.worldPos.x, this.worldPos.z, this.worldPos.y);
 
     const fx = Math.sin(this.sample.heading);
     const fz = -Math.cos(this.sample.heading);
