@@ -1,0 +1,284 @@
+\documentclass[11pt]{article}
+
+\usepackage[a4paper,margin=2.4cm]{geometry}
+\usepackage{amsmath,amssymb,mathtools}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,calc,patterns}
+\usepackage{hyperref}
+\usepackage{microtype}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!60!black,
+  urlcolor=blue!60!black,
+  citecolor=blue!60!black,
+  pdftitle={Onyva Virtual: Real-Time 3D Chaingang Cycling Simulation and Peloton Dynamics},
+  pdfauthor={Onyva Virtual Project}
+}
+
+\title{\textbf{Onyva Virtual: A Real-Time 3D Browser-Based Chaingang Cycling Simulator with Crosswind Echelons, 2D Wake Drafting, and Topographic Dynamics}}
+\author{Onyva Virtual Engineering Documentation}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We present the mathematical formulation, software architecture, and empirical validation of \emph{Onyva Virtual}, a browser-based 3D cycling simulator modeling a multi-group rotating chaingang along the Eindhoven--Veldhoven--Kempen route (\texttt{ONYVA27.gpx}, 66.30\,km). The simulator couples a 60\,Hz fixed-timestep longitudinal physics engine with a fuzzy 2D apparent-wind wake drafting model, $C^1$-smooth stadium-loop double-paceline rotation that dynamically adapts into crosswind echelons (\emph{waaiers}), mass-integrated group-leader inertia, and an ERG-plus-cadence-modulation rider controller designed for smart-trainer responsiveness. Real-world topographic features---including 4{,}117 side roads, 231 junctions, 307 water bodies, and 14 bridges, viaducts, and underpasses with synthetic elevation ramps---are baked from official Dutch Kadaster PDOK BRT TOP10NL datasets and rendered at interactive frame rates in Three.js using instanced geometry and 2-bone inverse kinematics. Headless 1\,Hz validation against a real recorded 54.2\,km group ride (\texttt{Onyva.gpx}) reproduces elapsed duration within 12\,s (79.1\,min vs.\ 79.3\,min), mean speed within 0.1\,km/h (41.1 vs.\ 41.0\,km/h), and mean power within 4.3\% (286.7\,W vs.\ 299.6\,W) while maintaining smooth, Wahoo KICKR-compatible ERG power transitions.
+\end{abstract}
+
+\section{Introduction and Event Structure}
+Group road cycling on flat, wind-exposed terrain is governed primarily by aerodynamic drafting, crosswind orientation, cornering decelerations, and paceline rotation rather than sustained climbing. The \emph{Onyva} evening training ride in North Brabant, Netherlands, exemplifies this regime: riders assemble at \texttt{19:00} near Eindhoven/Veldhoven, roll out in up to six speed-tiered groups of approximately ten riders each (from Group~1 at $\sim42\,\mathrm{km/h}$ down to \emph{Peloton Plaisir} at $\sim32\,\mathrm{km/h}$ in 2\,km/h increments, staggered by 120\,s), complete a neutral warm-up transit to the main segment start, and then rotate continuously in a double paceline or crosswind echelon to the finish.
+
+\emph{Onyva Virtual} simulates this full operational structure in the browser (Vite, TypeScript, Three.js) with zero runtime backend dependencies. Table~\ref{tab:event} summarizes the route waypoints and group schedule for the \texttt{ONYVA27.gpx} course.
+
+\begin{table}[t]
+\centering
+\caption{Route waypoints and staggered group configuration on \texttt{ONYVA27.gpx} (66.30\,km total).}
+\label{tab:event}
+\small
+\begin{tabular}{@{}lrr@{}}
+\toprule
+\textbf{Event Waypoint / Group} & \textbf{Distance / Pace} & \textbf{Schedule / Role} \\
+\midrule
+Collection Point & 0.10\,km & Assembly (\texttt{19:00}) \\
+Main Segment Start & 6.53\,km & End warm-up (30\,km/h) \\
+Finish & 58.49\,km & 51.95\,km main segment \\
+\midrule
+Group 1 -- Group 5 & 42--34\,km/h & \texttt{19:00}--\texttt{19:08} (+2 min) \\
+Group 6 (Peloton Plaisir) & 32\,km/h & \texttt{19:10} rollout \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Route Geometry and Topographic Elevation}
+\label{sec:route}
+
+\subsection{Local Tangent-Plane Projection}
+Trackpoints $(\varphi_i, \lambda_i, h_i)$ from \texttt{ONYVA27.gpx} ($1{,}175$ planned points) are accumulated by great-circle Haversine distance $s_i$ and resampled uniformly at $\Delta s = 5\,\mathrm{m}$ into a local East--Up--South Cartesian frame anchored at $(\varphi_0, \lambda_0)$:
+\begin{equation}
+  x(s) = (\lambda(s) - \lambda_0)\, R_\oplus \frac{\pi}{180}\cos\varphi_0, \qquad
+  z(s) = -(\varphi(s) - \varphi_0)\, R_\oplus \frac{\pi}{180},
+\end{equation}
+with $R_\oplus = 6.371\times 10^6\,\mathrm{m}$, so $+x$ points east and $-z$ points north. A single-pass moving average of half-width $h_{\text{pos}} = 1$ sample softens polyline vertices while preserving straight planned segments. Compass heading $\theta(s)$ (radians clockwise from north) and local turn radius $R(s)$ are estimated over a $\pm 4$-sample ($\pm 20\,\mathrm{m}$) window:
+\begin{equation}
+  \theta_j = \operatorname{atan2}\!\big(x_{j+4}-x_{j-4},\ -(z_{j+4}-z_{j-4})\big), \qquad
+  R_j = \min\!\left(10^4,\ \frac{8\Delta s}{|\Delta\theta_j|}\right),
+\end{equation}
+where $\Delta\theta_j = \operatorname{wrap}_{(-\pi,\pi]}(\theta_{j+4} - \theta_{j-4})$. World coordinates for a rider at $(s, \ell)$ (with lateral offset $\ell > 0$ to the right of travel) are given by
+\begin{equation}
+  \mathbf{p}(s,\ell) = \big(x(s) + \ell\cos\theta(s),\ y(s),\ z(s) + \ell\sin\theta(s)\big).
+\end{equation}
+
+\subsection{Bridges, Viaducts, and Underpass Profiles}
+Raw GPX elevation smears narrow Dutch canal bridges and motorway underpasses into flat digital elevation model (DEM) bumps. Using offline extraction from the PDOK BRT TOP10NL road and water layers (\texttt{wegdeel\_hartlijn} and \texttt{waterdeel\_vlak}), we identify 14 grade-separated structures along \texttt{ONYVA27.gpx}: fixed canal bridges ($h = +5.0\,\mathrm{m}$ over the Beatrixkanaal and Wilhelminakanaal), a movable lift bridge ($+2.4\,\mathrm{m}$), motorway viaducts ($+6.5\,\mathrm{m}$), stream bridges ($+0.9\,\mathrm{m}$), and two A2 motorway underpasses ($-2.5\,\mathrm{m}$).
+
+For each structure spanning $[s_0, s_1]$ with deck height $h$, we first linearly flatten the baseline ground elevation $y_{\text{gnd}}(s)$ across $[s_0 - L_r - 40,\ s_1 + L_r + 40]$ where the ramp length is $L_r = \max(12,\ |h|/g_{\text{ramp}})$ with $g_{\text{ramp}} = 0.035$. The road surface height $y_{\text{road}}(s)$ is then formed by adding a $C^1$ cubic smoothstep ramp profile:
+\begin{equation}
+  \Delta y_{\text{st}}(s) =
+  \begin{cases}
+    h, & s \in [s_0, s_1], \\
+    h\,\sigma\!\left(\dfrac{s - (s_0 - L_r)}{L_r}\right), & s \in [s_0 - L_r, s_0), \\
+    h\,\sigma\!\left(\dfrac{(s_1 + L_r) - s}{L_r}\right), & s \in (s_1, s_1 + L_r], \\
+    0, & \text{otherwise},
+  \end{cases}
+\end{equation}
+where $\sigma(u) = 3u^2 - 2u^3$. Road gradient $g(s) = \mathrm{d}y_{\text{road}}/\mathrm{d}s$ is recomputed over a $\pm 25\,\mathrm{m}$ window so riders physically feel bridge climbs (peaking near $4.7\%$) and descents. Separating $y_{\text{road}}(s)$ from $y_{\text{gnd}}(s)$ allows a shared embankment/cutting surface function $y_{\text{verge}}(y_{\text{road}}, y_{\text{gnd}}, |\ell|)$ to slope linearly from the road shoulder ($|\ell| = 3.15\,\mathrm{m}$) to the surrounding ground ($|\ell| = 12\,\mathrm{m}$), ensuring crossing paths, road markings, and signage align seamlessly with bridge approaches while remaining at ground level beneath open bridge spans.
+
+\section{Longitudinal Physics and Apparent Wind}
+\label{sec:physics}
+
+\subsection{Apparent Wind}
+Default ambient wind is calibrated to 10-year (2015--2024) ERA5 hourly reanalysis for Eindhoven/Veldhoven ($51.45^\circ\text{N},\ 5.42^\circ\text{E}$): annual mean speed $w = 3.8\,\mathrm{m/s}$ from the prevailing southwest ($\phi_w = 225^\circ$, meteorological \emph{from} convention), adjustable live in the HUD. For a rider traveling at speed $v$ along heading $\theta$, the relative wind angle $\alpha = \phi_w - \theta$ yields headwind, crosswind (positive from rider's right), apparent airspeed, and yaw angle:
+\begin{align}
+  w_{\parallel} &= w\cos\alpha, & w_{\perp} &= w\sin\alpha, \\
+  v_{a,\parallel} &= v + w_{\parallel}, & v_a &= \sqrt{v_{a,\parallel}^2 + w_{\perp}^2}, & \psi &= \operatorname{atan2}(w_{\perp}, \max(0.5, v_{a,\parallel})).
+\end{align}
+
+\subsection{Equation of Motion and Power Balance}
+With system mass $m = 83\,\mathrm{kg}$ (75\,kg rider + 8\,kg bike), effective inertial mass $m_{\text{eff}} = 1.02\,\mathrm{m}$ (accounting for wheel rotational inertia), air density $\rho = 1.225\,\mathrm{kg/m^3}$, open-air drag area $C_d A_0 = 0.32\,\mathrm{m^2}$, rolling resistance $C_{rr} = 0.004$, drivetrain efficiency $\eta = 0.97$, and slope angle $\beta = \arctan(g)$, the resistive forces are
+\begin{align}
+  F_{\text{aero}} &= \tfrac{1}{2}\rho\, C_d A_0 (1 - D)\, v_a\, v_{a,\parallel}, \\
+  F_{\text{roll}} &= m g_0 C_{rr}\cos\beta, \qquad
+  F_{\text{grav}} = m g_0 \sin\beta,
+\end{align}
+where $D \in [0, 0.48]$ is the aerodynamic drag reduction from drafting (Section~\ref{sec:draft}). Steady-state mechanical power at speed $v$ is
+\begin{equation}
+  P_{\text{req}}(v) = \frac{\max(0,\ F_{\text{aero}} + F_{\text{roll}} + F_{\text{grav}})\,v}{\eta}.
+  \label{eq:preq}
+\end{equation}
+Conversely, given mechanical power $P$, longitudinal acceleration is integrated explicitly at fixed timestep $\Delta t = 1/60\,\mathrm{s}$:
+\begin{equation}
+  a = \frac{\eta P / \max(v, 1.8) - F_{\text{aero}} - F_{\text{roll}} - F_{\text{grav}}}{m_{\text{eff}}},
+  \label{eq:accel}
+\end{equation}
+subject to a lateral-grip cornering speed cap $v_{\text{corner}}(R) = \sqrt{\mu g_0 \max(6, R)}$, with $\mu_{\text{solo}} = 0.65$ for individual riders and a more conservative $\mu_{\text{pel}} = 0.30$ for a two-abreast 10-rider double paceline.
+
+\section{Fuzzy 2D Turbulent Wake Drafting}
+\label{sec:draft}
+Real peloton aerodynamics do not behave as crisp geometric cones; wakes broaden downstream and drift leeward with the apparent wind. For rider $i$, the leeward wake slope is
+\begin{equation}
+  k_w = \operatorname{clip}\!\left(\frac{-w_{\perp}}{\max(2.0,\, v_i + w_{\parallel})},\ -0.6,\ 0.6\right).
+\end{equation}
+For every neighbor $j \neq i$ ahead at longitudinal separation $\Delta s = s_j - s_i \in (0.25, 8.5)\,\mathrm{m}$, the wake centerline shifts to $\ell_{\text{wake}} = \ell_j + k_w \Delta s$. With lateral distance $\Delta\ell = |\ell_i - \ell_{\text{wake}}|$ and downstream-widening Gaussian standard deviation $\sigma_{\text{lat}}(\Delta s) = 0.52 + 0.11\Delta s$, the single-rider shelter contribution is
+\begin{equation}
+  \xi_{ij} = 0.36\, f_{\text{long}}(\Delta s)\,\exp\!\left(-\frac{\Delta\ell^2}{2\sigma_{\text{lat}}(\Delta s)^2}\right),
+\end{equation}
+where
+\begin{equation}
+  f_{\text{long}}(\Delta s) =
+  \begin{cases}
+    (\Delta s - 0.25)/0.55, & 0.25 < \Delta s < 0.8, \\
+    \exp\!\big(-(\Delta s - 0.8)/3.4\big), & 0.8 \le \Delta s < 8.5.
+  \end{cases}
+\end{equation}
+In addition, a closely following rider behind rider $i$ ($\Delta s \in (-2.0, -0.25)\,\mathrm{m}$, $|\ell_i - \ell_j| < 0.85\,\mathrm{m}$) contributes a small upstream pressure-wave reduction up to 3\%:
+\begin{equation}
+  \xi_{ij}^{\text{back}} = 0.03\,\exp\!\left(-\frac{|\Delta s + 0.6|}{0.8}\right)\exp\!\left(-\frac{(\ell_i - \ell_j)^2}{2 \cdot 0.45^2}\right).
+\end{equation}
+Contributions from all neighbors compound with diminishing returns and are capped at $D_{\max} = 0.48$:
+\begin{equation}
+  D_i \leftarrow \min\!\big(D_{\max},\ D_i + (1 - D_i)\,\xi_{ij}\big).
+\end{equation}
+In open air at the front, $D_i \approx 0.01\text{--}0.02$; inside a rotating double paceline or echelon, $D_i$ reaches 30\%--48\%, saving 100--160\,W at 42\,km/h.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[scale=1.0, every node/.style={font=\small}]
+  % Road edges
+  \fill[gray!18] (-2.3,-0.6) rectangle (2.3,5.2);
+  \draw[thick,black!70] (-2.3,-0.6) -- (-2.3,5.2) (2.3,-0.6) -- (2.3,5.2);
+  \draw[dashed,black!40] (0,-0.6) -- (0,5.2);
+
+  % Wind arrow (from right -> left)
+  \draw[-{Stealth[length=2.2mm]},blue!70!black,thick] (2.2,4.6) -- (1.0,4.1) node[above right,pos=0.2] {Wind};
+
+  % Stadium loop path (leeward left advancing, windward right receding, slight echelon cant)
+  \draw[blue!55!black,thick,-{Stealth[length=2mm]}] (-0.35,0.6) -- (-0.15,3.8);
+  \draw[blue!55!black,thick] (-0.15,3.8) .. controls (-0.15,4.45) and (0.95,4.45) .. (0.95,3.8);
+  \draw[red!70!black,thick,-{Stealth[length=2mm]}] (0.95,3.8) -- (0.75,0.6);
+  \draw[red!70!black,thick] (0.75,0.6) .. controls (0.75,-0.05) and (-0.35,-0.05) .. (-0.35,0.6);
+
+  % Fuzzy wake ellipses from windward row
+  \foreach \y/\x in {3.8/0.95, 3.0/0.90, 2.2/0.85, 1.4/0.80} {
+    \fill[cyan!45,opacity=0.25,rotate around={-22:(\x-0.3,\y-0.55)}] (\x-0.3,\y-0.55) ellipse (0.45 and 0.95);
+  }
+
+  % Riders (red = AI, cyan = player)
+  \foreach \y/\x in {3.8/0.95, 3.0/0.90, 2.2/0.85, 1.4/0.80, 0.6/0.75} {
+    \fill[red!75!black] (\x,\y) circle (0.14);
+  }
+  \foreach \y/\x in {3.8/-0.15, 2.2/-0.25, 1.4/-0.30, 0.6/-0.35} {
+    \fill[red!75!black] (\x,\y) circle (0.14);
+  }
+  \fill[cyan!80!black,draw=black,thick] (-0.20,3.0) circle (0.16);
+
+  % Labels
+  \node[align=center,blue!60!black] at (-1.35,2.4) {Leeward\\advancing\\(sheltered)};
+  \node[align=center,red!70!black] at (1.58,2.4) {Windward\\receding\\(wall)};
+  \node[align=center] at (0.40,4.68) {Front pull-ahead ($+a_{\text{ext}}$)};
+  \node[align=center] at (0.20,-0.32) {Tail clear ($-a_{\text{ext}}$)};
+\end{tikzpicture}
+\caption{Crosswind echelon and $C^1$-smooth stadium-loop double paceline with wind from the right ($w_\perp > 0$). The windward row recedes to provide a fuzzy leeward wake pocket while the leeward row advances and pulls ahead by $a_{\text{ext}}$ before peeling across.}
+\label{fig:echelon}
+\end{figure}
+
+\section{Double Paceline, Echelons, and Group Dynamics}
+\label{sec:peloton}
+
+\subsection{Crosswind Echelon Geometry}
+In crosswinds, cyclists rotate \emph{into the wind} (\emph{tegen de wind in draaien}): the windward row recedes (`slow`), forming a continuous windbreak wall, while the leeward row advances (`fast`) tucked tightly in its wake (Fig.~\ref{fig:echelon}). Defining the leeward advancing lane sign $q \in \{-1, +1\}$ with hysteresis ($q = -1$ when $w_\perp > 0.6\,\mathrm{m/s}$, $q = +1$ when $w_\perp < -0.6\,\mathrm{m/s}$), each group smoothly adapts its echelon strength $E \in [0,1]$ and wake slope $k_w$:
+\begin{equation}
+  E_{\text{target}} = \operatorname{clip}\!\left(\frac{|w_\perp| - 0.8}{3.2},\ 0,\ 1\right), \quad
+  k_{\text{ech}} = \operatorname{clip}(0.28\, k_w,\ -0.09,\ 0.09).
+\end{equation}
+At longitudinal distance $d \ge 0$ behind the group lead, the echelon lateral coordinates blend smoothly from a parallel double paceline ($\ell = \pm 0.72\,\mathrm{m}$) to a gently canted echelon ($1.15\,\mathrm{m}$ row gap, $\le 0.09\,\mathrm{m/m}$ slant):
+\begin{align}
+  \ell_{\text{slow}}^{\text{ech}}(d) &= \operatorname{clamp}_{\text{road}}\!\big(-0.85\,q + d\,k_{\text{ech}}\big), \\
+  \ell_{\text{fast}}^{\text{ech}}(d) &= \operatorname{clamp}_{\text{road}}\!\big(\ell_{\text{slow}}^{\text{ech}}(d) + 1.15\,q\big),
+\end{align}
+linearly interpolated by $E$.
+
+\subsection{\texorpdfstring{$C^1$}{C1}-Smooth Stadium-Loop Rotation}
+A group of $N$ riders (nominally $N=10$, half-count $H = N/2$) rotates continuously at phase $\phi(t) \in [0, N)$ with base rate $\dot{\phi} = 0.16\,\mathrm{slots/s}$ in the chaingang ($0.08\,\mathrm{slots/s}$ in warm-up), scaled smoothly to zero below 2.5\,m/s. Each rider $k$ evaluates slot phase $u = (k + \phi) \bmod N$ along a stadium loop of straight length $L = (H - 1)\cdot 2.3\,\mathrm{m}$ and turnaround fraction $\tau_{\text{tr}} = \min(1.25,\, 0.45 H)$ (straight span $S = H - \tau_{\text{tr}}$, column speed $v_{\text{str}} = L / S$).
+
+To prevent wheel overlap at lane changes while eliminating discontinuous velocity jumps, the front and tail turnarounds extend longitudinally by
+\begin{equation}
+  a_{\text{ext}} = \frac{v_{\text{str}}\,\tau_{\text{tr}}}{\pi} \approx 1.0\,m.
+\end{equation}
+For $t \in [0,1]$ across the front turnaround ($u \in [S, H)$),
+\begin{equation}
+  \Delta s(t) = a_{\text{ext}}\sin(\pi t), \qquad
+  \frac{\mathrm{d}\Delta s}{\mathrm{d}u} = v_{\text{str}}\cos(\pi t),
+\end{equation}
+with symmetric negative extension $-L - a_{\text{ext}}\sin(\pi t)$ at the tail, paired with cosine-eased lateral lane transfer $\tfrac{1}{2}(1 - \cos\pi t)$. Because $\mathrm{d}\Delta s/\mathrm{d}u = \pm v_{\text{str}}$ at $t=0$ and $\mp v_{\text{str}}$ at $t=1$, longitudinal slot velocity is $C^1$-continuous everywhere, maintaining pairwise 2D rider clearance $> 1.3\,\mathrm{m}$ across the entire rotation.
+
+\subsection{Mass-Integrated Group Leader and AI Tracking}
+Rather than enforcing a constant cruise speed, each group's virtual leader integrates Eq.~\eqref{eq:accel} directly from a front-pull mechanical power baseline $P_{\text{calm}}(v_{\text{nom}})$ corresponding to the group's nominal calm-flat speed (e.g., 42\,km/h for Group~1). Thus the nominal speed is an emergent average: speed rises to $\sim48\,\mathrm{km/h}$ in tailwinds and drops to $\sim36\,\mathrm{km/h}$ in headwinds or on bridge climbs. Front effort ramps gradually during rollout and over the first 400\,m of the main segment, applies a modest grit factor $1 + 0.012 w_\parallel + 2.2\max(0,g)$ clamped to $[0.93, 1.14]$, and adds a $+15\%$ corner-exit kick when below $0.92\,v_{\text{nom}}$.
+
+Upcoming corners are handled via multi-point look-ahead braking at $\delta \in \{0, 20, 40, 60\}\,\mathrm{m}$ ahead:
+\begin{equation}
+  v_{\text{cap}} = \min_{\delta} \sqrt{v_{\text{pel}}(R(s+\delta))^2 + 2 a_{\text{brk}}\delta}, \quad
+  a_{\text{brk}} = 1.6\,\mathrm{m/s^2}.
+\end{equation}
+Whenever $v > v_{\text{cap}} + 0.1$, the leader coasts ($P=0$) and applies smooth braking deceleration. Individual AI riders track their rotating slot target $(s_k^*, v_k^*)$ via a critically damped spring-damper ($\zeta = 3.4 / (2\sqrt{2.8}) \approx 1.01$):
+\begin{equation}
+  a_k = \operatorname{clip}\!\big(2.8\,(s_k^* - s_k) + 3.4\,(v_k^* - v_k),\ -4.0,\ 2.8\big).
+\end{equation}
+
+\section{Player Control, ERG Mode, and Group Joining}
+\label{sec:player}
+Manual lateral steering is intentionally omitted so that effort alone governs position:
+\begin{itemize}
+  \item \textbf{Neutral-Cadence ERG ($87\text{--}93\text{ rpm}$, default):} Position tracks the player's rotating slot with a critically damped controller ($a = 2.0\,e_s + 2.9\,e_v$, $\zeta \approx 1.02$) to avoid feedback oscillation. Displayed and trainer-target ERG power is derived from the true physical power $P_{\text{req}}(v) + m_{\text{eff}} a_{\text{clamped}} v / \eta$ (dropping to 0\,W when braking into corners, with $a_{\text{clamped}} \in [-0.55, 0.55]\,\mathrm{m/s^2}$) passed through a first-order filter with time constant $\tau = 1.6\,\mathrm{s}$. This matches the mechanical settling time (2--3\,s) and safe BLE FTMS command rate (1--2\,Hz) of a Wahoo KICKR.
+  \item \textbf{Cadence Modulation and Manual Mode:} Spinning above 93\,rpm ($+8\,\mathrm{W/rpm}$) or below 87\,rpm ($-5\,\mathrm{W/rpm}$)---or disabling ERG for direct wattage control---transitions to full open-loop physics via Eq.~\eqref{eq:accel}, allowing extended pulls, attacks, or intentional dropping back.
+  \item \textbf{Dropping and Mechanical Rejoin:} Falling more than 25\,m behind the group tail transitions the player to \emph{Solo} riding and re-indexes the vacated group's slots. Rejoining a slower catching (or bridged) group requires being within $\pm8\,\mathrm{m}$ of its longitudinal span \emph{and} matching its speed within $|\Delta v| \le 3.0\,\mathrm{m/s}$, preventing stationary riders from snapping into a fast pack.
+\end{itemize}
+
+\section{3D Rendering and Geospatial Environment}
+\label{sec:scene}
+The 60 Hz physics loop is decoupled from the browser's \texttt{requestAnimationFrame} render loop. To sustain 60 FPS across 60 cyclists and 60\,km of scenery, all repeated geometry uses Three.js \texttt{InstancedMesh}:
+\begin{itemize}
+  \item \textbf{Articulated Cyclists:} Merged racing road-bike frames (diamond tubes, fork, drop bars, saddle), hollow 700c torus wheels, bib shorts, aero-tucked jerseys, arms to the hoods, aero helmets, subtle corner banking lean, and analytical 2-bone leg inverse kinematics driven by each rider's accumulated crank phase.
+  \item \textbf{Topographic World:} Pre-baked PDOK BRT TOP10NL and Locatieserver data provide 266 land-cover biome segments (250\,m resolution: Kempen pine/oak woods, open polder farmland, villages, and Eindhoven Airport), 4{,}117 real side roads (asphalt, red \emph{fietspaden}, unpaved tracks, runway), 231 junctions with give-way markings and street signs, 307 carved/flat water bodies, and concrete bridge/viaduct meshes. A rider-centered elevation-following terrain tile renders biome ground colors and carved canal channels without flat-plane clipping.
+  \item \textbf{HUD:} Includes a heading-up/overview minimap with live road network and upcoming junction/bridge callouts, a 2D paceline radar with feathered Gaussian wake clouds, and a 3-minute zone-colored temporal power graph.
+\end{itemize}
+
+\section{Empirical Validation}
+\label{sec:validation}
+We benchmarked the simulator against a real 1\,Hz Strava/Garmin recording of the ride (\texttt{Onyva.gpx}, 4{,}757 exact 1.0\,s samples across the 54.20\,km main segment) by running headless Group~1 simulations (nominal 42\,km/h, SW 3.8\,m/s wind, neutral 90\,\text{rpm} ERG) on both \texttt{Onyva.gpx} and \texttt{ONYVA27.gpx}. Results are reported in Table~\ref{tab:validation}.
+
+\begin{table}[t]
+\centering
+\caption{Main-segment 1\,Hz telemetry comparison: real ride vs.\ Group~1 simulation.}
+\label{tab:validation}
+\small
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+\textbf{Metric} & \textbf{Real} & \textbf{Sim} & \textbf{Sim} \\
+ & \texttt{Onyva.gpx} & \texttt{Onyva.gpx} & \texttt{ONYVA27} \\
+\midrule
+Length (km) & 54.20 & 54.20 & 51.95 \\
+Duration (min) & 79.3 & 79.1 & 76.1 \\
+Avg speed (km/h) & \textbf{41.0} & \textbf{41.1} & \textbf{41.0} \\
+Speed $p_{10}/p_{50}/p_{90}$ & 33.0/41.9/47.8 & 35.9/39.9/48.2 & 35.9/39.8/48.1 \\
+Avg power (W) & \textbf{299.6} & \textbf{286.7} & \textbf{287.7} \\
+Normalized Power (W) & 325.2 & 290.6 & 292.0 \\
+Variability Index (VI) & 1.09 & 1.01 & 1.01 \\
+Power $p_{10}/p_{50}/p_{90}$ (W) & 38/305/492 & 229/281/359 & 230/282/361 \\
+Max power (W) & 1{,}010 & 531 & 526 \\
+1\,s $|\Delta P|$ $p_{50}/p_{90}$ (W) & 33 / 131 & 6 / 33 & 7 / 34 \\
+Mean draft (\%) & --- & 28.3 & 28.1 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+On the identical 54.20\,km route, simulated duration matches reality within 12\,s (79.1 vs.\ 79.3\,min), tailwind speed peaks align within 0.4\,km/h (48.2 vs.\ 47.8\,km/h), and mean power agrees within 4.3\% (286.7 vs.\ 299.6\,W). The lower Variability Index ($1.01$ vs.\ $1.09$) and smaller 1\,s power deltas ($p_{50}=6\,\mathrm{W}$ vs.\ 33\,W) reflect the deliberate $\tau = 1.6\,\mathrm{s}$ ERG smoothing and absence of stochastic human surges, ensuring comfortable resistance tracking on physical smart trainers.
+
+\section{Limitations and Future Work}
+Current limitations include spatially uniform ambient wind (neglecting local forest wind-sheltering), homogeneous rider mass and $C_d A_0$ across virtual teammates, and deterministic rotation cadence. Phase~2 will add Web Bluetooth connectivity for Wahoo KICKR (FTMS \texttt{0x1826}, target-power opcode \texttt{0x05} / simulation opcode \texttt{0x11}), 4iiii crank power meters (CPS \texttt{0x1818}), and heart-rate straps (HRS \texttt{0x180D}), closing the loop between real pedal output and the 3D chaingang dynamics.
+
+\end{document}
