@@ -1,0 +1,1105 @@
+import * as THREE from 'three';
+import { ROUTE_ENV, biomeAt, type BiomeType } from './environment.ts';
+import {
+  ROAD_PROFILE,
+  roadMaterialKey,
+  roadSegmentAt,
+  smoothRoadHalfWidthAt,
+  type RoadMaterialKey,
+  type RouteRoadProfile,
+} from './roadProfile.ts';
+import { RoadKind, type RoadKindCode, type RoadNetwork } from './roads.ts';
+import { routeToWorld, sampleRoute, type Route, type RouteSample } from './route.ts';
+import { ROUTE_STRUCTURES, overpassLift } from './structures.ts';
+import { isOnDeck } from './structureMeshes.ts';
+import {
+  TERRAIN_OFFSET_M,
+  VERGE_OUTER_M,
+  vergeHeight,
+  type RouteHeightField,
+} from './terrain.ts';
+
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a |= 0;
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/** Generate a heightfield-derived tangent-space normal map from a 2D grayscale height array. */
+function heightToNormalTexture(
+  heights: Float32Array,
+  size: number,
+  strength: number,
+  wrapS: THREE.Wrapping,
+  anisotropy: number,
+): THREE.DataTexture {
+  const data = new Uint8Array(size * size * 4);
+  for (let y = 0; y < size; y++) {
+    const ym = (y - 1 + size) % size;
+    const yp = (y + 1) % size;
+    for (let x = 0; x < size; x++) {
+      const xm = (x - 1 + size) % size;
+      const xp = (x + 1) % size;
+      const dx = (heights[y * size + xp] - heights[y * size + xm]) * strength;
+      const dy = (heights[yp * size + x] - heights[ym * size + x]) * strength;
+      let nx = -dx;
+      let ny = -dy;
+      let nz = 1.0;
+      const inv = 1 / Math.hypot(nx, ny, nz);
+      nx *= inv;
+      ny *= inv;
+      nz *= inv;
+      const o = (y * size + x) * 4;
+      data[o] = Math.round((nx * 0.5 + 0.5) * 255);
+      data[o + 1] = Math.round((ny * 0.5 + 0.5) * 255);
+      data[o + 2] = Math.round((nz * 0.5 + 0.5) * 255);
+      data[o + 3] = 255;
+    }
+  }
+  const tex = new THREE.DataTexture(data, size, size, THREE.RGBAFormat);
+  tex.wrapS = wrapS;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.anisotropy = anisotropy;
+  tex.generateMipmaps = true;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+function buildAsphaltMaps(
+  size: number,
+  seed: number,
+  wrapS: THREE.Wrapping,
+  anisotropy: number,
+): { normal: THREE.DataTexture; roughness: THREE.CanvasTexture } {
+  const rand = mulberry32(seed);
+  const h = new Float32Array(size * size);
+  for (let i = 0; i < h.length; i++) {
+    h[i] = rand() * 0.65 + rand() * 0.35;
+  }
+  // Subtle longitudinal aggregate streaks & occasional micro-crack
+  for (let c = 0; c < 5; c++) {
+    let cx = Math.floor(rand() * size);
+    for (let y = 0; y < size; y++) {
+      if (rand() < 0.2) cx = (cx + (rand() > 0.5 ? 1 : -1) + size) % size;
+      h[y * size + cx] *= 0.25;
+    }
+  }
+  const normal = heightToNormalTexture(h, size, 1.35, wrapS, anisotropy);
+
+  // Roughness: smoother/glossier in the two wheel tracks so low golden-hour sun glints off them
+  const rCanvas = document.createElement('canvas');
+  rCanvas.width = size;
+  rCanvas.height = size;
+  const rctx = rCanvas.getContext('2d')!;
+  rctx.fillStyle = '#cfcfcf'; // ~0.81 base asphalt roughness
+  rctx.fillRect(0, 0, size, size);
+
+  if (wrapS === THREE.ClampToEdgeWrapping) {
+    // Two wheel tracks per lane (polished slightly smoother: ~0.62 roughness)
+    for (const trackU of [0.26, 0.39, 0.61, 0.74]) {
+      const gx = trackU * size;
+      const grad = rctx.createLinearGradient(gx - size * 0.06, 0, gx + size * 0.06, 0);
+      grad.addColorStop(0, 'rgba(130,130,130,0)');
+      grad.addColorStop(0.5, 'rgba(130,130,130,0.45)');
+      grad.addColorStop(1, 'rgba(130,130,130,0)');
+      rctx.fillStyle = grad;
+      rctx.fillRect(gx - size * 0.06, 0, size * 0.12, size);
+    }
+  }
+  for (let i = 0; i < 6500; i++) {
+    const x = rand() * size;
+    const y = rand() * size;
+    const v = 175 + Math.floor(rand() * 60);
+    rctx.fillStyle = `rgba(${v},${v},${v},0.35)`;
+    rctx.fillRect(x, y, 2, 2);
+  }
+  const roughness = new THREE.CanvasTexture(rCanvas);
+  roughness.wrapS = wrapS;
+  roughness.wrapT = THREE.RepeatWrapping;
+  roughness.anisotropy = anisotropy;
+  return { normal, roughness };
+}
+
+function buildKlinkersMaps(
+  size: number,
+  anisotropy: number,
+): { map: THREE.CanvasTexture; normal: THREE.DataTexture; roughness: THREE.CanvasTexture } {
+  const rand = mulberry32(711);
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+  const rCanvas = document.createElement('canvas');
+  rCanvas.width = size;
+  rCanvas.height = size;
+  const rctx = rCanvas.getContext('2d')!;
+
+  // Sand joints background
+  ctx.fillStyle = '#5c554c';
+  ctx.fillRect(0, 0, size, size);
+  rctx.fillStyle = '#e8e8e8';
+  rctx.fillRect(0, 0, size, size);
+
+  const heights = new Float32Array(size * size);
+  heights.fill(0.15);
+
+  // Dutch running-bond waalformaat brick pavers (klinkers)
+  const rows = 32;
+  const cols = 16;
+  const bh = size / rows;
+  const bw = size / cols;
+  const gap = 2;
+
+  for (let row = 0; row < rows; row++) {
+    const offset = (row % 2) * (bw * 0.5);
+    for (let col = -1; col <= cols; col++) {
+      const bx = col * bw + offset;
+      const by = row * bh;
+      // Warm Brabant klinker palette (slate grey, muted terracotta, weathered brown)
+      const pick = rand();
+      let r: number;
+      let g: number;
+      let b: number;
+      if (pick < 0.45) {
+        const v = 104 + Math.floor(rand() * 24);
+        r = v + 12;
+        g = v;
+        b = v - 6;
+      } else if (pick < 0.78) {
+        const v = 96 + Math.floor(rand() * 22);
+        r = v + 26;
+        g = v - 2;
+        b = v - 14;
+      } else {
+        const v = 86 + Math.floor(rand() * 20);
+        r = v + 6;
+        g = v + 3;
+        b = v;
+      }
+      ctx.fillStyle = `rgb(${r},${g},${b})`;
+      ctx.fillRect(bx + gap * 0.5, by + gap * 0.5, bw - gap, bh - gap);
+
+      const rv = 155 + Math.floor(rand() * 45);
+      rctx.fillStyle = `rgb(${rv},${rv},${rv})`;
+      rctx.fillRect(bx + gap * 0.5, by + gap * 0.5, bw - gap, bh - gap);
+
+      const x0 = Math.max(0, Math.floor(bx + gap * 0.5));
+      const x1 = Math.min(size, Math.ceil(bx + bw - gap * 0.5));
+      const y0 = Math.max(0, Math.floor(by + gap * 0.5));
+      const y1 = Math.min(size, Math.ceil(by + bh - gap * 0.5));
+      const brickH = 0.72 + rand() * 0.25;
+      for (let py = y0; py < y1; py++) {
+        for (let px = x0; px < x1; px++) {
+          heights[py * size + px] = brickH;
+        }
+      }
+    }
+  }
+
+  // Subtle gutter border strips on edges
+  ctx.fillStyle = 'rgba(55, 52, 48, 0.35)';
+  ctx.fillRect(0, 0, 14, size);
+  ctx.fillRect(size - 14, 0, 14, size);
+
+  const map = new THREE.CanvasTexture(canvas);
+  map.wrapS = THREE.ClampToEdgeWrapping;
+  map.wrapT = THREE.RepeatWrapping;
+  map.anisotropy = anisotropy;
+  map.colorSpace = THREE.SRGBColorSpace;
+
+  const roughness = new THREE.CanvasTexture(rCanvas);
+  roughness.wrapS = THREE.ClampToEdgeWrapping;
+  roughness.wrapT = THREE.RepeatWrapping;
+  roughness.anisotropy = anisotropy;
+
+  const normal = heightToNormalTexture(heights, size, 2.2, THREE.ClampToEdgeWrapping, anisotropy);
+  return { map, normal, roughness };
+}
+
+function paintAsphaltBase(ctx: CanvasRenderingContext2D, size: number, baseRgb: [number, number, number], seed: number): void {
+  const rand = mulberry32(seed);
+  ctx.fillStyle = `rgb(${baseRgb[0]},${baseRgb[1]},${baseRgb[2]})`;
+  ctx.fillRect(0, 0, size, size);
+
+  // Subtle macro tonal patches so asphalt doesn't look uniform
+  for (let i = 0; i < 36; i++) {
+    const px = rand() * size;
+    const py = rand() * size;
+    const rad = 28 + rand() * 64;
+    const delta = rand() > 0.5 ? 10 : -9;
+    const g = ctx.createRadialGradient(px, py, 4, px, py, rad);
+    g.addColorStop(0, `rgba(${Math.max(0, baseRgb[0] + delta)},${Math.max(0, baseRgb[1] + delta)},${Math.max(0, baseRgb[2] + delta)},0.22)`);
+    g.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = g;
+    ctx.fillRect(px - rad, py - rad, rad * 2, rad * 2);
+  }
+
+  // Subtle darker worn wheel tracks
+  for (const trackU of [0.27, 0.40, 0.60, 0.73]) {
+    const gx = trackU * size;
+    const grad = ctx.createLinearGradient(gx - 22, 0, gx + 22, 0);
+    grad.addColorStop(0, 'rgba(0,0,0,0)');
+    grad.addColorStop(0.5, 'rgba(0,0,0,0.14)');
+    grad.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(gx - 22, 0, 44, size);
+  }
+
+  // Fine mineral aggregate speckle
+  for (let i = 0; i < 11000; i++) {
+    const x = rand() * size;
+    const y = rand() * size;
+    const d = Math.floor((rand() - 0.48) * 34);
+    ctx.fillStyle = `rgb(${Math.max(0, Math.min(255, baseRgb[0] + d))},${Math.max(0, Math.min(255, baseRgb[1] + d))},${Math.max(0, Math.min(255, baseRgb[2] + d))})`;
+    ctx.fillRect(x, y, 2, 2);
+  }
+
+  // Slight weathered sandy/dusty outer shoulder edge
+  const leftEdge = ctx.createLinearGradient(0, 0, 16, 0);
+  leftEdge.addColorStop(0, 'rgba(110, 102, 88, 0.45)');
+  leftEdge.addColorStop(1, 'rgba(110, 102, 88, 0)');
+  ctx.fillStyle = leftEdge;
+  ctx.fillRect(0, 0, 16, size);
+  const rightEdge = ctx.createLinearGradient(size, 0, size - 16, 0);
+  rightEdge.addColorStop(0, 'rgba(110, 102, 88, 0.45)');
+  rightEdge.addColorStop(1, 'rgba(110, 102, 88, 0)');
+  ctx.fillStyle = rightEdge;
+  ctx.fillRect(size - 16, 0, 16, size);
+}
+
+function drawDashedLine(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  width: number,
+  size: number,
+  dashPx: number,
+  gapPx: number,
+  color = '#e5e7eb',
+): void {
+  ctx.fillStyle = color;
+  const period = dashPx + gapPx;
+  for (let y = Math.floor(gapPx * 0.5); y < size; y += period) {
+    ctx.fillRect(x - width * 0.5, y, width, Math.min(dashPx, size - y));
+  }
+}
+
+export interface RoadMaterialPalette {
+  materials: THREE.MeshStandardMaterial[];
+  indexByKey: Record<RoadMaterialKey, number>;
+  sideMaterials: Record<RoadKindCode, THREE.MeshStandardMaterial>;
+}
+
+const MATERIAL_KEYS: readonly RoadMaterialKey[] = [
+  'asphalt_rural60',
+  'asphalt_regional80',
+  'asphalt_cyclelane',
+  'asphalt_urban',
+  'fietspad',
+  'klinkers',
+  'concrete',
+  'gravel',
+];
+
+/** Build PBR road materials (albedo + normal + roughness) for all 8 Dutch surface/marking styles + side roads. */
+export function createRoadMaterialPalette(maxAnisotropy: number): RoadMaterialPalette {
+  const aniso = Math.min(16, Math.max(4, maxAnisotropy));
+  const size = 512;
+  const sharedAsphalt = buildAsphaltMaps(size, 42, THREE.ClampToEdgeWrapping, aniso);
+  const sharedSideAsphalt = buildAsphaltMaps(256, 137, THREE.RepeatWrapping, aniso);
+
+  const makeAlbedo = (draw: (ctx: CanvasRenderingContext2D) => void, wrapS: THREE.Wrapping = THREE.ClampToEdgeWrapping): THREE.CanvasTexture => {
+    const c = document.createElement('canvas');
+    c.width = size;
+    c.height = size;
+    const ctx = c.getContext('2d')!;
+    draw(ctx);
+    const tex = new THREE.CanvasTexture(c);
+    tex.wrapS = wrapS;
+    tex.wrapT = THREE.RepeatWrapping;
+    tex.anisotropy = aniso;
+    tex.colorSpace = THREE.SRGBColorSpace;
+    return tex;
+  };
+
+  const makeMat = (
+    map: THREE.Texture,
+    normalMap: THREE.Texture,
+    roughnessMap: THREE.Texture,
+    roughness = 0.92,
+    normalScale = 0.7,
+  ): THREE.MeshStandardMaterial =>
+    new THREE.MeshStandardMaterial({
+      map,
+      normalMap,
+      normalScale: new THREE.Vector2(normalScale, normalScale),
+      roughnessMap,
+      roughness,
+      metalness: 0.04,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -4,
+    });
+
+  // 1. Dutch 60 km/h rural road: dark asphalt, dashed white edge lines, NO center line
+  const rural60Map = makeAlbedo((ctx) => {
+    paintAsphaltBase(ctx, size, [54, 58, 64], 101);
+    drawDashedLine(ctx, 42, 8, size, 128, 128, '#e2e8f0');
+    drawDashedLine(ctx, size - 42, 8, size, 128, 128, '#e2e8f0');
+  });
+
+  // 2. Dutch 80 km/h regional road: darker asphalt, solid edge lines + double white center line
+  const regional80Map = makeAlbedo((ctx) => {
+    paintAsphaltBase(ctx, size, [46, 50, 56], 202);
+    ctx.fillStyle = '#e5e7eb';
+    ctx.fillRect(26, 0, 9, size);
+    ctx.fillRect(size - 35, 0, 9, size);
+    drawDashedLine(ctx, size * 0.5 - 10, 7, size, 160, 96, '#e5e7eb');
+    drawDashedLine(ctx, size * 0.5 + 10, 7, size, 160, 96, '#e5e7eb');
+  });
+
+  // 3. Dutch road with red fietsstrook shoulders + dashed inner lines
+  const cyclelaneMap = makeAlbedo((ctx) => {
+    paintAsphaltBase(ctx, size, [52, 56, 62], 303);
+    // Red-oxide cycle lanes on both sides
+    ctx.fillStyle = 'rgba(138, 60, 52, 0.84)';
+    ctx.fillRect(10, 0, 84, size);
+    ctx.fillRect(size - 94, 0, 84, size);
+    drawDashedLine(ctx, 96, 7, size, 96, 96, '#e5e7eb');
+    drawDashedLine(ctx, size - 96, 7, size, 96, 96, '#e5e7eb');
+  });
+
+  // 4. Urban asphalt street: slightly lighter weathered asphalt + curb gutter shading
+  const urbanMap = makeAlbedo((ctx) => {
+    paintAsphaltBase(ctx, size, [62, 66, 72], 404);
+    ctx.fillStyle = 'rgba(35, 38, 42, 0.35)';
+    ctx.fillRect(0, 0, 16, size);
+    ctx.fillRect(size - 16, 0, 16, size);
+  });
+
+  // 5. Standalone red Dutch fietspad
+  const fietspadMap = makeAlbedo((ctx) => {
+    paintAsphaltBase(ctx, size, [132, 62, 54], 505);
+    ctx.fillStyle = 'rgba(235, 238, 242, 0.82)';
+    ctx.fillRect(14, 0, 6, size);
+    ctx.fillRect(size - 20, 0, 6, size);
+    drawDashedLine(ctx, size * 0.5, 6, size, 96, 160, '#f1f5f9');
+  });
+
+  // 6. Interlocking Dutch klinkers (paving bricks)
+  const klinkers = buildKlinkersMaps(size, aniso);
+
+  // 7. Weathered Dutch concrete farm slabs (betonplaten)
+  const concreteMap = makeAlbedo((ctx) => {
+    paintAsphaltBase(ctx, size, [146, 144, 136], 707);
+    // Transverse slab expansion joints & longitudinal center seam
+    ctx.fillStyle = 'rgba(60, 58, 52, 0.55)';
+    ctx.fillRect(size * 0.5 - 2, 0, 4, size);
+    for (let y = 0; y < size; y += 128) {
+      ctx.fillRect(0, y, size, 4);
+    }
+  });
+
+  // 8. Kempen packed gravel / sand track
+  const gravelMap = makeAlbedo((ctx) => {
+    paintAsphaltBase(ctx, size, [154, 134, 98], 808);
+    // Subtle grass tuft center strip
+    const grad = ctx.createLinearGradient(size * 0.42, 0, size * 0.58, 0);
+    grad.addColorStop(0, 'rgba(85, 108, 62, 0)');
+    grad.addColorStop(0.5, 'rgba(85, 108, 62, 0.25)');
+    grad.addColorStop(1, 'rgba(85, 108, 62, 0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(size * 0.42, 0, size * 0.16, size);
+  });
+
+  const matMap: Record<RoadMaterialKey, THREE.MeshStandardMaterial> = {
+    asphalt_rural60: makeMat(rural60Map, sharedAsphalt.normal, sharedAsphalt.roughness, 0.9, 0.72),
+    asphalt_regional80: makeMat(regional80Map, sharedAsphalt.normal, sharedAsphalt.roughness, 0.86, 0.65),
+    asphalt_cyclelane: makeMat(cyclelaneMap, sharedAsphalt.normal, sharedAsphalt.roughness, 0.9, 0.7),
+    asphalt_urban: makeMat(urbanMap, sharedAsphalt.normal, sharedAsphalt.roughness, 0.92, 0.7),
+    fietspad: makeMat(fietspadMap, sharedAsphalt.normal, sharedAsphalt.roughness, 0.88, 0.68),
+    klinkers: makeMat(klinkers.map, klinkers.normal, klinkers.roughness, 0.94, 0.95),
+    concrete: makeMat(concreteMap, sharedAsphalt.normal, sharedAsphalt.roughness, 0.95, 0.65),
+    gravel: makeMat(gravelMap, sharedAsphalt.normal, sharedAsphalt.roughness, 1.0, 1.0),
+  };
+
+  const materials: THREE.MeshStandardMaterial[] = [];
+  const indexByKey = {} as Record<RoadMaterialKey, number>;
+  for (const k of MATERIAL_KEYS) {
+    indexByKey[k] = materials.length;
+    materials.push(matMap[k]);
+  }
+
+  // Side road PBR materials (tiling textures so side roads match the main road's realism)
+  const makeSideMat = (rgb: [number, number, number], seed: number, rough: number): THREE.MeshStandardMaterial => {
+    const c = document.createElement('canvas');
+    c.width = 256;
+    c.height = 256;
+    const ctx = c.getContext('2d')!;
+    paintAsphaltBase(ctx, 256, rgb, seed);
+    const tex = new THREE.CanvasTexture(c);
+    tex.wrapS = THREE.RepeatWrapping;
+    tex.wrapT = THREE.RepeatWrapping;
+    tex.anisotropy = aniso;
+    tex.colorSpace = THREE.SRGBColorSpace;
+    return new THREE.MeshStandardMaterial({
+      map: tex,
+      normalMap: sharedSideAsphalt.normal,
+      normalScale: new THREE.Vector2(0.6, 0.6),
+      roughnessMap: sharedSideAsphalt.roughness,
+      roughness: rough,
+      metalness: 0.03,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -2,
+    });
+  };
+
+  const sideMaterials: Record<RoadKindCode, THREE.MeshStandardMaterial> = {
+    [RoadKind.Paved]: makeSideMat([64, 68, 74], 901, 0.92),
+    [RoadKind.Cycle]: makeSideMat([134, 62, 54], 902, 0.9),
+    [RoadKind.Unpaved]: makeSideMat([158, 138, 100], 903, 1.0),
+    [RoadKind.Foot]: makeSideMat([146, 136, 118], 904, 0.98),
+    [RoadKind.Airfield]: makeSideMat([92, 97, 104], 905, 0.88),
+    [RoadKind.Major]: makeSideMat([50, 54, 60], 906, 0.88),
+  };
+
+  return { materials, indexByKey, sideMaterials };
+}
+
+/**
+ * Sample adaptive route stations: 1.5 m spacing through corners/curves for smooth geometry,
+ * 5 m spacing on straights, using Catmull-Rom interpolation on (x, z) so tight turns never kink.
+ */
+function buildAdaptiveStations(route: Route, startS: number, endS: number): Array<{
+  s: number;
+  x: number;
+  z: number;
+  ele: number;
+  ground: number;
+  heading: number;
+  halfW: number;
+  matKey: RoadMaterialKey;
+  curbs: boolean;
+}> {
+  const stations: Array<{
+    s: number;
+    x: number;
+    z: number;
+    ele: number;
+    ground: number;
+    heading: number;
+    halfW: number;
+    matKey: RoadMaterialKey;
+    curbs: boolean;
+  }> = [];
+
+  const n = route.x.length;
+  const step = route.step;
+  const catmull = (arr: Float32Array, f: number): number => {
+    const i1 = Math.max(0, Math.min(n - 1, Math.floor(f)));
+    const i0 = Math.max(0, i1 - 1);
+    const i2 = Math.min(n - 1, i1 + 1);
+    const i3 = Math.min(n - 1, i1 + 2);
+    const t = f - i1;
+    const t2 = t * t;
+    const t3 = t2 * t;
+    return (
+      0.5 *
+      (2 * arr[i1] +
+        (-arr[i0] + arr[i2]) * t +
+        (2 * arr[i0] - 5 * arr[i1] + 4 * arr[i2] - arr[i3]) * t2 +
+        (-arr[i0] + 3 * arr[i1] - 3 * arr[i2] + arr[i3]) * t3)
+    );
+  };
+
+  const sample: RouteSample = { x: 0, z: 0, ele: 0, ground: 0, heading: 0, grade: 0, radius: 10000 };
+  let s = Math.max(0, startS);
+  const sEnd = Math.min(route.length, endS);
+  while (s <= sEnd) {
+    sampleRoute(route, s, sample);
+    const f = s / step;
+    const cx = catmull(route.x, f);
+    const cz = catmull(route.z, f);
+    const seg = roadSegmentAt(ROAD_PROFILE, s);
+    stations.push({
+      s,
+      x: cx,
+      z: cz,
+      ele: sample.ele,
+      ground: sample.ground,
+      heading: sample.heading,
+      halfW: smoothRoadHalfWidthAt(ROAD_PROFILE, s),
+      matKey: roadMaterialKey(seg),
+      curbs: seg.curbs,
+    });
+    // Finer sampling in corners, near structures, or at surface transitions
+    const ds = sample.radius < 120 ? 1.5 : sample.radius < 300 ? 2.5 : 5.0;
+    if (s === sEnd) break;
+    s = Math.min(sEnd, s + ds);
+  }
+
+  // Recompute smooth tangents directly from the spline positions so cross-sections stay orthogonal
+  for (let i = 0; i < stations.length; i++) {
+    const a = stations[Math.max(0, i - 1)];
+    const b = stations[Math.min(stations.length - 1, i + 1)];
+    const dx = b.x - a.x;
+    const dz = b.z - a.z;
+    if (dx * dx + dz * dz > 1e-6) {
+      stations[i].heading = Math.atan2(dx, -dz);
+    }
+  }
+  return stations;
+}
+
+/**
+ * Build the cambered, variable-width, multi-material PBR main road, raised urban granite curbs,
+ * and elevation-following grass verge skirt.
+ */
+export function buildRealisticRoadAndVerge(
+  route: Route,
+  startS: number,
+  endS: number,
+  groundMaterial: THREE.Material,
+  biomeGround: Record<BiomeType, THREE.Color>,
+  grassUvTileM: number,
+  palette: RoadMaterialPalette,
+): THREE.Group {
+  const container = new THREE.Group();
+  const stations = buildAdaptiveStations(route, startS, endS);
+  const count = stations.length;
+
+  // 5-vertex cambered cross-section: [-1, -0.55, 0, +0.55, +1] across width, ~2% crown centered at st.ele
+  const CROSS_U = [0, 0.225, 0.5, 0.775, 1.0];
+  const CROSS_LAT = [-1, -0.55, 0, 0.55, 1];
+  const CROSS_CROWN = [-0.035, 0.005, 0.025, 0.005, -0.035];
+  const COLS = 5;
+
+  const roadPos = new Float32Array(count * COLS * 3);
+  const roadUv = new Float32Array(count * COLS * 2);
+
+  // Verge: 4 vertices per station (far-left, inner-left, inner-right, far-right)
+  const vergePos = new Float32Array(count * 4 * 3);
+  const vergeUv = new Float32Array(count * 4 * 2);
+  const vergeCol = new Float32Array(count * 4 * 3);
+  const vergeIdx: number[] = [];
+
+  // Bucketed road triangle indices per material key -> clean multi-material BufferGeometry
+  const matBuckets: number[][] = palette.materials.map(() => []);
+
+  // Urban curbs geometry arrays (only emitted on curbed, non-deck stretches)
+  const curbPos: number[] = [];
+  const curbIdx: number[] = [];
+
+  const uvTileM = 12;
+
+  for (let i = 0; i < count; i++) {
+    const st = stations[i];
+    const cosH = Math.cos(st.heading);
+    const sinH = Math.sin(st.heading);
+    const baseY = st.ele;
+    const vCoord = st.s / uvTileM;
+
+    for (let c = 0; c < COLS; c++) {
+      const lat = CROSS_LAT[c] * st.halfW;
+      const vi = (i * COLS + c) * 3;
+      roadPos[vi] = st.x + cosH * lat;
+      roadPos[vi + 1] = baseY + CROSS_CROWN[c];
+      roadPos[vi + 2] = st.z + sinH * lat;
+
+      const ui = (i * COLS + c) * 2;
+      roadUv[ui] = CROSS_U[c];
+      roadUv[ui + 1] = vCoord;
+    }
+
+    // Verge cross-section starts at st.halfW and slopes out to VERGE_OUTER_M
+    const ox = cosH * VERGE_OUTER_M;
+    const oz = sinH * VERGE_OUTER_M;
+    const rx = cosH * st.halfW;
+    const rz = sinH * st.halfW;
+    const innerY = st.ele - 0.03;
+    const outerY = st.ground + TERRAIN_OFFSET_M + 0.02;
+    const vx = [st.x - ox, st.x - rx, st.x + rx, st.x + ox];
+    const vz = [st.z - oz, st.z - rz, st.z + rz, st.z + oz];
+    const vy = [outerY, innerY, innerY, outerY];
+    const ground = biomeGround[biomeAt(ROUTE_ENV, st.s)];
+    for (let k = 0; k < 4; k++) {
+      const p = (i * 4 + k) * 3;
+      vergePos[p] = vx[k];
+      vergePos[p + 1] = vy[k];
+      vergePos[p + 2] = vz[k];
+      vergeCol[p] = ground.r;
+      vergeCol[p + 1] = ground.g;
+      vergeCol[p + 2] = ground.b;
+      const u = (i * 4 + k) * 2;
+      vergeUv[u] = vx[k] / grassUvTileM;
+      vergeUv[u + 1] = vz[k] / grassUvTileM;
+    }
+
+    if (i < count - 1) {
+      const next = stations[i + 1];
+      const matIdx = palette.indexByKey[st.matKey];
+      const bucket = matBuckets[matIdx];
+      const a0 = i * COLS;
+      const b0 = (i + 1) * COLS;
+      for (let c = 0; c < COLS - 1; c++) {
+        bucket.push(a0 + c, a0 + c + 1, b0 + c, a0 + c + 1, b0 + c + 1, b0 + c);
+      }
+
+      const onDeck = isOnDeck(ROUTE_STRUCTURES, st.s) || isOnDeck(ROUTE_STRUCTURES, next.s);
+      if (!onDeck) {
+        const vb = i * 4;
+        const vn = (i + 1) * 4;
+        for (let q = 0; q < 3; q++) {
+          vergeIdx.push(vb + q, vb + q + 1, vn + q, vb + q + 1, vn + q + 1, vn + q);
+        }
+      }
+
+      // Raised granite curb (14 cm high x 22 cm wide) + subtle sidewalk lip on curbed urban stretches
+      if (st.curbs && next.curbs && !onDeck) {
+        const cosN = Math.cos(next.heading);
+        const sinN = Math.sin(next.heading);
+        const y0 = st.ele + 0.05;
+        const y1 = next.ele + 0.05;
+        const curbH = 0.14;
+        const curbW = 0.22;
+        for (const side of [-1, 1]) {
+          const i0 = side * st.halfW;
+          const o0 = side * (st.halfW + curbW);
+          const i1 = side * next.halfW;
+          const o1 = side * (next.halfW + curbW);
+          const base = curbPos.length / 3;
+          // 4 verts at station i (inner-bottom, inner-top, outer-top, outer-bottom)
+          curbPos.push(
+            st.x + cosH * i0, y0, st.z + sinH * i0,
+            st.x + cosH * i0, y0 + curbH, st.z + sinH * i0,
+            st.x + cosH * o0, y0 + curbH, st.z + sinH * o0,
+            st.x + cosH * o0, y0 - 0.02, st.z + sinH * o0,
+          );
+          // 4 verts at station i+1
+          curbPos.push(
+            next.x + cosN * i1, y1, next.z + sinN * i1,
+            next.x + cosN * i1, y1 + curbH, next.z + sinN * i1,
+            next.x + cosN * o1, y1 + curbH, next.z + sinN * o1,
+            next.x + cosN * o1, y1 - 0.02, next.z + sinN * o1,
+          );
+          // 3 faces: inner kerb wall, top, outer back
+          for (let f = 0; f < 3; f++) {
+            const p0 = base + f;
+            const p1 = base + f + 1;
+            const q0 = base + 4 + f;
+            const q1 = base + 4 + f + 1;
+            if (side === 1) {
+              curbIdx.push(p0, p1, q0, p1, q1, q0);
+            } else {
+              curbIdx.push(p0, q0, p1, p1, q0, q1);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Assemble multi-material road BufferGeometry
+  const allIndices: number[] = [];
+  const roadGeo = new THREE.BufferGeometry();
+  roadGeo.setAttribute('position', new THREE.BufferAttribute(roadPos, 3));
+  roadGeo.setAttribute('uv', new THREE.BufferAttribute(roadUv, 2));
+  for (let m = 0; m < matBuckets.length; m++) {
+    const b = matBuckets[m];
+    if (b.length === 0) continue;
+    const start = allIndices.length;
+    for (let k = 0; k < b.length; k++) allIndices.push(b[k]);
+    roadGeo.addGroup(start, b.length, m);
+  }
+  roadGeo.setIndex(allIndices);
+  roadGeo.computeVertexNormals();
+  const roadMesh = new THREE.Mesh(roadGeo, palette.materials);
+  roadMesh.frustumCulled = false;
+
+  const vergeGeo = new THREE.BufferGeometry();
+  vergeGeo.setAttribute('position', new THREE.BufferAttribute(vergePos, 3));
+  vergeGeo.setAttribute('uv', new THREE.BufferAttribute(vergeUv, 2));
+  vergeGeo.setAttribute('color', new THREE.BufferAttribute(vergeCol, 3));
+  vergeGeo.setIndex(vergeIdx);
+  vergeGeo.computeVertexNormals();
+  const vergeMesh = new THREE.Mesh(vergeGeo, groundMaterial);
+  vergeMesh.frustumCulled = false;
+
+  container.add(vergeMesh, roadMesh);
+
+  if (curbPos.length > 0) {
+    const curbGeo = new THREE.BufferGeometry();
+    curbGeo.setAttribute('position', new THREE.Float32BufferAttribute(curbPos, 3));
+    curbGeo.setIndex(curbIdx);
+    curbGeo.computeVertexNormals();
+    const curbMat = new THREE.MeshStandardMaterial({
+      color: 0xb6bbc2,
+      roughness: 0.88,
+      metalness: 0.04,
+      side: THREE.DoubleSide,
+    });
+    const curbMesh = new THREE.Mesh(curbGeo, curbMat);
+    curbMesh.frustumCulled = false;
+    container.add(curbMesh);
+  }
+
+  return container;
+}
+
+/**
+ * Textured PBR side roads (paved, red cycleways, gravel, footpaths, airfield, major),
+ * grouped into one mesh per road kind with length-proportional UVs.
+ */
+export function buildTexturedSideRoads(
+  network: RoadNetwork,
+  heightField: RouteHeightField,
+  route: Route,
+  startS: number,
+  endS: number,
+  palette: RoadMaterialPalette,
+): THREE.Group {
+  const group = new THREE.Group();
+  const sMin = startS - 400;
+  const sMax = endS + 400;
+  const maxPieceM = 20;
+  const reliefPieceM = 3;
+
+  const nearRelief = (x: number, z: number): boolean => {
+    const ni = heightField.nearestIndex(x, z);
+    if (ni < 0 || Math.abs(route.ele[ni] - route.groundEle[ni]) < 0.05) return false;
+    return Math.hypot(x - route.x[ni], z - route.z[ni]) < VERGE_OUTER_M + 25;
+  };
+
+  const buckets = new Map<RoadKindCode, { pos: number[]; uv: number[]; idx: number[] }>();
+  for (const kind of Object.values(RoadKind)) {
+    buckets.set(kind, { pos: [], uv: [], idx: [] });
+  }
+
+  for (const road of network.roads) {
+    const p = road.points;
+    const xs: number[] = [];
+    const zs: number[] = [];
+    for (let i = 0; i + 3 < p.length; i += 2) {
+      const dx = p[i + 2] - p[i];
+      const dz = p[i + 3] - p[i + 1];
+      let relief = false;
+      for (let q = 0; q <= 4 && !relief; q++) relief = nearRelief(p[i] + (dx * q) / 4, p[i + 1] + (dz * q) / 4);
+      const n = Math.max(1, Math.ceil(Math.hypot(dx, dz) / (relief ? reliefPieceM : maxPieceM)));
+      for (let k = 0; k < n; k++) {
+        xs.push(p[i] + (dx * k) / n);
+        zs.push(p[i + 1] + (dz * k) / n);
+      }
+    }
+    xs.push(p[p.length - 2]);
+    zs.push(p[p.length - 1]);
+
+    const midIdx = heightField.nearestIndex(xs[xs.length >> 1], zs[zs.length >> 1]);
+    const midS = midIdx >= 0 ? midIdx * route.step : -1;
+    if (midS < sMin || midS > sMax) continue;
+
+    const bucket = buckets.get(road.kind)!;
+    const half = road.width / 2;
+    const lift = road.level > 0 ? 5.5 : 0.02;
+    const fallback = route.groundEle[Math.max(0, midIdx)];
+    const heightAt = (x: number, z: number): number => {
+      const ni = heightField.nearestIndex(x, z);
+      if (road.overpass !== undefined) {
+        return heightField.groundAtIndex(ni, fallback) + lift + overpassLift(road.overpass, x, z);
+      }
+      if (road.level > 0) return heightField.groundAtIndex(ni, fallback) + lift;
+      return heightField.sideSurfaceAt(x, z, ni, fallback) + lift;
+    };
+
+    const base = bucket.pos.length / 3;
+    const n = xs.length;
+    let dist = 0;
+    for (let i = 0; i < n; i++) {
+      if (i > 0) dist += Math.hypot(xs[i] - xs[i - 1], zs[i] - zs[i - 1]);
+      const a = Math.max(0, i - 1);
+      const b = Math.min(n - 1, i + 1);
+      let dx = xs[b] - xs[a];
+      let dz = zs[b] - zs[a];
+      const len = Math.hypot(dx, dz) || 1;
+      dx /= len;
+      dz /= len;
+      const rx = -dz * half;
+      const rz = dx * half;
+      const lx = xs[i] - rx;
+      const lz = zs[i] - rz;
+      const qx = xs[i] + rx;
+      const qz = zs[i] + rz;
+      bucket.pos.push(lx, heightAt(lx, lz), lz, qx, heightAt(qx, qz), qz);
+      const uSpan = Math.max(0.5, road.width / 6);
+      const vCoord = dist / 10;
+      bucket.uv.push(0, vCoord, uSpan, vCoord);
+      if (i < n - 1) {
+        const v = base + i * 2;
+        bucket.idx.push(v, v + 1, v + 2, v + 1, v + 3, v + 2);
+      }
+    }
+  }
+
+  for (const [kind, b] of buckets.entries()) {
+    if (b.idx.length === 0) continue;
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(b.pos, 3));
+    geo.setAttribute('uv', new THREE.Float32BufferAttribute(b.uv, 2));
+    geo.setIndex(b.idx);
+    geo.computeVertexNormals();
+    const mesh = new THREE.Mesh(geo, palette.sideMaterials[kind]);
+    mesh.frustumCulled = false;
+    group.add(mesh);
+  }
+
+  return group;
+}
+
+/**
+ * Render baked Dutch roadside furniture:
+ * 1. Real PDOK BGT streetlamps (lichtmasten) with warm evening luminaire glow
+ * 2. Dutch speed humps (drempels) with white piano-key ramp markings
+ * 3. Zebra crossings at curbed urban junctions
+ */
+export function buildRoadFurniture(
+  route: Route,
+  profile: RouteRoadProfile,
+  startS: number,
+  endS: number,
+): THREE.Group {
+  const group = new THREE.Group();
+  const sample: RouteSample = { x: 0, z: 0, ele: 0, ground: 0, heading: 0, grade: 0, radius: 10000 };
+  const world = { x: 0, y: 0, z: 0 };
+  const dummy = new THREE.Object3D();
+
+  // 1. Real BGT streetlamps
+  const lamps = profile.lamps.filter((l) => l.s >= startS && l.s <= endS);
+  if (lamps.length > 0) {
+    const poleH = 6.6;
+    const armLen = 1.45;
+    const poleGeo = new THREE.CylinderGeometry(0.06, 0.11, poleH, 7);
+    const armGeo = new THREE.CylinderGeometry(0.04, 0.05, armLen, 6);
+    armGeo.rotateZ(Math.PI / 2);
+    const headGeo = new THREE.BoxGeometry(0.55, 0.12, 0.24);
+    const glowGeo = new THREE.PlaneGeometry(0.46, 0.18);
+    glowGeo.rotateX(Math.PI / 2);
+
+    const steelMat = new THREE.MeshStandardMaterial({ color: 0x8d99a6, roughness: 0.45, metalness: 0.65 });
+    const headMat = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.5, metalness: 0.4 });
+    const glowMat = new THREE.MeshBasicMaterial({ color: 0xffe4a3 });
+
+    const poleInst = new THREE.InstancedMesh(poleGeo, steelMat, lamps.length);
+    const armInst = new THREE.InstancedMesh(armGeo, steelMat, lamps.length);
+    const headInst = new THREE.InstancedMesh(headGeo, headMat, lamps.length);
+    const glowInst = new THREE.InstancedMesh(glowGeo, glowMat, lamps.length);
+
+    for (let i = 0; i < lamps.length; i++) {
+      const l = lamps[i];
+      sampleRoute(route, l.s, sample);
+      const halfW = smoothRoadHalfWidthAt(profile, l.s);
+      const side = l.lateral >= 0 ? 1 : -1;
+      const safeLat = side * Math.max(halfW + 0.65, Math.abs(l.lateral));
+      routeToWorld(sample, safeLat, world);
+      const baseY = isOnDeck(ROUTE_STRUCTURES, l.s, 0)
+        ? sample.ele
+        : vergeHeight(sample.ele, sample.ground, safeLat);
+
+      const yaw = -sample.heading;
+      const cosH = Math.cos(sample.heading);
+      const sinH = Math.sin(sample.heading);
+
+      // Vertical pole
+      dummy.position.set(world.x, baseY + poleH * 0.5, world.z);
+      dummy.rotation.set(0, yaw, 0);
+      dummy.scale.set(1, 1, 1);
+      dummy.updateMatrix();
+      poleInst.setMatrixAt(i, dummy.matrix);
+
+      // Bracket arm reaching inward toward the road
+      const inward = -side;
+      const armMidLat = safeLat + inward * (armLen * 0.48);
+      routeToWorld(sample, armMidLat, world);
+      dummy.position.set(world.x, baseY + poleH - 0.12, world.z);
+      dummy.rotation.set(0, yaw, inward * 0.16);
+      dummy.updateMatrix();
+      armInst.setMatrixAt(i, dummy.matrix);
+
+      // Luminaire head + warm glow
+      const headLat = safeLat + inward * armLen;
+      const hx = sample.x + cosH * headLat;
+      const hz = sample.z + sinH * headLat;
+      dummy.position.set(hx, baseY + poleH + 0.02, hz);
+      dummy.rotation.set(0, yaw, 0);
+      dummy.updateMatrix();
+      headInst.setMatrixAt(i, dummy.matrix);
+
+      dummy.position.set(hx, baseY + poleH - 0.05, hz);
+      dummy.updateMatrix();
+      glowInst.setMatrixAt(i, dummy.matrix);
+    }
+
+    for (const inst of [poleInst, armInst, headInst, glowInst]) {
+      inst.instanceMatrix.needsUpdate = true;
+      inst.frustumCulled = false;
+      group.add(inst);
+    }
+  }
+
+  // 2. Dutch speed humps (drempels) with white piano-key markings
+  const drempels = profile.drempels.filter((s) => s >= startS && s <= endS && !isOnDeck(ROUTE_STRUCTURES, s, 4));
+  if (drempels.length > 0) {
+    // Raised trapezoidal speed table (width scaled per instance)
+    const tableGeo = new THREE.BoxGeometry(1.0, 0.1, 3.6);
+    const tableMat = new THREE.MeshStandardMaterial({
+      color: 0x4b4642,
+      roughness: 0.92,
+      metalness: 0.03,
+    });
+    const tableInst = new THREE.InstancedMesh(tableGeo, tableMat, drempels.length);
+
+    // White piano-key warning bars on entry & exit ramps
+    const pianoGeo = new THREE.PlaneGeometry(0.28, 0.85);
+    pianoGeo.rotateX(-Math.PI / 2);
+    const whiteMat = new THREE.MeshBasicMaterial({
+      color: 0xf8fafc,
+      polygonOffset: true,
+      polygonOffsetFactor: -4,
+      polygonOffsetUnits: -8,
+    });
+    const pianoMatrices: THREE.Matrix4[] = [];
+
+    for (let i = 0; i < drempels.length; i++) {
+      const s = drempels[i];
+      sampleRoute(route, s, sample);
+      const halfW = smoothRoadHalfWidthAt(profile, s);
+      const roadW = halfW * 2 - 0.2;
+      const yaw = -sample.heading;
+
+      dummy.position.set(sample.x, sample.ele + 0.025, sample.z);
+      dummy.rotation.set(0, yaw, 0);
+      dummy.scale.set(roadW, 1, 1);
+      dummy.updateMatrix();
+      tableInst.setMatrixAt(i, dummy.matrix);
+
+      // Entry and exit piano-key rows
+      const countKeys = Math.max(4, Math.floor(roadW / 0.72));
+      for (const zOff of [-2.15, 2.15]) {
+        sampleRoute(route, s + zOff, sample);
+        for (let k = 0; k < countKeys; k++) {
+          const frac = (k + 0.5) / countKeys - 0.5;
+          const lat = frac * (roadW - 0.4);
+          routeToWorld(sample, lat, world);
+          const crown = 0.025 - 0.06 * Math.abs(frac * 2);
+          dummy.position.set(world.x, sample.ele + 0.012 + crown, world.z);
+          dummy.rotation.set(0, -sample.heading, 0);
+          dummy.scale.set(1, 1, 1);
+          dummy.updateMatrix();
+          pianoMatrices.push(dummy.matrix.clone());
+        }
+      }
+    }
+
+    tableInst.instanceMatrix.needsUpdate = true;
+    tableInst.frustumCulled = false;
+    group.add(tableInst);
+
+    if (pianoMatrices.length > 0) {
+      const pianoInst = new THREE.InstancedMesh(pianoGeo, whiteMat, pianoMatrices.length);
+      for (let i = 0; i < pianoMatrices.length; i++) pianoInst.setMatrixAt(i, pianoMatrices[i]);
+      pianoInst.instanceMatrix.needsUpdate = true;
+      pianoInst.frustumCulled = false;
+      group.add(pianoInst);
+    }
+  }
+
+  // 3. Zebra crossings at curbed urban junctions
+  const crossings = profile.crossings.filter((s) => s >= startS && s <= endS && !isOnDeck(ROUTE_STRUCTURES, s, 4));
+  if (crossings.length > 0) {
+    const stripeGeo = new THREE.PlaneGeometry(0.46, 2.9);
+    stripeGeo.rotateX(-Math.PI / 2);
+    const stripeMat = new THREE.MeshBasicMaterial({
+      color: 0xf8fafc,
+      polygonOffset: true,
+      polygonOffsetFactor: -4,
+      polygonOffsetUnits: -8,
+    });
+    const matrices: THREE.Matrix4[] = [];
+
+    for (const s of crossings) {
+      sampleRoute(route, s, sample);
+      const halfW = smoothRoadHalfWidthAt(profile, s);
+      const roadW = halfW * 2 - 0.5;
+      const stripes = Math.max(4, Math.floor(roadW / 0.95));
+      for (let k = 0; k < stripes; k++) {
+        const frac = (k + 0.5) / stripes - 0.5;
+        const lat = frac * roadW;
+        routeToWorld(sample, lat, world);
+        const crown = 0.025 - 0.06 * Math.abs(frac * 2);
+        dummy.position.set(world.x, sample.ele + 0.012 + crown, world.z);
+        dummy.rotation.set(0, -sample.heading, 0);
+        dummy.scale.set(1, 1, 1);
+        dummy.updateMatrix();
+        matrices.push(dummy.matrix.clone());
+      }
+    }
+
+    if (matrices.length > 0) {
+      const inst = new THREE.InstancedMesh(stripeGeo, stripeMat, matrices.length);
+      for (let i = 0; i < matrices.length; i++) inst.setMatrixAt(i, matrices[i]);
+      inst.instanceMatrix.needsUpdate = true;
+      inst.frustumCulled = false;
+      group.add(inst);
+    }
+  }
+
+  return group;
+}
+
+/** Lightweight procedural golden-hour PMREM sky environment so PBR asphalt/curbs/lamps catch real reflections. */
+export function createGoldenHourEnvMap(renderer: THREE.WebGLRenderer): THREE.Texture {
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  const envScene = new THREE.Scene();
+  const skyGeo = new THREE.SphereGeometry(20, 24, 16);
+  const skyMat = new THREE.ShaderMaterial({
+    side: THREE.BackSide,
+    uniforms: {
+      topColor: { value: new THREE.Color(0x5282b8) },
+      horizonColor: { value: new THREE.Color(0xf6d4a4) },
+      groundColor: { value: new THREE.Color(0x3f5434) },
+    },
+    vertexShader: `
+      varying vec3 vPos;
+      void main() {
+        vPos = normalize(position);
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: `
+      uniform vec3 topColor;
+      uniform vec3 horizonColor;
+      uniform vec3 groundColor;
+      varying vec3 vPos;
+      void main() {
+        float h = vPos.y;
+        vec3 col = h >= 0.0
+          ? mix(horizonColor, topColor, pow(h, 0.55))
+          : mix(horizonColor, groundColor, pow(-h, 0.45));
+        gl_FragColor = vec4(col, 1.0);
+      }
+    `,
+  });
+  envScene.add(new THREE.Mesh(skyGeo, skyMat));
+  const rt = pmrem.fromScene(envScene, 0.04);
+  skyGeo.dispose();
+  skyMat.dispose();
+  pmrem.dispose();
+  return rt.texture;
+}

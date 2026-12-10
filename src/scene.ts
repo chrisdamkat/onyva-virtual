@@ -1,15 +1,17 @@
 import * as THREE from 'three';
 import { ROUTE_ENV, biomeAt, type BiomeType } from './environment.ts';
-import { ROAD_NETWORK, ROAD_STYLE, RoadKind, type RoadNetwork } from './roads.ts';
-import { ROUTE_STRUCTURES, WATER_BODIES, overpassLift, rampLength } from './structures.ts';
-import { WaterIndex, buildStructureMeshes, buildWaterMeshes, isOnDeck } from './structureMeshes.ts';
+import { ROAD_PROFILE, roadSegmentAt, smoothRoadHalfWidthAt } from './roadProfile.ts';
 import {
-  RouteHeightField,
-  TERRAIN_OFFSET_M,
-  VERGE_INNER_M,
-  VERGE_OUTER_M,
-  vergeHeight,
-} from './terrain.ts';
+  buildRealisticRoadAndVerge,
+  buildRoadFurniture,
+  buildTexturedSideRoads,
+  createGoldenHourEnvMap,
+  createRoadMaterialPalette,
+} from './roadSurface.ts';
+import { ROAD_NETWORK, RoadKind, type RoadNetwork } from './roads.ts';
+import { ROUTE_STRUCTURES, WATER_BODIES, rampLength } from './structures.ts';
+import { WaterIndex, buildStructureMeshes, buildWaterMeshes, isOnDeck } from './structureMeshes.ts';
+import { RouteHeightField, vergeHeight } from './terrain.ts';
 import {
   DEFAULT_GROUP_CONFIGS,
   ROAD_HALF_WIDTH_M,
@@ -36,49 +38,6 @@ function mulberry32(seed: number): () => number {
     t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
-}
-
-function createRoadTexture(): THREE.CanvasTexture {
-  const canvas = document.createElement('canvas');
-  canvas.width = 256;
-  canvas.height = 256;
-  const ctx = canvas.getContext('2d')!;
-
-  // Dark Dutch asphalt base
-  ctx.fillStyle = '#33373d';
-  ctx.fillRect(0, 0, 256, 256);
-
-  // Subtle asphalt grain
-  const rand = mulberry32(42);
-  for (let i = 0; i < 2400; i++) {
-    const x = rand() * 256;
-    const y = rand() * 256;
-    const v = 42 + Math.floor(rand() * 26);
-    ctx.fillStyle = `rgb(${v},${v + 2},${v + 5})`;
-    ctx.fillRect(x, y, 2, 2);
-  }
-
-  // Subtle red-tinted Dutch fietspad shoulder strips on outer edges
-  ctx.fillStyle = '#7c3f38';
-  ctx.fillRect(0, 0, 18, 256);
-  ctx.fillRect(238, 0, 18, 256);
-
-  // Crisp white edge lines
-  ctx.fillStyle = '#e5e7eb';
-  ctx.fillRect(20, 0, 5, 256);
-  ctx.fillRect(231, 0, 5, 256);
-
-  // Dashed center line
-  ctx.fillStyle = '#d1d5db';
-  ctx.fillRect(126, 24, 4, 96);
-  ctx.fillRect(126, 152, 4, 96);
-
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.wrapS = THREE.ClampToEdgeWrapping;
-  tex.wrapT = THREE.RepeatWrapping;
-  tex.anisotropy = 8;
-  tex.colorSpace = THREE.SRGBColorSpace;
-  return tex;
 }
 
 /** Neutral (near-white) grass detail texture; hue comes from per-vertex biome colors. */
@@ -224,248 +183,6 @@ function createBannerTexture(label: string, bg: string, fg: string, small = fals
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
   return tex;
-}
-
-function buildRoadAndVerge(
-  route: Route,
-  startS: number,
-  endS: number,
-  groundMaterial: THREE.Material,
-): THREE.Group {
-  const container = new THREE.Group();
-  const step = route.step;
-  const j0 = Math.max(0, Math.floor(startS / step));
-  const j1 = Math.min(route.x.length - 1, Math.ceil(endS / step));
-  const count = j1 - j0 + 1;
-
-  // 1. Asphalt road ribbon
-  const positions = new Float32Array(count * 2 * 3);
-  const uvs = new Float32Array(count * 2 * 2);
-  const indices = new Uint32Array((count - 1) * 6);
-
-  // 2. Grass verge skirt following the road elevation, blending down into the terrain tile
-  const vergePos = new Float32Array(count * 4 * 3);
-  const vergeUv = new Float32Array(count * 4 * 2);
-  const vergeCol = new Float32Array(count * 4 * 3);
-  const vergeIdx = new Uint32Array((count - 1) * 18);
-
-  const halfW = VERGE_INNER_M; // road incl. red fietspad shoulder; verge starts here
-  const vergeOuterW = VERGE_OUTER_M;
-  const uvTileM = 12;
-
-  for (let i = 0; i < count; i++) {
-    const j = j0 + i;
-    const h = route.heading[j];
-    const cosH = Math.cos(h);
-    const sinH = Math.sin(h);
-    const rx = cosH * halfW;
-    const rz = sinH * halfW;
-    const x = route.x[j];
-    const y = route.ele[j] + 0.06;
-    const z = route.z[j];
-
-    const vIdx = i * 6;
-    positions[vIdx] = x - rx;
-    positions[vIdx + 1] = y;
-    positions[vIdx + 2] = z - rz;
-    positions[vIdx + 3] = x + rx;
-    positions[vIdx + 4] = y;
-    positions[vIdx + 5] = z + rz;
-
-    const uIdx = i * 4;
-    const vCoord = (i * step) / uvTileM;
-    uvs[uIdx] = 0;
-    uvs[uIdx + 1] = vCoord;
-    uvs[uIdx + 2] = 1;
-    uvs[uIdx + 3] = vCoord;
-
-    // Verge: 4 vertices per cross-section: far-left, inner-left, inner-right, far-right
-    const ox = cosH * vergeOuterW;
-    const oz = sinH * vergeOuterW;
-    const innerY = route.ele[j] - 0.03;
-    const outerY = route.groundEle[j] + TERRAIN_OFFSET_M + 0.02;
-    const vx = [x - ox, x - rx, x + rx, x + ox];
-    const vz = [z - oz, z - rz, z + rz, z + oz];
-    const vy = [outerY, innerY, innerY, outerY];
-    const ground = BIOME_GROUND[biomeAt(ROUTE_ENV, j * step)];
-    for (let k = 0; k < 4; k++) {
-      const p = (i * 4 + k) * 3;
-      vergePos[p] = vx[k];
-      vergePos[p + 1] = vy[k];
-      vergePos[p + 2] = vz[k];
-      vergeCol[p] = ground.r;
-      vergeCol[p + 1] = ground.g;
-      vergeCol[p + 2] = ground.b;
-      const u = (i * 4 + k) * 2;
-      vergeUv[u] = vx[k] / GRASS_UV_TILE_M;
-      vergeUv[u + 1] = vz[k] / GRASS_UV_TILE_M;
-    }
-
-    if (i < count - 1) {
-      const a = i * 2;
-      const b = a + 1;
-      const c = a + 2;
-      const d = a + 3;
-      const idx = i * 6;
-      indices[idx] = a;
-      indices[idx + 1] = b;
-      indices[idx + 2] = c;
-      indices[idx + 3] = b;
-      indices[idx + 4] = d;
-      indices[idx + 5] = c;
-
-      // 3 quads across the 4 verge vertices (none on bridge decks, where the span is open)
-      const onDeck = isOnDeck(ROUTE_STRUCTURES, j * step) || isOnDeck(ROUTE_STRUCTURES, (j + 1) * step);
-      const base = i * 4;
-      const next = (i + 1) * 4;
-      let vi = i * 18;
-      for (let q = 0; q < 3; q++) {
-        if (onDeck) {
-          for (let k = 0; k < 6; k++) vergeIdx[vi++] = base;
-          continue;
-        }
-        vergeIdx[vi++] = base + q;
-        vergeIdx[vi++] = base + q + 1;
-        vergeIdx[vi++] = next + q;
-        vergeIdx[vi++] = base + q + 1;
-        vergeIdx[vi++] = next + q + 1;
-        vergeIdx[vi++] = next + q;
-      }
-    }
-  }
-
-  const geo = new THREE.BufferGeometry();
-  geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-  geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
-  geo.setIndex(new THREE.BufferAttribute(indices, 1));
-  geo.computeVertexNormals();
-
-  const mat = new THREE.MeshLambertMaterial({
-    map: createRoadTexture(),
-    side: THREE.DoubleSide,
-    polygonOffset: true,
-    polygonOffsetFactor: -2,
-    polygonOffsetUnits: -4,
-  });
-  const roadMesh = new THREE.Mesh(geo, mat);
-  roadMesh.frustumCulled = false;
-
-  const vergeGeo = new THREE.BufferGeometry();
-  vergeGeo.setAttribute('position', new THREE.BufferAttribute(vergePos, 3));
-  vergeGeo.setAttribute('uv', new THREE.BufferAttribute(vergeUv, 2));
-  vergeGeo.setAttribute('color', new THREE.BufferAttribute(vergeCol, 3));
-  vergeGeo.setIndex(new THREE.BufferAttribute(vergeIdx, 1));
-  vergeGeo.computeVertexNormals();
-  const vergeMesh = new THREE.Mesh(vergeGeo, groundMaterial);
-  vergeMesh.frustumCulled = false;
-
-  container.add(vergeMesh, roadMesh);
-  return container;
-}
-
-/**
- * Real side roads, farm lanes, red cycle paths, forest tracks and the airport runway from TOP10NL,
- * merged into one mesh with per-vertex surface colours.
- */
-function buildSideRoads(
-  network: RoadNetwork,
-  heightField: RouteHeightField,
-  route: Route,
-  startS: number,
-  endS: number,
-): THREE.Mesh {
-  const positions: number[] = [];
-  const colors: number[] = [];
-  const indices: number[] = [];
-  const color = new THREE.Color();
-  const sMin = startS - 400;
-  const sMax = endS + 400;
-  const maxPieceM = 20;
-  const reliefPieceM = 3;
-  // Short pieces where the road crosses a bridge embankment or underpass cutting, so it follows the slope
-  const nearRelief = (x: number, z: number): boolean => {
-    const ni = heightField.nearestIndex(x, z);
-    if (ni < 0 || Math.abs(route.ele[ni] - route.groundEle[ni]) < 0.05) return false;
-    return Math.hypot(x - route.x[ni], z - route.z[ni]) < VERGE_OUTER_M + 25;
-  };
-
-  for (const road of network.roads) {
-    const p = road.points;
-    // Densify so heights follow the terrain on long straight segments
-    const xs: number[] = [];
-    const zs: number[] = [];
-    for (let i = 0; i + 3 < p.length; i += 2) {
-      const dx = p[i + 2] - p[i];
-      const dz = p[i + 3] - p[i + 1];
-      let relief = false;
-      for (let q = 0; q <= 4 && !relief; q++) relief = nearRelief(p[i] + (dx * q) / 4, p[i + 1] + (dz * q) / 4);
-      const n = Math.max(1, Math.ceil(Math.hypot(dx, dz) / (relief ? reliefPieceM : maxPieceM)));
-      for (let k = 0; k < n; k++) {
-        xs.push(p[i] + (dx * k) / n);
-        zs.push(p[i + 1] + (dz * k) / n);
-      }
-    }
-    xs.push(p[p.length - 2]);
-    zs.push(p[p.length - 1]);
-
-    const midIdx = heightField.nearestIndex(xs[xs.length >> 1], zs[zs.length >> 1]);
-    const midS = midIdx >= 0 ? midIdx * route.step : -1;
-    if (midS < sMin || midS > sMax) continue;
-
-    const half = road.width / 2;
-    const lift = road.level > 0 ? 5.5 : 0.02;
-    const fallback = route.groundEle[Math.max(0, midIdx)];
-    // Ground-level roads follow embankments/cuttings beside the route; viaduct roads ramp over it
-    const heightAt = (x: number, z: number): number => {
-      const ni = heightField.nearestIndex(x, z);
-      if (road.overpass !== undefined) {
-        return heightField.groundAtIndex(ni, fallback) + lift + overpassLift(road.overpass, x, z);
-      }
-      if (road.level > 0) return heightField.groundAtIndex(ni, fallback) + lift;
-      return heightField.sideSurfaceAt(x, z, ni, fallback) + lift;
-    };
-    color.setHex(ROAD_STYLE[road.kind].color);
-    const base = positions.length / 3;
-    const n = xs.length;
-    for (let i = 0; i < n; i++) {
-      const a = Math.max(0, i - 1);
-      const b = Math.min(n - 1, i + 1);
-      let dx = xs[b] - xs[a];
-      let dz = zs[b] - zs[a];
-      const len = Math.hypot(dx, dz) || 1;
-      dx /= len;
-      dz /= len;
-      // Right-hand perpendicular in this frame
-      const rx = -dz * half;
-      const rz = dx * half;
-      const lx = xs[i] - rx;
-      const lz = zs[i] - rz;
-      const qx = xs[i] + rx;
-      const qz = zs[i] + rz;
-      positions.push(lx, heightAt(lx, lz), lz, qx, heightAt(qx, qz), qz);
-      colors.push(color.r, color.g, color.b, color.r, color.g, color.b);
-      if (i < n - 1) {
-        const v = base + i * 2;
-        indices.push(v, v + 1, v + 2, v + 1, v + 3, v + 2);
-      }
-    }
-  }
-
-  const geo = new THREE.BufferGeometry();
-  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-  geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
-  geo.setIndex(indices);
-  geo.computeVertexNormals();
-  const mat = new THREE.MeshLambertMaterial({
-    vertexColors: true,
-    side: THREE.DoubleSide,
-    polygonOffset: true,
-    polygonOffsetFactor: -1,
-    polygonOffsetUnits: -2,
-  });
-  const mesh = new THREE.Mesh(geo, mat);
-  mesh.frustumCulled = false;
-  return mesh;
 }
 
 /** White give-way "shark teeth" and Dutch street-name signs where real side roads join the route. */
@@ -772,13 +489,15 @@ function buildBrabantScenery(
     group.add(pTrunks, pCones);
   }
 
-  // 2. Instanced Dutch roadside reflector posts (strong speed cue!), replaced by railings on bridges
+  // 2. Instanced Dutch roadside reflector posts (rural roads only; replaced by curbs in towns & railings on bridges)
   const posts: Array<{ x: number; y: number; z: number; h: number }> = [];
   for (let s = startS; s <= endS; s += 45) {
     if (isOnDeck(ROUTE_STRUCTURES, s, 4)) continue;
+    if (roadSegmentAt(ROAD_PROFILE, s).curbs) continue;
     sampleRoute(route, s, sample);
+    const halfW = smoothRoadHalfWidthAt(ROAD_PROFILE, s);
     for (const side of [-1, 1]) {
-      const lateral = side * (ROAD_HALF_WIDTH_M + 1.05);
+      const lateral = side * (halfW + 0.65);
       routeToWorld(sample, lateral, world);
       posts.push({ x: world.x, y: vergeHeight(sample.ele, sample.ground, lateral), z: world.z, h: sample.heading });
     }
@@ -1071,10 +790,11 @@ export class ChaingangScene {
     this.renderer.toneMappingExposure = 1.08;
     container.appendChild(this.renderer.domElement);
 
-    // Warm 19:00 summer golden-hour Brabant sky
+    // Warm 19:00 summer golden-hour Brabant sky + PMREM environment for PBR road/curb/lamp reflections
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0x9bc4e2);
     this.scene.fog = new THREE.FogExp2(0xc4d8e6, 0.0021);
+    this.scene.environment = createGoldenHourEnvMap(this.renderer);
 
     this.camera = new THREE.PerspectiveCamera(
       62,
@@ -1097,18 +817,22 @@ export class ChaingangScene {
     this.terrain = new TerrainTile(route, heightField, water, groundMaterial);
     this.scene.add(this.terrain.mesh);
 
-    // Road ribbon + verge/embankments, bridges & viaducts, real canals, side roads & junctions
+    // Cambered PBR road + curbs + verge, bridges & viaducts, real canals, textured side roads & BGT furniture
     const minS = Math.max(0, waypoints.collectionS - 300);
     const maxS = Math.min(route.length, waypoints.finishS + 300);
     const groundColor = (x: number, z: number): THREE.Color => {
       const ni = heightField.nearestIndex(x, z);
       return BIOME_GROUND[ni >= 0 ? biomeAt(ROUTE_ENV, ni * route.step) : 'farmland'];
     };
-    this.scene.add(buildRoadAndVerge(route, minS, maxS, groundMaterial));
+    const roadPalette = createRoadMaterialPalette(this.renderer.capabilities.getMaxAnisotropy());
+    this.scene.add(
+      buildRealisticRoadAndVerge(route, minS, maxS, groundMaterial, BIOME_GROUND, GRASS_UV_TILE_M, roadPalette),
+    );
     this.scene.add(buildStructureMeshes(route, ROUTE_STRUCTURES, minS, maxS));
     this.scene.add(buildWaterMeshes(water, groundMaterial, groundColor, GRASS_UV_TILE_M));
-    this.scene.add(buildSideRoads(ROAD_NETWORK, heightField, route, minS, maxS));
+    this.scene.add(buildTexturedSideRoads(ROAD_NETWORK, heightField, route, minS, maxS, roadPalette));
     this.scene.add(buildJunctions(ROAD_NETWORK, route, minS, maxS));
+    this.scene.add(buildRoadFurniture(route, ROAD_PROFILE, minS, maxS));
     this.scene.add(buildBrabantScenery(route, minS, maxS, ROAD_NETWORK, water));
 
     // Event gantries
