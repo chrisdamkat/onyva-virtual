@@ -1,10 +1,34 @@
 import './style.css';
 import gpxRaw from '../ONYVA27.gpx?raw';
+import { ROUTE_ENV } from './environment.ts';
 import { createPelotonSim, stepPelotonSim } from './peloton.ts';
-import { buildRoute, computeWaypoints, parseGpx } from './route.ts';
+import { ROAD_PROFILE } from './roadProfile.ts';
+import { ROAD_NETWORK } from './roads.ts';
+import { SAMPLE_STEP_M, buildRoute, computeWaypoints, parseGpx, prependCollectionSquare } from './route.ts';
 import { ROUTE_STRUCTURES, applyStructures } from './structures.ts';
 import { ChaingangScene } from './scene.ts';
 import { ChaingangHud } from './hud.ts';
+
+/** Shift all s-indexed baked route tables when an approach segment is prepended before GPX[0]. */
+function shiftBakedRouteDistances(offsetM: number): void {
+  if (offsetM <= 0) return;
+  for (const st of ROUTE_STRUCTURES) {
+    st.s0 += offsetM;
+    st.s1 += offsetM;
+  }
+  for (const j of ROAD_NETWORK.junctions) j.s += offsetM;
+  for (const t of ROUTE_ENV.towns) if (t.s > 0) t.s += offsetM;
+  for (const r of ROUTE_ENV.roads) if (r.s > 0) r.s += offsetM;
+  for (const w of ROUTE_ENV.waters) w.s += offsetM;
+  for (const lm of ROUTE_ENV.landmarks) lm.s += offsetM;
+  for (const seg of ROAD_PROFILE.segments) {
+    if (seg.s0 > 0) seg.s0 += offsetM;
+    seg.s1 += offsetM;
+  }
+  for (const l of ROAD_PROFILE.lamps) l.s += offsetM;
+  for (let i = 0; i < ROAD_PROFILE.drempels.length; i++) ROAD_PROFILE.drempels[i] += offsetM;
+  for (let i = 0; i < ROAD_PROFILE.crossings.length; i++) ROAD_PROFILE.crossings[i] += offsetM;
+}
 
 function boot(): void {
   const app = document.querySelector<HTMLDivElement>('#app')!;
@@ -13,8 +37,10 @@ function boot(): void {
     <div id="viewport"></div>
   `;
 
-  const points = parseGpx(gpxRaw);
-  const route = buildRoute(points);
+  const rawPoints = parseGpx(gpxRaw);
+  const { points, offsetM, origin } = prependCollectionSquare(rawPoints);
+  shiftBakedRouteDistances(offsetM);
+  const route = buildRoute(points, SAMPLE_STEP_M, origin);
   applyStructures(route, ROUTE_STRUCTURES);
   const waypoints = computeWaypoints(route);
   const sim = createPelotonSim(route, waypoints);

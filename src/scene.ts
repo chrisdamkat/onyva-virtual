@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { AerialTerrainLayer } from './aerialTerrain.ts';
 import { ROUTE_ENV, biomeAt, type BiomeType } from './environment.ts';
 import { ROAD_PROFILE, roadSegmentAt, smoothRoadHalfWidthAt } from './roadProfile.ts';
 import {
@@ -12,6 +13,7 @@ import { ROAD_NETWORK, RoadKind, type RoadNetwork } from './roads.ts';
 import { ROUTE_STRUCTURES, WATER_BODIES, rampLength } from './structures.ts';
 import { WaterIndex, buildStructureMeshes, buildWaterMeshes, isOnDeck } from './structureMeshes.ts';
 import { RouteHeightField, vergeHeight } from './terrain.ts';
+import { WARMUP_BGT_MAX_S, buildWarmupBgtScenery } from './warmupBgt.ts';
 import {
   DEFAULT_GROUP_CONFIGS,
   ROAD_HALF_WIDTH_M,
@@ -381,7 +383,7 @@ function buildBrabantScenery(
   const oaks: Array<{ x: number; y: number; z: number; scale: number; tint: number }> = [];
   const pines: Array<{ x: number; y: number; z: number; scale: number; tint: number }> = [];
 
-  for (let s = startS; s <= endS; s += 20) {
+  for (let s = Math.max(startS, WARMUP_BGT_MAX_S); s <= endS; s += 20) {
     const biome = biomeAt(ROUTE_ENV, s);
     sampleRoute(route, s, sample);
     // Keep trees off real roads, out of water, and clear of bridge embankments / underpass cuttings
@@ -517,9 +519,9 @@ function buildBrabantScenery(
   postMesh.instanceMatrix.needsUpdate = true;
   group.add(postMesh);
 
-  // 3. Biome-driven Brabant buildings (clustered in urban villages, scattered farmhouses in farmland)
+  // 3. Biome-driven Brabant buildings (outside the 1:500 BGT warmup corridor, which uses real pand footprints)
   const houses: Array<{ x: number; y: number; z: number; rot: number; scale: number }> = [];
-  for (let s = startS; s <= endS; s += 38) {
+  for (let s = Math.max(startS, WARMUP_BGT_MAX_S); s <= endS; s += 38) {
     const biome = biomeAt(ROUTE_ENV, s);
     if (biome === 'forest' || biome === 'airport') continue;
     if (biome === 'farmland' && rand() < 0.84) continue;
@@ -735,6 +737,7 @@ export class ChaingangScene {
   private readonly scene: THREE.Scene;
   private readonly camera: THREE.PerspectiveCamera;
   private readonly terrain: TerrainTile;
+  private readonly aerialTerrain: AerialTerrainLayer;
 
   // Instanced road bikes & articulated cyclists
   private readonly frameInst: THREE.InstancedMesh;
@@ -810,14 +813,21 @@ export class ChaingangScene {
     sun.position.set(-140, 85, -90); // Low golden-hour WNW evening sun
     this.scene.add(sun);
 
-    // Elevation-following, biome-coloured terrain tile (with carved canals) that re-centres on the rider
+    // Elevation-following terrain tile + live PDOK Luchtfoto WMTS aerial orthophoto layer
     const groundMaterial = createGroundMaterial();
     const heightField = new RouteHeightField(route, (s) => isOnDeck(ROUTE_STRUCTURES, s));
     const water = new WaterIndex(WATER_BODIES, heightField, route.groundEle[0]);
     this.terrain = new TerrainTile(route, heightField, water, groundMaterial);
     this.scene.add(this.terrain.mesh);
+    this.aerialTerrain = new AerialTerrainLayer(
+      route,
+      heightField,
+      water,
+      this.renderer.capabilities.getMaxAnisotropy(),
+    );
+    this.scene.add(this.aerialTerrain.group);
 
-    // Cambered PBR road + curbs + verge, bridges & viaducts, real canals, textured side roads & BGT furniture
+    // Cambered PBR road + curbs + embankments, 1:500 BGT warmup corridor, bridges, canals, side roads & furniture
     const minS = Math.max(0, waypoints.collectionS - 300);
     const maxS = Math.min(route.length, waypoints.finishS + 300);
     const groundColor = (x: number, z: number): THREE.Color => {
@@ -826,11 +836,21 @@ export class ChaingangScene {
     };
     const roadPalette = createRoadMaterialPalette(this.renderer.capabilities.getMaxAnisotropy());
     this.scene.add(
-      buildRealisticRoadAndVerge(route, minS, maxS, groundMaterial, BIOME_GROUND, GRASS_UV_TILE_M, roadPalette),
+      buildRealisticRoadAndVerge(
+        route,
+        minS,
+        maxS,
+        groundMaterial,
+        BIOME_GROUND,
+        GRASS_UV_TILE_M,
+        roadPalette,
+        waypoints.collectionS,
+      ),
     );
+    this.scene.add(buildWarmupBgtScenery(route, heightField, roadPalette));
     this.scene.add(buildStructureMeshes(route, ROUTE_STRUCTURES, minS, maxS));
     this.scene.add(buildWaterMeshes(water, groundMaterial, groundColor, GRASS_UV_TILE_M));
-    this.scene.add(buildTexturedSideRoads(ROAD_NETWORK, heightField, route, minS, maxS, roadPalette));
+    this.scene.add(buildTexturedSideRoads(ROAD_NETWORK, heightField, route, Math.max(minS, WARMUP_BGT_MAX_S), maxS, roadPalette));
     this.scene.add(buildJunctions(ROAD_NETWORK, route, minS, maxS));
     this.scene.add(buildRoadFurniture(route, ROAD_PROFILE, minS, maxS));
     this.scene.add(buildBrabantScenery(route, minS, maxS, ROAD_NETWORK, water));
@@ -1117,6 +1137,7 @@ export class ChaingangScene {
     routeToWorld(this.sample, p.lateral, this.worldPos);
 
     this.terrain.update(this.worldPos.x, this.worldPos.z, this.worldPos.y);
+    this.aerialTerrain.update(this.worldPos.x, this.worldPos.z, this.worldPos.y);
 
     const fx = Math.sin(this.sample.heading);
     const fz = -Math.cos(this.sample.heading);

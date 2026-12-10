@@ -1,0 +1,203 @@
+import * as THREE from 'three';
+import type { Route } from './route.ts';
+import type { WaterIndex } from './structureMeshes.ts';
+import type { RouteHeightField } from './terrain.ts';
+
+const WMTS_BASE = 'https://service.pdok.nl/hwh/luchtfotorgb/wmts/v1_0/Actueel_orthoHR/EPSG:3857';
+const ZOOM = 17; // ~190 m x 190 m per tile in Eindhoven (~0.74 m/px)
+const GRID_RADIUS = 2; // 5x5 tiles = ~950 m x 950 m around rider
+const TILE_SEGMENTS = 14;
+const MAX_CACHED_TILES = 64;
+
+function lonLatToTile(lon: number, lat: number, z: number): { tx: number; ty: number } {
+  const n = 2 ** z;
+  const tx = Math.floor(((lon + 180) / 360) * n);
+  const latRad = (lat * Math.PI) / 180;
+  const ty = Math.floor(((1 - Math.asinh(Math.tan(latRad)) / Math.PI) / 2) * n);
+  return { tx, ty };
+}
+
+function tileBoundsLonLat(tx: number, ty: number, z: number): {
+  lonW: number;
+  lonE: number;
+  latN: number;
+  latS: number;
+} {
+  const n = 2 ** z;
+  const lonW = (tx / n) * 360 - 180;
+  const lonE = ((tx + 1) / n) * 360 - 180;
+  const latN = (Math.atan(Math.sinh(Math.PI * (1 - (2 * ty) / n))) * 180) / Math.PI;
+  const latS = (Math.atan(Math.sinh(Math.PI * (1 - (2 * (ty + 1)) / n))) * 180) / Math.PI;
+  return { lonW, lonE, latN, latS };
+}
+
+interface CachedTile {
+  key: string;
+  mesh: THREE.Mesh;
+  material: THREE.MeshLambertMaterial;
+  texture: THREE.Texture | null;
+  lastUsed: number;
+}
+
+/**
+ * Streams real PDOK Luchtfoto Actueel_orthoHR (8–25 cm) WMTS aerial tiles around the rider,
+ * projected into the route's local metre frame and draped onto the RouteHeightField + carved canals.
+ */
+export class AerialTerrainLayer {
+  readonly group = new THREE.Group();
+  private readonly route: Route;
+  private readonly heightField: RouteHeightField;
+  private readonly water: WaterIndex;
+  private readonly loader: THREE.TextureLoader;
+  private readonly maxAniso: number;
+  private readonly cache = new Map<string, CachedTile>();
+  private lastCenterKey = '';
+  private tick = 0;
+
+  constructor(
+    route: Route,
+    heightField: RouteHeightField,
+    water: WaterIndex,
+    maxAnisotropy: number,
+  ) {
+    this.route = route;
+    this.heightField = heightField;
+    this.water = water;
+    this.maxAniso = Math.min(8, Math.max(2, maxAnisotropy));
+    this.loader = new THREE.TextureLoader();
+    this.loader.setCrossOrigin('anonymous');
+  }
+
+  update(px: number, pz: number, fallbackEle: number): void {
+    const lon = this.route.lon0 + px / this.route.kx;
+    const lat = this.route.lat0 - pz / this.route.kz;
+    const { tx, ty } = lonLatToTile(lon, lat, ZOOM);
+    const centerKey = `${tx}/${ty}`;
+    if (centerKey === this.lastCenterKey) return;
+    this.lastCenterKey = centerKey;
+    this.tick++;
+
+    const needed = new Set<string>();
+    for (let dx = -GRID_RADIUS; dx <= GRID_RADIUS; dx++) {
+      for (let dy = -GRID_RADIUS; dy <= GRID_RADIUS; dy++) {
+        const cx = tx + dx;
+        const cy = ty + dy;
+        const key = `${ZOOM}/${cx}/${cy}`;
+        needed.add(key);
+        let entry = this.cache.get(key);
+        if (!entry) {
+          entry = this.createTile(key, cx, cy, fallbackEle);
+          this.cache.set(key, entry);
+          this.group.add(entry.mesh);
+        }
+        entry.lastUsed = this.tick;
+        entry.mesh.visible = entry.texture !== null;
+      }
+    }
+
+    // Hide out-of-range tiles and evict LRU tiles beyond cache limit
+    for (const [key, entry] of this.cache.entries()) {
+      if (!needed.has(key)) entry.mesh.visible = false;
+    }
+    if (this.cache.size > MAX_CACHED_TILES) {
+      const sorted = [...this.cache.values()].sort((a, b) => a.lastUsed - b.lastUsed);
+      const drop = sorted.length - MAX_CACHED_TILES;
+      for (let i = 0; i < drop; i++) {
+        const old = sorted[i];
+        if (needed.has(old.key)) continue;
+        this.group.remove(old.mesh);
+        old.mesh.geometry.dispose();
+        old.material.dispose();
+        old.texture?.dispose();
+        this.cache.delete(old.key);
+      }
+    }
+  }
+
+  private createTile(key: string, tx: number, ty: number, fallbackEle: number): CachedTile {
+    const { lonW, lonE, latN, latS } = tileBoundsLonLat(tx, ty, ZOOM);
+    const x0 = (lonW - this.route.lon0) * this.route.kx;
+    const x1 = (lonE - this.route.lon0) * this.route.kx;
+    const z0 = -(latN - this.route.lat0) * this.route.kz; // north (smaller z)
+    const z1 = -(latS - this.route.lat0) * this.route.kz; // south (larger z)
+
+    const verts = TILE_SEGMENTS + 1;
+    const positions = new Float32Array(verts * verts * 3);
+    const uvs = new Float32Array(verts * verts * 2);
+    const indices: number[] = [];
+
+    for (let iz = 0; iz < verts; iz++) {
+      const vFrac = iz / TILE_SEGMENTS;
+      const z = z0 + (z1 - z0) * vFrac;
+      for (let ix = 0; ix < verts; ix++) {
+        const uFrac = ix / TILE_SEGMENTS;
+        const x = x0 + (x1 - x0) * uFrac;
+        const ni = this.heightField.nearestIndex(x, z);
+        const carved = this.water.carvedHeightAt(x, z);
+        // Sit 4 cm above base TerrainTile so ortho imagery renders cleanly over it,
+        // while staying well below the road ribbon, verges and BGT polygons.
+        const ele = (carved ?? this.heightField.terrainAt(x, z, ni, fallbackEle)) + 0.04;
+        const idx = iz * verts + ix;
+        positions[idx * 3] = x;
+        positions[idx * 3 + 1] = ele;
+        positions[idx * 3 + 2] = z;
+        uvs[idx * 2] = uFrac;
+        uvs[idx * 2 + 1] = 1 - vFrac;
+      }
+    }
+    for (let iz = 0; iz < TILE_SEGMENTS; iz++) {
+      for (let ix = 0; ix < TILE_SEGMENTS; ix++) {
+        const a = iz * verts + ix;
+        const b = a + 1;
+        const c = a + verts;
+        const d = c + 1;
+        indices.push(a, c, b, b, c, d);
+      }
+    }
+
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+    geo.setIndex(indices);
+    geo.computeVertexNormals();
+
+    const material = new THREE.MeshLambertMaterial({
+      color: 0xffffff,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: 1,
+      polygonOffsetUnits: 1,
+    });
+    const mesh = new THREE.Mesh(geo, material);
+    mesh.visible = false;
+    mesh.frustumCulled = false;
+
+    const entry: CachedTile = { key, mesh, material, texture: null, lastUsed: this.tick };
+
+    const url = `${WMTS_BASE}/${ZOOM}/${tx}/${ty}.jpeg`;
+    this.loader.load(
+      url,
+      (tex) => {
+        // Guard against evicted tile
+        if (!this.cache.has(key)) {
+          tex.dispose();
+          return;
+        }
+        tex.colorSpace = THREE.SRGBColorSpace;
+        tex.anisotropy = this.maxAniso;
+        tex.wrapS = THREE.ClampToEdgeWrapping;
+        tex.wrapT = THREE.ClampToEdgeWrapping;
+        entry.texture = tex;
+        material.map = tex;
+        material.needsUpdate = true;
+        mesh.visible = true;
+      },
+      undefined,
+      () => {
+        // Offline / blocked network: keep hidden so base TerrainTile shows seamlessly
+      },
+    );
+
+    return entry;
+  }
+}
