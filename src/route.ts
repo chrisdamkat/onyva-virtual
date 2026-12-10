@@ -46,10 +46,40 @@ export interface RouteWaypoints {
 }
 
 export const EVENT_COORDS = {
-  collection: { lat: 51.4528924, lon: 5.4457378 },
+  collection: { lat: 51.453978, lon: 5.445801 },
   start: { lat: 51.4776217, lon: 5.375258 },
   finish: { lat: 51.436477, lon: 5.361597 },
 } as const;
+
+/** Exact Zwaanstraat -> 4-way park square (Oirschotsedijk x Bezuidenhoutseweg x Elburglaan) approach to GPX[0]. */
+const COLLECTION_SQUARE_APPROACH: readonly GpxPoint[] = [
+  { lat: 51.453428, lon: 5.446970, ele: 21.7 },
+  { lat: 51.453567, lon: 5.446682, ele: 21.7 },
+  { lat: 51.453754, lon: 5.446328, ele: 21.7 },
+  { lat: 51.453910, lon: 5.445974, ele: 21.7 },
+  { lat: 51.453978, lon: 5.445801, ele: 21.7 }, // 4-way square intersection
+  { lat: 51.454078, lon: 5.445609, ele: 21.7 },
+  { lat: 51.454132, lon: 5.445458, ele: 21.7 },
+];
+
+/**
+ * Prepend the Zwaanstraat -> park square approach before ONYVA27.gpx[0] so Group 1 stages right on
+ * the square intersection while keeping the local (x, z) origin anchored to ONYVA27.gpx[0].
+ */
+export function prependCollectionSquare(rawPoints: GpxPoint[]): {
+  points: GpxPoint[];
+  offsetM: number;
+  origin: GpxPoint;
+} {
+  const origin = rawPoints[0];
+  const approach = COLLECTION_SQUARE_APPROACH.map((p) => ({ ...p, ele: origin.ele }));
+  const points = [...approach, ...rawPoints];
+  let offsetM = 0;
+  for (let i = 1; i <= approach.length; i++) {
+    offsetM += haversine(points[i - 1].lat, points[i - 1].lon, points[i].lat, points[i].lon);
+  }
+  return { points, offsetM, origin };
+}
 
 export const SAMPLE_STEP_M = 5;
 const EARTH_RADIUS_M = 6371000;
@@ -97,7 +127,7 @@ function movingAverage(values: Float64Array, half: number): Float64Array {
   return out;
 }
 
-export function buildRoute(points: GpxPoint[], step = SAMPLE_STEP_M): Route {
+export function buildRoute(points: GpxPoint[], step = SAMPLE_STEP_M, origin?: GpxPoint): Route {
   if (points.length < 2) throw new Error('A route needs at least two points');
 
   const cum = new Float64Array(points.length);
@@ -109,8 +139,8 @@ export function buildRoute(points: GpxPoint[], step = SAMPLE_STEP_M): Route {
   const total = cum[cum.length - 1];
   const n = Math.floor(total / step) + 1;
 
-  const lat0 = points[0].lat;
-  const lon0 = points[0].lon;
+  const lat0 = (origin ?? points[0]).lat;
+  const lon0 = (origin ?? points[0]).lon;
   const kx = DEG * EARTH_RADIUS_M * Math.cos(lat0 * DEG);
   const kz = DEG * EARTH_RADIUS_M;
 

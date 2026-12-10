@@ -572,6 +572,7 @@ export function buildRealisticRoadAndVerge(
   biomeGround: Record<BiomeType, THREE.Color>,
   grassUvTileM: number,
   palette: RoadMaterialPalette,
+  openIntersectionS?: number,
 ): THREE.Group {
   const container = new THREE.Group();
   const stations = buildAdaptiveStations(route, startS, endS);
@@ -646,16 +647,22 @@ export function buildRealisticRoadAndVerge(
 
     if (i < count - 1) {
       const next = stations[i + 1];
-      const matIdx = palette.indexByKey[st.matKey];
-      const bucket = matBuckets[matIdx];
-      const a0 = i * COLS;
-      const b0 = (i + 1) * COLS;
-      for (let c = 0; c < COLS - 1; c++) {
-        bucket.push(a0 + c, a0 + c + 1, b0 + c, a0 + c + 1, b0 + c + 1, b0 + c);
+      const midS = (st.s + next.s) * 0.5;
+      // Leave the 4-way park square intersection open so 1:500 BGT intersection polygons show cleanly
+      const inOpenSquare = openIntersectionS !== undefined && Math.abs(midS - openIntersectionS) < 11;
+      if (!inOpenSquare) {
+        const matIdx = palette.indexByKey[st.matKey];
+        const bucket = matBuckets[matIdx];
+        const a0 = i * COLS;
+        const b0 = (i + 1) * COLS;
+        for (let c = 0; c < COLS - 1; c++) {
+          bucket.push(a0 + c, a0 + c + 1, b0 + c, a0 + c + 1, b0 + c + 1, b0 + c);
+        }
       }
 
       const onDeck = isOnDeck(ROUTE_STRUCTURES, st.s) || isOnDeck(ROUTE_STRUCTURES, next.s);
-      if (!onDeck) {
+      const hasRelief = Math.abs(st.ele - st.ground) > 0.15 || Math.abs(next.ele - next.ground) > 0.15;
+      if (!onDeck && hasRelief) {
         const vb = i * 4;
         const vn = (i + 1) * 4;
         for (let q = 0; q < 3; q++) {
