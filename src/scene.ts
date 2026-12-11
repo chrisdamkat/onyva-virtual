@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { AerialTerrainLayer } from './aerialTerrain.ts';
 import { ROUTE_ENV, biomeAt, type BiomeType } from './environment.ts';
+import { ALL_PRO_KITS, createProJerseyTexture, type JerseyPattern } from './kits.ts';
 import { ROAD_PROFILE, roadSegmentAt, smoothRoadHalfWidthAt } from './roadProfile.ts';
 import {
   buildRealisticRoadAndVerge,
@@ -15,7 +16,6 @@ import { WaterIndex, buildStructureMeshes, buildWaterMeshes, isOnDeck } from './
 import { RouteHeightField, vergeHeight } from './terrain.ts';
 import { WARMUP_BGT_MAX_S, buildWarmupBgtScenery } from './warmupBgt.ts';
 import {
-  DEFAULT_GROUP_CONFIGS,
   ROAD_HALF_WIDTH_M,
   type PelotonSim,
 } from './peloton.ts';
@@ -743,12 +743,16 @@ export class ChaingangScene {
   private readonly frameInst: THREE.InstancedMesh;
   private readonly wheelInst: THREE.InstancedMesh;
   private readonly shortsInst: THREE.InstancedMesh;
-  private readonly torsoInst: THREE.InstancedMesh;
+  private readonly torsoByKit = new Map<JerseyPattern, THREE.InstancedMesh>();
+  private readonly torsoCounts = new Map<JerseyPattern, number>();
+  private readonly sleeveInst: THREE.InstancedMesh;
   private readonly armInst: THREE.InstancedMesh;
   private readonly headInst: THREE.InstancedMesh;
   private readonly helmetInst: THREE.InstancedMesh;
+  private readonly visorInst: THREE.InstancedMesh;
   private readonly thighInst: THREE.InstancedMesh;
   private readonly calfInst: THREE.InstancedMesh;
+  private readonly sockInst: THREE.InstancedMesh;
   private readonly shoeInst: THREE.InstancedMesh;
   private readonly shadowInst: THREE.InstancedMesh;
   private readonly playerRing: THREE.Mesh;
@@ -860,9 +864,9 @@ export class ChaingangScene {
     this.scene.add(buildGantry(route, waypoints.startS, 'MAIN SEGMENT START', '#15803d', '#fef08a'));
     this.scene.add(buildGantry(route, waypoints.finishS, 'FINISH', '#111827', '#ffffff'));
 
-    // Instanced racing road bikes & articulated cyclists
+    // Instanced racing road bikes & articulated cyclists (white base materials so per-instance kit colors apply)
     const frameGeo = buildRoadBikeFrameGeometry();
-    const frameMat = new THREE.MeshLambertMaterial({ color: 0x1e293b });
+    const frameMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
     this.frameInst = new THREE.InstancedMesh(frameGeo, frameMat, riderCount);
 
     // Hollow 700c deep-section road wheels (torus lying in YZ plane)
@@ -874,23 +878,38 @@ export class ChaingangScene {
     // Bib shorts (pelvis/hips seated on saddle)
     const shortsGeo = new THREE.CapsuleGeometry(0.145, 0.16, 4, 8);
     shortsGeo.rotateZ(Math.PI / 2);
-    const shortsMat = new THREE.MeshLambertMaterial({ color: 0x111827 });
+    const shortsMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
     this.shortsInst = new THREE.InstancedMesh(shortsGeo, shortsMat, riderCount);
 
-    // Aero-tucked jersey torso
-    const torsoGeo = new THREE.CapsuleGeometry(0.175, 0.44, 5, 10);
+    // Aero-tucked jersey torso: one instanced mesh per pro-team kit with its own procedural 256x256 jersey texture
+    const torsoGeo = new THREE.CapsuleGeometry(0.175, 0.44, 5, 12);
     torsoGeo.scale(1.12, 1.0, 0.82); // athletic shoulders, flatter back
-    const torsoMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
-    this.torsoInst = new THREE.InstancedMesh(torsoGeo, torsoMat, riderCount);
+    for (const kitDef of ALL_PRO_KITS) {
+      const mat = new THREE.MeshLambertMaterial({ map: createProJerseyTexture(kitDef) });
+      const inst = new THREE.InstancedMesh(torsoGeo, mat, riderCount);
+      inst.count = 0;
+      inst.frustumCulled = false;
+      this.torsoByKit.set(kitDef.id, inst);
+      this.torsoCounts.set(kitDef.id, 0);
+      this.scene.add(inst);
+    }
 
-    // Arms (unit-length cylinder stretched between shoulder and handlebar hood)
-    const unitLimbGeo = new THREE.CylinderGeometry(0.044, 0.038, 1.0, 7);
-    const skinMat = new THREE.MeshLambertMaterial({ color: 0xe6b89c });
+    // Jersey short sleeves (upper arms) + forearms (skin)
+    const sleeveGeo = new THREE.CylinderGeometry(0.050, 0.044, 1.0, 7);
+    const sleeveMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
+    this.sleeveInst = new THREE.InstancedMesh(sleeveGeo, sleeveMat, riderCount * 2);
+
+    const unitLimbGeo = new THREE.CylinderGeometry(0.041, 0.035, 1.0, 7);
+    const skinMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
     this.armInst = new THREE.InstancedMesh(unitLimbGeo, skinMat, riderCount * 2);
 
-    // Head
+    // Head + wrap-around cycling sunglasses
     const headGeo = new THREE.SphereGeometry(0.105, 10, 8);
     this.headInst = new THREE.InstancedMesh(headGeo, skinMat, riderCount);
+
+    const visorGeo = new THREE.BoxGeometry(0.165, 0.045, 0.075);
+    const visorMat = new THREE.MeshLambertMaterial({ color: 0x0f172a });
+    this.visorInst = new THREE.InstancedMesh(visorGeo, visorMat, riderCount);
 
     // Sleek elongated aero road helmet
     const helmetGeo = new THREE.SphereGeometry(0.125, 12, 8, 0, Math.PI * 2, 0, Math.PI * 0.62);
@@ -898,16 +917,20 @@ export class ChaingangScene {
     const helmetMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
     this.helmetInst = new THREE.InstancedMesh(helmetGeo, helmetMat, riderCount);
 
-    // Animated pedaling legs: dark bib thighs, skin calves, white cycling shoes
+    // Animated pedaling legs: bib thighs, skin upper calves, aero cycling socks, shoes
     const thighGeo = new THREE.CylinderGeometry(0.068, 0.052, 1.0, 8);
-    const thighMat = new THREE.MeshLambertMaterial({ color: 0x111827 });
+    const thighMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
     this.thighInst = new THREE.InstancedMesh(thighGeo, thighMat, riderCount * 2);
 
-    const calfGeo = new THREE.CylinderGeometry(0.048, 0.036, 1.0, 8);
+    const calfGeo = new THREE.CylinderGeometry(0.048, 0.038, 1.0, 8);
     this.calfInst = new THREE.InstancedMesh(calfGeo, skinMat, riderCount * 2);
 
+    const sockGeo = new THREE.CylinderGeometry(0.041, 0.036, 1.0, 8);
+    const sockMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
+    this.sockInst = new THREE.InstancedMesh(sockGeo, sockMat, riderCount * 2);
+
     const shoeGeo = new THREE.BoxGeometry(0.085, 0.065, 0.21);
-    const shoeMat = new THREE.MeshLambertMaterial({ color: 0xf1f5f9 });
+    const shoeMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
     this.shoeInst = new THREE.InstancedMesh(shoeGeo, shoeMat, riderCount * 2);
 
     const shadowGeo = new THREE.CircleGeometry(0.65, 12);
@@ -924,12 +947,14 @@ export class ChaingangScene {
       this.frameInst,
       this.wheelInst,
       this.shortsInst,
-      this.torsoInst,
+      this.sleeveInst,
       this.armInst,
       this.headInst,
+      this.visorInst,
       this.helmetInst,
       this.thighInst,
       this.calfInst,
+      this.sockInst,
       this.shoeInst,
       this.shadowInst,
     ]) {
@@ -973,6 +998,7 @@ export class ChaingangScene {
     bx: number,
     by: number,
     bz: number,
+    radiusScale = 1,
   ): void {
     this.tmpVecA.set(ax, ay, az);
     this.tmpVecB.set(bx, by, bz);
@@ -980,7 +1006,7 @@ export class ChaingangScene {
     const len = Math.max(0.05, this.tmpDir.length());
     this.tmpMid.addVectors(this.tmpVecA, this.tmpVecB).multiplyScalar(0.5);
     this.tmpQuat.setFromUnitVectors(this.upAxis, this.tmpDir.divideScalar(len));
-    this.tmpScale.set(1, len, 1);
+    this.tmpScale.set(radiusScale, len, radiusScale);
     this.localMatrix.compose(this.tmpMid, this.tmpQuat, this.tmpScale);
     this.composedMatrix.multiplyMatrices(this.riderMatrix, this.localMatrix);
     inst.setMatrixAt(index, this.composedMatrix);
@@ -989,6 +1015,10 @@ export class ChaingangScene {
   public render(sim: PelotonSim, dt: number): void {
     const color = new THREE.Color();
     const riders = sim.riders;
+
+    for (const key of this.torsoCounts.keys()) {
+      this.torsoCounts.set(key, 0);
+    }
 
     for (let i = 0; i < riders.length; i++) {
       const r = riders[i];
@@ -1001,6 +1031,12 @@ export class ChaingangScene {
       const y = this.worldPos.y;
       const z = this.worldPos.z;
 
+      // Per-rider physical proportions (height 1.66–1.94 m, build breadth 0.85–1.19, posture tuck)
+      const hScale = r.heightM / 1.79;
+      const wScale = r.buildWidth;
+      const frameScaleY = 0.85 + 0.15 * hScale; // taller riders have taller frames / higher saddles
+      const tuckDrop = (r.tuckFactor - 0.5) * 0.12;
+
       // Subtle corner banking lean based on upcoming heading turn & speed
       const dHeading = Math.atan2(
         Math.sin(this.sampleAhead.heading - this.sample.heading),
@@ -1008,10 +1044,10 @@ export class ChaingangScene {
       );
       const lean = Math.max(-0.26, Math.min(0.26, -dHeading * (r.speed / 12) * 1.4));
 
-      // Contact shadow stays flat on asphalt
+      // Contact shadow stays flat on asphalt, scaled with rider build
       this.dummy.position.set(x, y + 0.08, z);
       this.dummy.rotation.set(0, yaw, 0);
-      this.dummy.scale.set(0.55, 1, 1.45);
+      this.dummy.scale.set(0.55 * wScale, 1, 1.45 * (0.92 + 0.08 * hScale));
       this.dummy.updateMatrix();
       this.shadowInst.setMatrixAt(i, this.dummy.matrix);
 
@@ -1022,15 +1058,18 @@ export class ChaingangScene {
       this.dummy.updateMatrix();
       this.riderMatrix.copy(this.dummy.matrix);
 
-      // Road bike frame
-      this.frameInst.setMatrixAt(i, this.riderMatrix);
+      // Road bike frame scaled subtly for rider height (wheels remain standard 700c)
+      this.localMatrix.makeScale(1, frameScaleY, 0.94 + 0.06 * hScale);
+      this.composedMatrix.multiplyMatrices(this.riderMatrix, this.localMatrix);
+      this.frameInst.setMatrixAt(i, this.composedMatrix);
 
       // Front & rear 700c wheels
-      this.localMatrix.makeTranslation(0, 0.34, -0.52);
+      const wheelZ = 0.94 + 0.06 * hScale;
+      this.localMatrix.makeTranslation(0, 0.34, -0.52 * wheelZ);
       this.composedMatrix.multiplyMatrices(this.riderMatrix, this.localMatrix);
       this.wheelInst.setMatrixAt(i * 2, this.composedMatrix);
 
-      this.localMatrix.makeTranslation(0, 0.34, 0.48);
+      this.localMatrix.makeTranslation(0, 0.34, 0.48 * wheelZ);
       this.composedMatrix.multiplyMatrices(this.riderMatrix, this.localMatrix);
       this.wheelInst.setMatrixAt(i * 2 + 1, this.composedMatrix);
 
@@ -1042,94 +1081,167 @@ export class ChaingangScene {
       const crankAngle = this.crankPhases[i];
       const rock = r.speed > 0.5 ? Math.sin(crankAngle) * 0.015 : 0;
 
-      // Pelvis / bib shorts on saddle
-      this.localMatrix.makeTranslation(0, 0.96, 0.21);
-      this.composedMatrix.multiplyMatrices(this.riderMatrix, this.localMatrix);
-      this.shortsInst.setMatrixAt(i, this.composedMatrix);
+      // Key anatomical anchors scaled to rider height, breadth, and aero tuck
+      const hipY = 0.30 + 0.64 * hScale;
+      const hipZ = 0.20 * (0.94 + 0.06 * hScale);
+      const shoulderY = hipY + (0.37 * hScale - tuckDrop);
+      const shoulderZ = hipZ - 0.40 * hScale;
+      const shoulderX = 0.17 * wScale;
+      const hoodY = 0.87 * frameScaleY;
+      const hoodZ = -0.52 * wheelZ;
+      const hoodX = 0.20;
 
-      // Aero-tucked jersey torso leaning forward toward hoods
-      this.dummy.position.set(0, 1.18 + rock, -0.02);
-      this.dummy.rotation.set(-0.92, 0, 0);
-      this.dummy.scale.set(1, 1, 1);
+      // Pelvis / bib shorts on saddle
+      this.dummy.position.set(0, hipY + 0.02, hipZ + 0.01);
+      this.dummy.rotation.set(0, 0, 0);
+      this.dummy.scale.set(wScale, 0.92 + 0.08 * hScale, 0.92 + 0.08 * wScale);
       this.dummy.updateMatrix();
       this.composedMatrix.multiplyMatrices(this.riderMatrix, this.dummy.matrix);
-      this.torsoInst.setMatrixAt(i, this.composedMatrix);
+      this.shortsInst.setMatrixAt(i, this.composedMatrix);
 
-      // Arms reaching from shoulders to drop-bar hoods
-      this.setLimbMatrix(this.armInst, i * 2, -0.17, 1.31 + rock, -0.20, -0.20, 0.87, -0.52);
-      this.setLimbMatrix(this.armInst, i * 2 + 1, 0.17, 1.31 + rock, -0.20, 0.20, 0.87, -0.52);
+      // Aero-tucked jersey torso rendered into its team's textured InstancedMesh
+      const torsoPitch = -0.92 - (r.tuckFactor - 0.5) * 0.26;
+      const torsoMidY = (hipY + shoulderY) * 0.5 + 0.05 + rock;
+      const torsoMidZ = (hipZ + shoulderZ) * 0.5 - 0.01;
+      this.dummy.position.set(0, torsoMidY, torsoMidZ);
+      this.dummy.rotation.set(torsoPitch, 0, 0);
+      this.dummy.scale.set(wScale, hScale, 0.90 + 0.10 * wScale);
+      this.dummy.updateMatrix();
+      this.composedMatrix.multiplyMatrices(this.riderMatrix, this.dummy.matrix);
+      const kitInst = this.torsoByKit.get(r.kit.id);
+      if (kitInst) {
+        const idx = this.torsoCounts.get(r.kit.id) ?? 0;
+        kitInst.setMatrixAt(idx, this.composedMatrix);
+        this.torsoCounts.set(r.kit.id, idx + 1);
+      }
 
-      // Head & sleek aero helmet
-      this.localMatrix.makeTranslation(0, 1.43 + rock, -0.30);
-      this.composedMatrix.multiplyMatrices(this.riderMatrix, this.localMatrix);
+      // Short sleeves (shoulder -> mid-arm) + skin forearms (mid-arm -> handlebar hoods)
+      const limbR = 0.88 + 0.14 * wScale;
+      for (let side = 0; side < 2; side++) {
+        const sgn = side === 0 ? -1 : 1;
+        const sx = sgn * shoulderX;
+        const sy = shoulderY + rock;
+        const sz = shoulderZ;
+        const hx = sgn * hoodX;
+        const ex = sx + (hx - sx) * 0.46;
+        const ey = sy + (hoodY - sy) * 0.52 - 0.03;
+        const ez = sz + (hoodZ - sz) * 0.46;
+        const idx = i * 2 + side;
+        this.setLimbMatrix(this.sleeveInst, idx, sx, sy, sz, ex, ey, ez, limbR);
+        this.setLimbMatrix(this.armInst, idx, ex, ey, ez, hx, hoodY, hoodZ, limbR);
+      }
+
+      // Head, sunglasses & sleek aero helmet
+      const headScale = 0.94 + 0.06 * hScale;
+      const headY = shoulderY + 0.12 * hScale + rock;
+      const headZ = shoulderZ - 0.10 * hScale;
+      this.dummy.position.set(0, headY, headZ);
+      this.dummy.rotation.set(0, 0, 0);
+      this.dummy.scale.set(headScale, headScale, headScale);
+      this.dummy.updateMatrix();
+      this.composedMatrix.multiplyMatrices(this.riderMatrix, this.dummy.matrix);
       this.headInst.setMatrixAt(i, this.composedMatrix);
 
-      this.dummy.position.set(0, 1.47 + rock, -0.29);
-      this.dummy.rotation.set(-0.22, 0, 0);
-      this.dummy.scale.set(1, 1, 1);
+      this.dummy.position.set(0, headY + 0.01 * headScale, headZ - 0.08 * headScale);
+      this.dummy.rotation.set(-0.15, 0, 0);
+      this.dummy.scale.set(headScale, headScale, headScale);
+      this.dummy.updateMatrix();
+      this.composedMatrix.multiplyMatrices(this.riderMatrix, this.dummy.matrix);
+      this.visorInst.setMatrixAt(i, this.composedMatrix);
+
+      this.dummy.position.set(0, headY + 0.04 * headScale, headZ + 0.01);
+      this.dummy.rotation.set(-0.22 - (r.tuckFactor - 0.5) * 0.12, 0, 0);
+      this.dummy.scale.set(headScale, headScale, headScale);
       this.dummy.updateMatrix();
       this.composedMatrix.multiplyMatrices(this.riderMatrix, this.dummy.matrix);
       this.helmetInst.setMatrixAt(i, this.composedMatrix);
 
-      // 2-bone IK animated pedaling legs (left & right cranks 180° apart)
+      // 2-bone IK animated pedaling legs scaled to rider height (left & right cranks 180° apart)
       const crankR = 0.17;
       const bbY = 0.30;
       const bbZ = 0.04;
+      const thighLen = 0.43 * hScale;
+      const shinLen = 0.41 * hScale;
       for (let side = 0; side < 2; side++) {
         const sgn = side === 0 ? -1 : 1;
         const angle = crankAngle + side * Math.PI;
-        const hipX = sgn * 0.105;
-        const hipY = 0.94;
-        const hipZ = 0.20;
+        const hipX = sgn * 0.105 * wScale;
+        const kneeX = sgn * (0.115 * (0.7 + 0.3 * wScale));
         const footX = sgn * 0.125;
         const footY = bbY + Math.cos(angle) * crankR;
         const footZ = bbZ - Math.sin(angle) * crankR;
-        const knee = solveKneeYZ(hipY, hipZ, footY, footZ, 0.43, 0.41);
+        const knee = solveKneeYZ(hipY, hipZ, footY, footZ, thighLen, shinLen);
+
+        // Split lower leg into upper calf (skin) and lower aero sock
+        const sockY = knee.y + (footY + 0.03 - knee.y) * 0.58;
+        const sockZ = knee.z + (footZ - knee.z) * 0.58;
+        const sockX = kneeX + (footX - kneeX) * 0.58;
 
         const idx = i * 2 + side;
-        this.setLimbMatrix(this.thighInst, idx, hipX, hipY, hipZ, sgn * 0.115, knee.y, knee.z);
-        this.setLimbMatrix(this.calfInst, idx, sgn * 0.115, knee.y, knee.z, footX, footY + 0.03, footZ);
+        this.setLimbMatrix(this.thighInst, idx, hipX, hipY, hipZ, kneeX, knee.y, knee.z, limbR);
+        this.setLimbMatrix(this.calfInst, idx, kneeX, knee.y, knee.z, sockX, sockY, sockZ, limbR);
+        this.setLimbMatrix(this.sockInst, idx, sockX, sockY, sockZ, footX, footY + 0.03, footZ, limbR);
 
         this.localMatrix.makeTranslation(footX, footY, footZ - 0.04);
         this.composedMatrix.multiplyMatrices(this.riderMatrix, this.localMatrix);
         this.shoeInst.setMatrixAt(idx, this.composedMatrix);
       }
 
-      // Kit & helmet colors
-      if (r.isPlayer) {
-        color.setHex(0x38bdf8); // Bright cyan jersey for player
-        this.torsoInst.setColorAt(i, color);
-        color.setHex(0xf8fafc); // White aero helmet
-        this.helmetInst.setColorAt(i, color);
+      // Per-rider pro-team kit colors
+      const kit = r.kit;
+      color.setHex(kit.frameHex);
+      this.frameInst.setColorAt(i, color);
+      color.setHex(kit.sleeveHex);
+      this.sleeveInst.setColorAt(i * 2, color);
+      this.sleeveInst.setColorAt(i * 2 + 1, color);
+      color.setHex(kit.bibHex);
+      this.shortsInst.setColorAt(i, color);
+      this.thighInst.setColorAt(i * 2, color);
+      this.thighInst.setColorAt(i * 2 + 1, color);
+      color.setHex(kit.helmetHex);
+      this.helmetInst.setColorAt(i, color);
+      color.setHex(kit.skinHex);
+      this.headInst.setColorAt(i, color);
+      this.armInst.setColorAt(i * 2, color);
+      this.armInst.setColorAt(i * 2 + 1, color);
+      this.calfInst.setColorAt(i * 2, color);
+      this.calfInst.setColorAt(i * 2 + 1, color);
+      color.setHex(kit.sockHex);
+      this.sockInst.setColorAt(i * 2, color);
+      this.sockInst.setColorAt(i * 2 + 1, color);
+      color.setHex(kit.shoeHex);
+      this.shoeInst.setColorAt(i * 2, color);
+      this.shoeInst.setColorAt(i * 2 + 1, color);
 
+      if (r.isPlayer) {
         this.playerRing.position.set(x, y + 0.08, z);
         this.playerRing.visible = this.cameraMode !== 'cockpit';
-      } else {
-        const cfg = DEFAULT_GROUP_CONFIGS[(r.groupId ?? 1) - 1] ?? DEFAULT_GROUP_CONFIGS[0];
-        color.setHex(cfg.colorHex);
-        this.torsoInst.setColorAt(i, color);
-        color.setHex(0x1e293b);
-        this.helmetInst.setColorAt(i, color);
       }
+    }
+
+    for (const [kitId, inst] of this.torsoByKit) {
+      inst.count = this.torsoCounts.get(kitId) ?? 0;
+      inst.instanceMatrix.needsUpdate = true;
     }
 
     for (const inst of [
       this.frameInst,
       this.wheelInst,
       this.shortsInst,
-      this.torsoInst,
+      this.sleeveInst,
       this.armInst,
       this.headInst,
+      this.visorInst,
       this.helmetInst,
       this.thighInst,
       this.calfInst,
+      this.sockInst,
       this.shoeInst,
       this.shadowInst,
     ]) {
       inst.instanceMatrix.needsUpdate = true;
+      if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
     }
-    if (this.torsoInst.instanceColor) this.torsoInst.instanceColor.needsUpdate = true;
-    if (this.helmetInst.instanceColor) this.helmetInst.instanceColor.needsUpdate = true;
 
     // Update camera & terrain tile around player
     const p = sim.player;
