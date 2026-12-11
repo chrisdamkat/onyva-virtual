@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import rawWarmup from './data/onyva27-warmup-bgt.json';
+import { createDutchBuildingMaterials, getFoliageResources } from './environmentPolish.ts';
 import { RoadKind } from './roads.ts';
 import type { RoadMaterialPalette } from './roadSurface.ts';
 import type { Route } from './route.ts';
@@ -78,7 +79,15 @@ export function buildWarmupBgtScenery(
   const surfaceHeight = (x: number, z: number, level: number, lift: number): number => {
     const ni = heightField.nearestIndex(x, z);
     if (level > 0) return heightField.groundAtIndex(ni, fallbackEle) + 5.5 + lift;
-    return heightField.sideSurfaceAt(x, z, ni, fallbackEle) + lift;
+    const y = heightField.sideSurfaceAt(x, z, ni, fallbackEle) + lift;
+    // Never let a ground-level BGT vertex rise above the main road surface near the route centerline
+    if (ni >= 0) {
+      const distToRoute = Math.hypot(x - route.x[ni], z - route.z[ni]);
+      if (distToRoute < 8.5) {
+        return Math.min(y, route.ele[ni] - 0.045);
+      }
+    }
+    return y;
   };
 
   // 1. Exact 1:500 BGT wegdeel polygons (roads, square intersections, park paths, parking bays)
@@ -88,6 +97,8 @@ export function buildWarmupBgtScenery(
   }
 
   for (const road of data.roads) {
+    // Skip elevated BGT slabs without ramps/piers; bridges & viaducts are built by structureMeshes.ts
+    if ((road.l ?? 0) > 0) continue;
     const contour = flatToVec2(road.p);
     if (contour.length < 3) continue;
     const holes = (road.h ?? []).map(flatToVec2).filter((h) => h.length >= 3);
@@ -139,6 +150,7 @@ export function buildWarmupBgtScenery(
     geo.computeVertexNormals();
     const mesh = new THREE.Mesh(geo, surfMatMap[sCode]);
     mesh.frustumCulled = false;
+    mesh.receiveShadow = true;
     group.add(mesh);
   }
 
@@ -188,6 +200,7 @@ export function buildWarmupBgtScenery(
       new THREE.MeshLambertMaterial({ color: 0x5c8244, side: THREE.DoubleSide }),
     );
     capMesh.frustumCulled = false;
+    capMesh.receiveShadow = true;
 
     const wallGeo = new THREE.BufferGeometry();
     wallGeo.setAttribute('position', new THREE.Float32BufferAttribute(islandWallPos, 3));
@@ -198,20 +211,24 @@ export function buildWarmupBgtScenery(
       new THREE.MeshStandardMaterial({ color: 0xb8bec6, roughness: 0.88, side: THREE.DoubleSide }),
     );
     wallMesh.frustumCulled = false;
+    wallMesh.receiveShadow = true;
     group.add(capMesh, wallMesh);
   }
 
-  // 3. Exact 1:500 BGT pand buildings (real footprints, Brabant brick walls + pitched/flat roofs)
+  // 3. Exact 1:500 BGT pand buildings (real footprints, textured Brabant brick+windows & tiled roofs)
   const wallPos: number[] = [];
+  const wallUv: number[] = [];
   const wallCol: number[] = [];
   const wallIdx: number[] = [];
   const roofPos: number[] = [];
+  const roofUv: number[] = [];
   const roofCol: number[] = [];
   const roofIdx: number[] = [];
 
   const rand = mulberry32(4141);
-  const brickPalette = [0x8e4a38, 0x9c5942, 0x7a4236, 0xa86b51, 0xb89e82, 0x7c6e62];
-  const roofPalette = [0x3b4252, 0x475569, 0x8a3d2a, 0x6e3528, 0x334155];
+  // Warm Brabant brick & stucco tints (multiplied onto the neutral brick+window facade texture)
+  const brickPalette = [0xb06852, 0xc27c60, 0x9c5a4a, 0xc99678, 0xd4c2aa, 0xa89888];
+  const roofPalette = [0x4c566a, 0x5c6878, 0xa8523a, 0x8a4636, 0x434f60];
   const tmpCol = new THREE.Color();
 
   for (const bldg of data.buildings) {
@@ -235,9 +252,12 @@ export function buildWarmupBgtScenery(
     const wallColorHex = brickPalette[Math.floor(rand() * brickPalette.length)];
     tmpCol.setHex(wallColorHex);
 
-    // Extrude footprint perimeter walls
+    // Extrude footprint perimeter walls with metric facade UVs (3.2 m wide x 3.0 m floor height)
     for (let i = 0; i < contour.length; i++) {
       const j = (i + 1) % contour.length;
+      const edgeLen = Math.hypot(contour[j].x - contour[i].x, contour[j].y - contour[i].y);
+      const uLen = edgeLen / 3.2;
+      const vLen = bldg.h / 3.0;
       const wb = wallPos.length / 3;
       wallPos.push(
         contour[i].x, groundY, contour[i].y,
@@ -245,25 +265,27 @@ export function buildWarmupBgtScenery(
         contour[j].x, eaveY, contour[j].y,
         contour[i].x, eaveY, contour[i].y,
       );
+      wallUv.push(0, 0, uLen, 0, uLen, vLen, 0, vLen);
       for (let k = 0; k < 4; k++) {
-        // Subtle vertical ambient-occlusion darkening near ground
-        const shade = k < 2 ? 0.84 : 1.0;
+        const shade = k < 2 ? 0.86 : 1.0;
         wallCol.push(tmpCol.r * shade, tmpCol.g * shade, tmpCol.b * shade);
       }
       wallIdx.push(wb, wb + 1, wb + 2, wb, wb + 2, wb + 3);
     }
 
-    // Roof: pitched hipped roof for houses (h <= 7.5), flat roof for large industrial/commercial halls
+    // Roof: pitched hipped roof for houses (h <= 7.6), flat roof for large industrial/commercial halls
     const roofColorHex = roofPalette[Math.floor(rand() * roofPalette.length)];
     tmpCol.setHex(roofColorHex);
     if (bldg.h <= 7.6 && contour.length <= 12) {
       const peakY = eaveY + Math.min(2.8, bldg.h * 0.42);
       const peakIdx = roofPos.length / 3;
       roofPos.push(cx, peakY, cz);
+      roofUv.push(cx / 2.4, cz / 2.4);
       roofCol.push(tmpCol.r * 1.06, tmpCol.g * 1.06, tmpCol.b * 1.06);
       const base = roofPos.length / 3;
       for (const pt of contour) {
         roofPos.push(pt.x, eaveY, pt.y);
+        roofUv.push(pt.x / 2.4, pt.y / 2.4);
         roofCol.push(tmpCol.r * 0.9, tmpCol.g * 0.9, tmpCol.b * 0.9);
       }
       for (let i = 0; i < contour.length; i++) {
@@ -274,6 +296,7 @@ export function buildWarmupBgtScenery(
       const base = roofPos.length / 3;
       for (const pt of contour) {
         roofPos.push(pt.x, eaveY, pt.y);
+        roofUv.push(pt.x / 3.0, pt.y / 3.0);
         roofCol.push(tmpCol.r, tmpCol.g, tmpCol.b);
       }
       for (const [a, b, c] of tris) {
@@ -283,132 +306,100 @@ export function buildWarmupBgtScenery(
   }
 
   if (wallIdx.length > 0) {
+    const bldgMats = createDutchBuildingMaterials();
     const wGeo = new THREE.BufferGeometry();
     wGeo.setAttribute('position', new THREE.Float32BufferAttribute(wallPos, 3));
+    wGeo.setAttribute('uv', new THREE.Float32BufferAttribute(wallUv, 2));
     wGeo.setAttribute('color', new THREE.Float32BufferAttribute(wallCol, 3));
     wGeo.setIndex(wallIdx);
     wGeo.computeVertexNormals();
-    const wMesh = new THREE.Mesh(
-      wGeo,
-      new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.9, metalness: 0.02, side: THREE.DoubleSide }),
-    );
+    const wMesh = new THREE.Mesh(wGeo, bldgMats.wallMat);
     wMesh.frustumCulled = false;
+    wMesh.castShadow = true;
+    wMesh.receiveShadow = true;
 
     const rGeo = new THREE.BufferGeometry();
     rGeo.setAttribute('position', new THREE.Float32BufferAttribute(roofPos, 3));
+    rGeo.setAttribute('uv', new THREE.Float32BufferAttribute(roofUv, 2));
     rGeo.setAttribute('color', new THREE.Float32BufferAttribute(roofCol, 3));
     rGeo.setIndex(roofIdx);
     rGeo.computeVertexNormals();
-    const rMesh = new THREE.Mesh(
-      rGeo,
-      new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.82, metalness: 0.05, side: THREE.DoubleSide }),
-    );
+    const rMesh = new THREE.Mesh(rGeo, bldgMats.roofMat);
     rMesh.frustumCulled = false;
+    rMesh.castShadow = true;
+    rMesh.receiveShadow = true;
     group.add(wMesh, rMesh);
   }
 
-  // 4. Real BGT park & avenue trees: organic 3-cluster deciduous canopies (no cartoon cones in the park!)
+  // 4. Real BGT park & avenue trees: alpha-tested leaf-card canopies + forked bark trunks
   const deciduous = data.trees.filter((t) => t[3] === 0);
   const pines = data.trees.filter((t) => t[3] === 1);
   const dummy = new THREE.Object3D();
+  const foliage = getFoliageResources();
 
   if (deciduous.length > 0) {
-    const trunkGeo = new THREE.CylinderGeometry(0.13, 0.24, 4.4, 7);
-    const trunkMat = new THREE.MeshLambertMaterial({ color: 0x523f2e });
-    const trunks = new THREE.InstancedMesh(trunkGeo, trunkMat, deciduous.length);
-
-    // 3 overlapping foliage lobes per tree -> natural high-canopy Brabant oak/beech park silhouettes
-    const lobeGeo = new THREE.DodecahedronGeometry(1.55, 1);
-    const lobeMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
-    const lobes = new THREE.InstancedMesh(lobeGeo, lobeMat, deciduous.length * 3);
+    const trunks = new THREE.InstancedMesh(foliage.oakTrunkGeo, foliage.barkMat, deciduous.length);
+    const canopies = new THREE.InstancedMesh(foliage.oakCanopyGeo, foliage.oakLeafMat, deciduous.length);
+    trunks.castShadow = true;
+    trunks.receiveShadow = true;
+    canopies.castShadow = true;
+    canopies.receiveShadow = true;
 
     for (let i = 0; i < deciduous.length; i++) {
       const [x, z, scale] = deciduous[i];
       const y = heightField.heightAt(x, z, fallbackEle);
       const yaw = rand() * Math.PI * 2;
-      const hue = 0.25 + rand() * 0.075;
-      const sat = 0.34 + rand() * 0.14;
-      const light = 0.23 + rand() * 0.1;
+      const s = scale * (0.95 + rand() * 0.25);
 
-      dummy.position.set(x, y + 2.2 * scale, z);
+      dummy.position.set(x, y, z);
       dummy.rotation.set(0, yaw, 0);
-      dummy.scale.set(scale, scale, scale);
+      dummy.scale.set(s, s * (0.92 + rand() * 0.2), s);
       dummy.updateMatrix();
       trunks.setMatrixAt(i, dummy.matrix);
+      canopies.setMatrixAt(i, dummy.matrix);
 
-      // Central upper crown + two lower offset sub-crowns
-      const offsets: Array<[number, number, number, number, number]> = [
-        [0, 5.8, 0, 1.15, 1.08],
-        [Math.cos(yaw) * 0.95, 5.05, Math.sin(yaw) * 0.95, 0.9, 0.95],
-        [-Math.cos(yaw + 0.8) * 0.9, 4.85, -Math.sin(yaw + 0.8) * 0.9, 0.86, 0.9],
-      ];
-      for (let k = 0; k < 3; k++) {
-        const [ox, oy, oz, sx, lMul] = offsets[k];
-        dummy.position.set(x + ox * scale, y + oy * scale, z + oz * scale);
-        dummy.rotation.set(k * 0.4, yaw + k * 1.9, 0);
-        dummy.scale.set(scale * sx, scale * sx * 0.92, scale * sx);
-        dummy.updateMatrix();
-        const li = i * 3 + k;
-        lobes.setMatrixAt(li, dummy.matrix);
-        tmpCol.setHSL(hue, sat, Math.min(0.45, light * lMul));
-        lobes.setColorAt(li, tmpCol);
-      }
+      // Rich natural summer/early-autumn Brabant oak/beech foliage tint variation
+      tmpCol.setHSL(0.24 + rand() * 0.08, 0.36 + rand() * 0.16, 0.42 + rand() * 0.14);
+      canopies.setColorAt(i, tmpCol);
     }
 
     trunks.instanceMatrix.needsUpdate = true;
-    lobes.instanceMatrix.needsUpdate = true;
-    if (lobes.instanceColor) lobes.instanceColor.needsUpdate = true;
+    canopies.instanceMatrix.needsUpdate = true;
+    if (canopies.instanceColor) canopies.instanceColor.needsUpdate = true;
     trunks.frustumCulled = false;
-    lobes.frustumCulled = false;
-    group.add(trunks, lobes);
+    canopies.frustumCulled = false;
+    group.add(trunks, canopies);
   }
 
   if (pines.length > 0) {
-    const pTrunkGeo = new THREE.CylinderGeometry(0.13, 0.22, 4.0, 6);
-    const pTrunkMat = new THREE.MeshLambertMaterial({ color: 0x4b3625 });
-    const pTrunks = new THREE.InstancedMesh(pTrunkGeo, pTrunkMat, pines.length);
-
-    // 2 stacked tiers per pine -> softer, more natural Scots pine silhouette
-    const tierGeo = new THREE.ConeGeometry(2.0, 4.2, 8);
-    const tierMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
-    const tiers = new THREE.InstancedMesh(tierGeo, tierMat, pines.length * 2);
+    const pTrunks = new THREE.InstancedMesh(foliage.pineTrunkGeo, foliage.barkMat, pines.length);
+    const pCanopies = new THREE.InstancedMesh(foliage.pineCanopyGeo, foliage.pineLeafMat, pines.length);
+    pTrunks.castShadow = true;
+    pCanopies.castShadow = true;
 
     for (let i = 0; i < pines.length; i++) {
       const [x, z, scale] = pines[i];
       const y = heightField.heightAt(x, z, fallbackEle);
       const yaw = rand() * Math.PI * 2;
-      const hue = 0.33 + rand() * 0.04;
-      const light = 0.16 + rand() * 0.07;
+      const s = scale * (0.9 + rand() * 0.25);
 
-      dummy.position.set(x, y + 2.0 * scale, z);
+      dummy.position.set(x, y, z);
       dummy.rotation.set(0, yaw, 0);
-      dummy.scale.set(scale, scale, scale);
+      dummy.scale.set(s, s, s);
       dummy.updateMatrix();
       pTrunks.setMatrixAt(i, dummy.matrix);
+      pCanopies.setMatrixAt(i, dummy.matrix);
 
-      // Lower wider tier
-      dummy.position.set(x, y + 4.9 * scale, z);
-      dummy.scale.set(scale * 1.05, scale, scale * 1.05);
-      dummy.updateMatrix();
-      tiers.setMatrixAt(i * 2, dummy.matrix);
-      tmpCol.setHSL(hue, 0.34, light * 0.92);
-      tiers.setColorAt(i * 2, tmpCol);
-
-      // Upper narrower tier
-      dummy.position.set(x, y + 6.9 * scale, z);
-      dummy.scale.set(scale * 0.76, scale * 0.9, scale * 0.76);
-      dummy.updateMatrix();
-      tiers.setMatrixAt(i * 2 + 1, dummy.matrix);
-      tmpCol.setHSL(hue, 0.34, light * 1.08);
-      tiers.setColorAt(i * 2 + 1, tmpCol);
+      tmpCol.setHSL(0.32 + rand() * 0.05, 0.34 + rand() * 0.12, 0.30 + rand() * 0.1);
+      pCanopies.setColorAt(i, tmpCol);
     }
 
     pTrunks.instanceMatrix.needsUpdate = true;
-    tiers.instanceMatrix.needsUpdate = true;
-    if (tiers.instanceColor) tiers.instanceColor.needsUpdate = true;
+    pCanopies.instanceMatrix.needsUpdate = true;
+    if (pCanopies.instanceColor) pCanopies.instanceColor.needsUpdate = true;
     pTrunks.frustumCulled = false;
-    tiers.frustumCulled = false;
-    group.add(pTrunks, tiers);
+    pCanopies.frustumCulled = false;
+    group.add(pTrunks, pCanopies);
   }
 
   return group;

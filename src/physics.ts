@@ -150,6 +150,23 @@ export function requiredPowerForSpeed(
   draftReduction: number,
   aero: RiderAeroConfig = DEFAULT_RIDER_AERO,
 ): number {
+  return requiredPowerWithAccel(speedMs, 0, grade, headingRad, wind, draftReduction, aero);
+}
+
+/**
+ * Mechanical power (W) required at speedMs with longitudinal acceleration accelMs2.
+ * Sums aero, rolling, gravity, and inertial forces BEFORE clamping to >= 0 so downhill
+ * gravity-driven acceleration never falsely charges inertial wattage.
+ */
+export function requiredPowerWithAccel(
+  speedMs: number,
+  accelMs2: number,
+  grade: number,
+  headingRad: number,
+  wind: WindConfig,
+  draftReduction: number,
+  aero: RiderAeroConfig = DEFAULT_RIDER_AERO,
+): number {
   if (speedMs <= 0.1) return 0;
   const aw = computeApparentWind(speedMs, headingRad, wind);
   const vaLong = speedMs + aw.headwind;
@@ -158,7 +175,8 @@ export function requiredPowerForSpeed(
   const slope = Math.atan(grade);
   const fRoll = aero.massKg * GRAVITY * aero.crr * Math.cos(slope);
   const fGrav = aero.massKg * GRAVITY * Math.sin(slope);
-  const totalForce = Math.max(0, fAero + fRoll + fGrav);
+  const fInertial = aero.massKg * 1.02 * accelMs2;
+  const totalForce = Math.max(0, fAero + fRoll + fGrav + fInertial);
   return (totalForce * speedMs) / DRIVETRAIN_EFF;
 }
 

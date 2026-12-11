@@ -171,6 +171,7 @@ export class AerialTerrainLayer {
     const mesh = new THREE.Mesh(geo, material);
     mesh.visible = false;
     mesh.frustumCulled = false;
+    mesh.receiveShadow = true;
 
     const entry: CachedTile = { key, mesh, material, texture: null, lastUsed: this.tick };
 

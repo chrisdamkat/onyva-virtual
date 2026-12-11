@@ -19,7 +19,8 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 
-from shapely.geometry import Point, Polygon, shape
+from shapely.geometry import LineString, Point, Polygon, box
+from shapely.ops import unary_union
 from shapely.strtree import STRtree
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -213,6 +214,40 @@ def main():
         lim = COLLECTION_CORRIDOR_M if rs < 350.0 else CORRIDOR_M
         return d <= lim
 
+    # Build route-corridor mask to remove duplicate main-road BGT overlap outside the Collection Square
+    # (keeps the full 4-way park square, all flared junctions, parking bays, sidewalks & parallel fietspaden)
+    route_line = LineString([(rx, rz) for rx, rz, _ in warmup_samples])
+    # Collection square in local frame is at (77.0, 45.8) -> keep a 24 m radius around it completely intact
+    square_keep = Point(77.0, 45.8).buffer(24.0)
+    # Main road ribbon is ~2.9..4.2 m half-width; clipping 2.7 m around centerline removes overlap without gaps
+    main_road_mask = route_line.buffer(2.7, cap_style=2).difference(square_keep)
+
+    def chop_polygon(poly, tile_m=32.0):
+        """Split long/large polygons into <= tile_m grid pieces so triangles hug elevation & bridge ramps."""
+        minx, minz, maxx, maxz = poly.bounds
+        if (maxx - minx) <= tile_m and (maxz - minz) <= tile_m:
+            return [poly]
+        pieces = []
+        gx0 = int(math.floor(minx / tile_m))
+        gx1 = int(math.floor(maxx / tile_m))
+        gz0 = int(math.floor(minz / tile_m))
+        gz1 = int(math.floor(maxz / tile_m))
+        for gx in range(gx0, gx1 + 1):
+            for gz in range(gz0, gz1 + 1):
+                cell = box(gx * tile_m, gz * tile_m, (gx + 1) * tile_m, (gz + 1) * tile_m)
+                inter = poly.intersection(cell)
+                if inter.is_empty:
+                    continue
+                if inter.geom_type == "Polygon":
+                    pieces.append(inter)
+                elif inter.geom_type == "MultiPolygon":
+                    pieces.extend(list(inter.geoms))
+                elif inter.geom_type == "GeometryCollection":
+                    for g in inter.geoms:
+                        if g.geom_type == "Polygon":
+                            pieces.append(g)
+        return pieces
+
     # 1. Exact BGT wegdeel polygons (roads, square intersections, park paths, parking bays, fietspaden)
     roads_out = []
     road_polys = []
@@ -228,19 +263,31 @@ def main():
             cx, cz = poly.centroid.x, poly.centroid.y
             if not in_corridor(cx, cz):
                 continue
-            simp = poly.simplify(0.35, preserve_topology=True)
-            if simp.is_empty or simp.geom_type != "Polygon" or simp.area < 3.5:
+            # Keep original polygon for tree collision checks
+            road_polys.append(poly)
+            # Clip out the duplicate main-road ribbon (except at the Collection Square)
+            clipped = poly if level > 0 else poly.difference(main_road_mask)
+            if clipped.is_empty:
                 continue
-            road_polys.append(simp)
-            item = {"s": surf, "p": ring_to_flat(simp.exterior.coords, 1)}
-            if level > 0:
-                item["l"] = level
-            holes = [ring_to_flat(r.coords, 1) for r in simp.interiors if len(r.coords) >= 4]
-            if holes:
-                item["h"] = holes
-            roads_out.append(item)
+            sub_polys = [clipped] if clipped.geom_type == "Polygon" else (
+                list(clipped.geoms) if clipped.geom_type == "MultiPolygon" else [g for g in clipped.geoms if g.geom_type == "Polygon"]
+            )
+            for sp in sub_polys:
+                if sp.area < 3.0:
+                    continue
+                for piece in chop_polygon(sp, tile_m=32.0):
+                    simp = piece.simplify(0.35, preserve_topology=True)
+                    if simp.is_empty or simp.geom_type != "Polygon" or simp.area < 2.5:
+                        continue
+                    item = {"s": surf, "p": ring_to_flat(simp.exterior.coords, 1)}
+                    if level > 0:
+                        item["l"] = level
+                    holes = [ring_to_flat(r.coords, 1) for r in simp.interiors if len(r.coords) >= 4]
+                    if holes:
+                        item["h"] = holes
+                    roads_out.append(item)
 
-    # 2. Exact BGT traffic islands (verkeerseiland)
+    # 2. Exact BGT traffic islands (verkeerseiland), chopped to <= 32 m so long medians hug slopes
     islands_out = []
     for ft in ond_feats:
         pr = ft["properties"]
@@ -252,10 +299,11 @@ def main():
                 continue
             if not in_corridor(poly.centroid.x, poly.centroid.y):
                 continue
-            simp = poly.simplify(0.35, preserve_topology=True)
-            if simp.is_empty or simp.geom_type != "Polygon":
-                continue
-            islands_out.append({"p": ring_to_flat(simp.exterior.coords, 1)})
+            for piece in chop_polygon(poly, tile_m=32.0):
+                simp = piece.simplify(0.35, preserve_topology=True)
+                if simp.is_empty or simp.geom_type != "Polygon" or simp.area < 1.5:
+                    continue
+                islands_out.append({"p": ring_to_flat(simp.exterior.coords, 1)})
 
     # 3. Exact BGT building footprints (pand)
     buildings_out = []

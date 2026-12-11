@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { AerialTerrainLayer } from './aerialTerrain.ts';
 import { ROUTE_ENV, biomeAt, type BiomeType } from './environment.ts';
+import { buildMicroProps, createSkyDome, getFoliageResources } from './environmentPolish.ts';
 import { ALL_PRO_KITS, createProJerseyTexture, type JerseyPattern } from './kits.ts';
 import { ROAD_PROFILE, roadSegmentAt, smoothRoadHalfWidthAt } from './roadProfile.ts';
 import {
@@ -425,29 +426,23 @@ function buildBrabantScenery(
   }
 
   const color = new THREE.Color();
+  const foliage = getFoliageResources();
   if (oaks.length > 0) {
-    const trunkGeo = new THREE.CylinderGeometry(0.18, 0.26, 3.2, 6);
-    const trunkMat = new THREE.MeshLambertMaterial({ color: 0x5c4632 });
-    const trunks = new THREE.InstancedMesh(trunkGeo, trunkMat, oaks.length);
-
-    const canopyGeo = new THREE.IcosahedronGeometry(2.3, 1);
-    const canopyMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
-    const canopies = new THREE.InstancedMesh(canopyGeo, canopyMat, oaks.length);
+    const trunks = new THREE.InstancedMesh(foliage.oakTrunkGeo, foliage.barkMat, oaks.length);
+    const canopies = new THREE.InstancedMesh(foliage.oakCanopyGeo, foliage.oakLeafMat, oaks.length);
+    trunks.castShadow = true;
+    canopies.castShadow = true;
 
     for (let i = 0; i < oaks.length; i++) {
       const t = oaks[i];
-      dummy.position.set(t.x, t.y + 1.6 * t.scale, t.z);
+      dummy.position.set(t.x, t.y, t.z);
       dummy.rotation.set(0, t.tint * Math.PI * 2, 0);
       dummy.scale.set(t.scale, t.scale, t.scale);
       dummy.updateMatrix();
       trunks.setMatrixAt(i, dummy.matrix);
-
-      dummy.position.set(t.x, t.y + 4.3 * t.scale, t.z);
-      dummy.scale.set(t.scale * 1.05, t.scale * 1.15, t.scale * 1.05);
-      dummy.updateMatrix();
       canopies.setMatrixAt(i, dummy.matrix);
 
-      color.setHSL(0.27 + t.tint * 0.06, 0.38, 0.26 + t.tint * 0.09);
+      color.setHSL(0.25 + t.tint * 0.07, 0.38, 0.40 + t.tint * 0.14);
       canopies.setColorAt(i, color);
     }
     trunks.frustumCulled = false;
@@ -459,28 +454,21 @@ function buildBrabantScenery(
   }
 
   if (pines.length > 0) {
-    const pTrunkGeo = new THREE.CylinderGeometry(0.14, 0.22, 3.6, 5);
-    const pTrunkMat = new THREE.MeshLambertMaterial({ color: 0x4a3525 });
-    const pTrunks = new THREE.InstancedMesh(pTrunkGeo, pTrunkMat, pines.length);
-
-    const pConeGeo = new THREE.ConeGeometry(2.1, 6.8, 7);
-    const pConeMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
-    const pCones = new THREE.InstancedMesh(pConeGeo, pConeMat, pines.length);
+    const pTrunks = new THREE.InstancedMesh(foliage.pineTrunkGeo, foliage.barkMat, pines.length);
+    const pCones = new THREE.InstancedMesh(foliage.pineCanopyGeo, foliage.pineLeafMat, pines.length);
+    pTrunks.castShadow = true;
+    pCones.castShadow = true;
 
     for (let i = 0; i < pines.length; i++) {
       const t = pines[i];
-      dummy.position.set(t.x, t.y + 1.8 * t.scale, t.z);
+      dummy.position.set(t.x, t.y, t.z);
       dummy.rotation.set(0, t.tint * Math.PI * 2, 0);
       dummy.scale.set(t.scale, t.scale, t.scale);
       dummy.updateMatrix();
       pTrunks.setMatrixAt(i, dummy.matrix);
-
-      dummy.position.set(t.x, t.y + 5.8 * t.scale, t.z);
-      dummy.scale.set(t.scale, t.scale * 1.1, t.scale);
-      dummy.updateMatrix();
       pCones.setMatrixAt(i, dummy.matrix);
 
-      color.setHSL(0.34 + t.tint * 0.04, 0.36, 0.17 + t.tint * 0.07);
+      color.setHSL(0.33 + t.tint * 0.04, 0.35, 0.28 + t.tint * 0.1);
       pCones.setColorAt(i, color);
     }
     pTrunks.frustumCulled = false;
@@ -736,8 +724,12 @@ export class ChaingangScene {
   private readonly renderer: THREE.WebGLRenderer;
   private readonly scene: THREE.Scene;
   private readonly camera: THREE.PerspectiveCamera;
+  private readonly sun: THREE.DirectionalLight;
+  private readonly sunOffset = new THREE.Vector3(-62, 46, -42);
+  private readonly skyDome: { mesh: THREE.Mesh; update: (cameraPos: THREE.Vector3, elapsedSec: number) => void };
   private readonly terrain: TerrainTile;
   private readonly aerialTerrain: AerialTerrainLayer;
+  private skyElapsed = 0;
 
   // Instanced road bikes & articulated cyclists
   private readonly frameInst: THREE.InstancedMesh;
@@ -795,12 +787,14 @@ export class ChaingangScene {
     this.renderer.setSize(container.clientWidth, container.clientHeight);
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.08;
+    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     container.appendChild(this.renderer.domElement);
 
-    // Warm 19:00 summer golden-hour Brabant sky + PMREM environment for PBR road/curb/lamp reflections
+    // Warm 19:00 summer golden-hour Brabant sky dome + PMREM environment for PBR road/curb/lamp reflections
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0x9bc4e2);
-    this.scene.fog = new THREE.FogExp2(0xc4d8e6, 0.0021);
+    this.scene.background = new THREE.Color(0xc8dce8);
+    this.scene.fog = new THREE.FogExp2(0xcadbe6, 0.00175);
     this.scene.environment = createGoldenHourEnvMap(this.renderer);
 
     this.camera = new THREE.PerspectiveCamera(
@@ -810,18 +804,34 @@ export class ChaingangScene {
       1400,
     );
 
-    const hemi = new THREE.HemisphereLight(0xfff1d6, 0x456b3a, 0.95);
+    const hemi = new THREE.HemisphereLight(0xfff1d6, 0x456b3a, 0.9);
     this.scene.add(hemi);
 
-    const sun = new THREE.DirectionalLight(0xffdfb0, 1.35);
-    sun.position.set(-140, 85, -90); // Low golden-hour WNW evening sun
-    this.scene.add(sun);
+    // Low golden-hour WNW evening sun with player-following 2048px soft shadow frustum
+    this.sun = new THREE.DirectionalLight(0xffdfb0, 1.45);
+    this.sun.position.copy(this.sunOffset);
+    this.sun.castShadow = true;
+    this.sun.shadow.mapSize.set(2048, 2048);
+    this.sun.shadow.camera.near = 5;
+    this.sun.shadow.camera.far = 190;
+    const shadowExtent = 42;
+    this.sun.shadow.camera.left = -shadowExtent;
+    this.sun.shadow.camera.right = shadowExtent;
+    this.sun.shadow.camera.top = shadowExtent;
+    this.sun.shadow.camera.bottom = -shadowExtent;
+    this.sun.shadow.bias = -0.0005;
+    this.sun.shadow.normalBias = 0.03;
+    this.scene.add(this.sun, this.sun.target);
+
+    this.skyDome = createSkyDome(this.sunOffset);
+    this.scene.add(this.skyDome.mesh);
 
     // Elevation-following terrain tile + live PDOK Luchtfoto WMTS aerial orthophoto layer
     const groundMaterial = createGroundMaterial();
     const heightField = new RouteHeightField(route, (s) => isOnDeck(ROUTE_STRUCTURES, s));
     const water = new WaterIndex(WATER_BODIES, heightField, route.groundEle[0]);
     this.terrain = new TerrainTile(route, heightField, water, groundMaterial);
+    this.terrain.mesh.receiveShadow = true;
     this.scene.add(this.terrain.mesh);
     this.aerialTerrain = new AerialTerrainLayer(
       route,
@@ -857,6 +867,7 @@ export class ChaingangScene {
     this.scene.add(buildTexturedSideRoads(ROAD_NETWORK, heightField, route, Math.max(minS, WARMUP_BGT_MAX_S), maxS, roadPalette));
     this.scene.add(buildJunctions(ROAD_NETWORK, route, minS, maxS));
     this.scene.add(buildRoadFurniture(route, ROAD_PROFILE, minS, maxS));
+    this.scene.add(buildMicroProps(route, waypoints.collectionS, WARMUP_BGT_MAX_S, maxS, heightField, water));
     this.scene.add(buildBrabantScenery(route, minS, maxS, ROAD_NETWORK, water));
 
     // Event gantries
@@ -938,10 +949,14 @@ export class ChaingangScene {
     const shadowMat = new THREE.MeshBasicMaterial({
       color: 0x000000,
       transparent: true,
-      opacity: 0.28,
+      opacity: 0.16,
       depthWrite: false,
     });
     this.shadowInst = new THREE.InstancedMesh(shadowGeo, shadowMat, riderCount);
+
+    for (const inst of this.torsoByKit.values()) {
+      inst.castShadow = true;
+    }
 
     for (const inst of [
       this.frameInst,
@@ -959,6 +974,7 @@ export class ChaingangScene {
       this.shadowInst,
     ]) {
       inst.frustumCulled = false;
+      if (inst !== this.shadowInst) inst.castShadow = true;
       this.scene.add(inst);
     }
 
@@ -1250,6 +1266,16 @@ export class ChaingangScene {
 
     this.terrain.update(this.worldPos.x, this.worldPos.z, this.worldPos.y);
     this.aerialTerrain.update(this.worldPos.x, this.worldPos.z, this.worldPos.y);
+
+    // Snap directional shadow frustum to a 2 m grid around the player to prevent shadow shimmer
+    const sx = Math.round(this.worldPos.x / 2) * 2;
+    const sz = Math.round(this.worldPos.z / 2) * 2;
+    this.sun.target.position.set(sx, this.worldPos.y, sz);
+    this.sun.position.set(sx + this.sunOffset.x, this.worldPos.y + this.sunOffset.y, sz + this.sunOffset.z);
+    this.sun.target.updateMatrixWorld();
+
+    this.skyElapsed += dt;
+    this.skyDome.update(this.camera.position, this.skyElapsed);
 
     const fx = Math.sin(this.sample.heading);
     const fz = -Math.cos(this.sample.heading);

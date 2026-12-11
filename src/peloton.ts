@@ -12,6 +12,7 @@ import {
   integrateRiderSpeed,
   pelotonCornerSpeed,
   requiredPowerForSpeed,
+  requiredPowerWithAccel,
   type WindConfig,
 } from './physics.ts';
 import { sampleRoute, type Route, type RouteSample, type RouteWaypoints } from './route.ts';
@@ -540,20 +541,27 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
         DEFAULT_RIDER_AERO,
       );
 
-      // Gradual effort ramp on rollout from standstill and across the first 400 m of Main Start
+      // Gradual effort ramp across the first 80 m of rollout from standstill (never speed-gated,
+      // so climbing a bridge ramp never triggers a power-collapse feedback loop) and 400 m of Main Start
       let targetW: number;
       if (g.phase === 'warmup') {
-        const rolloutFrac = Math.min(1, 0.35 + (g.speed / (WARMUP_SPEED_KMH / 3.6)) * 0.65);
+        const rolloutDist = Math.max(0, g.leadS - sim.waypoints.collectionS);
+        const rolloutFrac = Math.min(1, 0.45 + (rolloutDist / 80) * 0.55);
         targetW = warmupW * rolloutFrac;
       } else {
         const mainFrac = Math.max(0, Math.min(1, (g.leadS - sim.waypoints.startS) / 400));
         targetW = warmupW + (chaingangW - warmupW) * mainFrac;
       }
 
-      // Slight realistic grit into headwinds/climbs & gentle corner-exit kick when below nominal pace
+      // Realistic climbing grit on Dutch bridge/viaduct ramps: riders naturally push harder over short climbs
+      // instead of stalling at flat-ground wattage (~230-260 W in warmup -> ~20 km/h over a 5% ramp)
+      const climbAddW =
+        localGrade > 0.005
+          ? Math.min(145, DEFAULT_RIDER_AERO.massKg * 9.81 * localGrade * 3.4)
+          : 0;
       const gritFactor = Math.max(
         0.93,
-        Math.min(1.14, 1 + aw.headwind * 0.012 + Math.max(0, localGrade) * 2.2),
+        Math.min(1.16, 1 + aw.headwind * 0.012 + Math.max(0, localGrade) * 1.5),
       );
       const isCornerExit =
         g.phase === 'chaingang' &&
@@ -568,7 +576,7 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
       } else if (g.speed > 18.5) {
         leadPowerW = 0;
       } else {
-        leadPowerW = targetW * gritFactor * exitBoost;
+        leadPowerW = (targetW + climbAddW) * gritFactor * exitBoost;
       }
     }
 
@@ -745,16 +753,24 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
           p.draftReduction,
           DEFAULT_RIDER_AERO,
         );
-        // Allow real corner braking (coasting) & corner-exit surges while keeping KICKR-friendly ERG smoothness
+        // Allow real corner braking (coasting) & corner-exit surges while keeping KICKR-friendly ERG smoothness.
+        // Sum gravity + inertia inside requiredPowerWithAccel so downhill acceleration never causes fake power spikes.
         let physicalW: number;
         if (currentGroup.accel < -0.45 && accel < -0.25) {
           // Braking into a corner: ease off the pedals
           physicalW = 0;
         } else {
           const smoothAccel = Math.max(-0.55, Math.min(0.55, accel));
-          const inertialW =
-            (DEFAULT_RIDER_AERO.massKg * 1.02 * smoothAccel * p.speed) / DRIVETRAIN_EFF;
-          physicalW = Math.max(0, Math.min(720, steadyW + inertialW + cadDelta * CADENCE_MOD_W_PER_RPM));
+          const netW = requiredPowerWithAccel(
+            p.speed,
+            smoothAccel,
+            _sample.grade,
+            _sample.heading,
+            sim.wind,
+            p.draftReduction,
+            DEFAULT_RIDER_AERO,
+          );
+          physicalW = Math.max(0, Math.min(720, netW + cadDelta * CADENCE_MOD_W_PER_RPM));
         }
         sim.playerErgBaseW = steadyW;
 

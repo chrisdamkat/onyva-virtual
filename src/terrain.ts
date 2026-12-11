@@ -105,12 +105,17 @@ export class RouteHeightField {
     return vergeHeight(road, ground, lateral);
   }
 
-  /** Terrain surface: ground level, lowered only inside underpass cuttings (embankments are drawn by the verge). */
+  /** Terrain surface: ground level, lowered inside underpass cuttings (widened so coarse terrain/aerial grids never bridge across the dip). */
   terrainAt(x: number, z: number, index: number, fallback: number): number {
     if (index < 0) return fallback + TERRAIN_OFFSET_M;
     const ground = this.route.groundEle[index];
-    if (this.route.ele[index] >= ground - 0.05) return ground + TERRAIN_OFFSET_M;
-    return Math.min(ground, this.sideSurfaceAt(x, z, index, ground)) + TERRAIN_OFFSET_M;
+    const road = this.route.ele[index];
+    if (road >= ground - 0.05) return ground + TERRAIN_OFFSET_M;
+    const h = this.route.heading[index];
+    const lateral = Math.abs((x - this.route.x[index]) * Math.cos(h) + (z - this.route.z[index]) * Math.sin(h));
+    // Dilate cutting depression by 14 m so 13.5-20 m terrain/aerial meshes stay below the road; the verge skirt draws the exact slope
+    if (lateral <= VERGE_OUTER_M + 14) return road + TERRAIN_OFFSET_M - 0.1;
+    return Math.min(ground, vergeHeight(road, ground, lateral - 14)) + TERRAIN_OFFSET_M;
   }
 
   groundAtIndex(index: number, fallback: number): number {
