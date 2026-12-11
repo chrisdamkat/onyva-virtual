@@ -227,4 +227,42 @@ describe('double paceline & multi-group simulation', () => {
     expect(sim.player.groupId).toBe(1);
     expect(sim.player.s).toBeGreaterThan(g.tailS - 1.5);
   });
+
+  it('maintains realistic climbing speed (~18-24 km/h) and avoids downhill power spikes over an overpass during warmup', () => {
+    const route = makeStraightRoute(5);
+    // Inject a 6.5 m viaduct: +5.2% climb (1500..1680 m), flat deck (1680..1740 m), -5.2% descent (1740..1920 m)
+    for (let j = 0; j < route.grade.length; j++) {
+      const s = j * route.step;
+      if (s >= 1500 && s <= 1680) {
+        const t = (s - 1500) / 180;
+        route.grade[j] = 0.052 * Math.sin(t * Math.PI);
+      } else if (s >= 1740 && s <= 1920) {
+        const t = (s - 1740) / 180;
+        route.grade[j] = -0.052 * Math.sin(t * Math.PI);
+      }
+    }
+    const wp = { collectionS: 100, startS: 4500, finishS: 4900 };
+    const sim = createPelotonSim(route, wp, {
+      startGroupId: 1,
+      startTimeSec: 0,
+      wind: { speedMs: 3.8, fromDeg: 225 },
+    });
+
+    let minClimbKmh = Infinity;
+    let maxDescentPowerW = 0;
+    for (let i = 0; i < 3600; i++) {
+      stepPelotonSim(sim, 0.1);
+      const g = sim.groups[0];
+      if (g.leadS >= 1500 && g.leadS <= 1700) {
+        minClimbKmh = Math.min(minClimbKmh, g.speed * 3.6);
+      }
+      if (sim.player.s >= 1780 && sim.player.s <= 1920) {
+        maxDescentPowerW = Math.max(maxDescentPowerW, sim.player.powerW);
+      }
+      if (g.leadS > 2000) break;
+    }
+    expect(minClimbKmh).toBeGreaterThan(17);
+    expect(minClimbKmh).toBeLessThan(27);
+    expect(maxDescentPowerW).toBeLessThan(150);
+  });
 });

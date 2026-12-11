@@ -1,0 +1,741 @@
+import * as THREE from 'three';
+import { ROAD_PROFILE, smoothRoadHalfWidthAt } from './roadProfile.ts';
+import { routeToWorld, sampleRoute, type Route, type RouteSample } from './route.ts';
+import { ROUTE_STRUCTURES } from './structures.ts';
+import { isOnDeck, type WaterIndex } from './structureMeshes.ts';
+import { vergeHeight, type RouteHeightField } from './terrain.ts';
+
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a |= 0;
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/**
+ * Lightweight GLSL summer evening sky dome with Rayleigh/Mie horizon gradient, sun disc,
+ * and soft procedural FBM cumulus/cirrus clouds synced to the sun direction.
+ */
+export function createSkyDome(sunDirection: THREE.Vector3): {
+  mesh: THREE.Mesh;
+  update: (cameraPos: THREE.Vector3, elapsedSec: number) => void;
+} {
+  const geo = new THREE.SphereGeometry(1150, 32, 20);
+  const uniforms = {
+    uSunDir: { value: sunDirection.clone().normalize() },
+    uTime: { value: 0 },
+  };
+  const mat = new THREE.ShaderMaterial({
+    side: THREE.BackSide,
+    depthWrite: false,
+    fog: false,
+    uniforms,
+    vertexShader: `
+      varying vec3 vDir;
+      void main() {
+        vDir = normalize(position);
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: `
+      uniform vec3 uSunDir;
+      uniform float uTime;
+      varying vec3 vDir;
+
+      float hash(vec2 p) {
+        return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+      }
+      float noise(vec2 p) {
+        vec2 i = floor(p);
+        vec2 f = fract(p);
+        vec2 u = f * f * (3.0 - 2.0 * f);
+        return mix(
+          mix(hash(i + vec2(0.0, 0.0)), hash(i + vec2(1.0, 0.0)), u.x),
+          mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), u.x),
+          u.y
+        );
+      }
+      float fbm(vec2 p) {
+        float v = 0.0;
+        float a = 0.5;
+        for (int i = 0; i < 4; i++) {
+          v += a * noise(p);
+          p *= 2.05;
+          a *= 0.5;
+        }
+        return v;
+      }
+
+      void main() {
+        vec3 d = normalize(vDir);
+        float h = clamp(d.y, 0.0, 1.0);
+
+        // Deep Dutch summer blue zenith -> bright airy horizon -> warm golden-hour haze
+        vec3 zenith = vec3(0.18, 0.44, 0.78);
+        vec3 midSky = vec3(0.45, 0.69, 0.91);
+        vec3 horizon = vec3(0.84, 0.89, 0.93);
+        vec3 col = mix(horizon, midSky, pow(h, 0.42));
+        col = mix(col, zenith, pow(h, 1.15));
+
+        // Warm golden Mie glow + crisp sun disc
+        float sunDot = max(0.0, dot(d, uSunDir));
+        col += vec3(1.0, 0.78, 0.52) * pow(sunDot, 5.0) * 0.32;
+        col += vec3(1.0, 0.94, 0.80) * pow(sunDot, 64.0) * 0.55;
+        col += vec3(1.0, 0.98, 0.92) * smoothstep(0.9985, 0.9996, sunDot) * 1.4;
+
+        // Soft drifting cumulus/cirrus cloud deck above the horizon
+        if (d.y > 0.025) {
+          vec2 uv = d.xz / (d.y + 0.16) * 0.65 + vec2(uTime * 0.004, uTime * 0.0015);
+          float n = fbm(uv * 1.6) * 0.72 + fbm(uv * 3.8 + vec2(4.2, -1.7)) * 0.28;
+          float cloudMask = smoothstep(0.47, 0.74, n) * smoothstep(0.025, 0.16, d.y) * smoothstep(0.95, 0.35, d.y);
+          vec3 cloudBright = mix(vec3(0.97, 0.98, 1.0), vec3(1.0, 0.93, 0.82), pow(sunDot, 2.0));
+          vec3 cloudShade = vec3(0.70, 0.77, 0.85);
+          vec3 cloudCol = mix(cloudShade, cloudBright, smoothstep(0.45, 0.78, n));
+          col = mix(col, cloudCol, cloudMask * 0.82);
+        }
+
+        // Below horizon blends smoothly into fog color
+        if (d.y < 0.0) {
+          col = mix(horizon, vec3(0.48, 0.56, 0.46), clamp(-d.y * 4.0, 0.0, 1.0));
+        }
+
+        gl_FragColor = vec4(col, 1.0);
+      }
+    `,
+  });
+
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.frustumCulled = false;
+  mesh.renderOrder = -10;
+
+  return {
+    mesh,
+    update(cameraPos: THREE.Vector3, elapsedSec: number) {
+      mesh.position.copy(cameraPos);
+      uniforms.uTime.value = elapsedSec;
+    },
+  };
+}
+
+/** Merge plain non-indexed or indexed BufferGeometries with position/normal/uv attributes. */
+function mergeTexturedGeometries(geos: THREE.BufferGeometry[]): THREE.BufferGeometry {
+  let totalVerts = 0;
+  let totalIdx = 0;
+  for (const g of geos) {
+    totalVerts += g.attributes.position.count;
+    totalIdx += g.index ? g.index.count : g.attributes.position.count;
+  }
+  const pos = new Float32Array(totalVerts * 3);
+  const norm = new Float32Array(totalVerts * 3);
+  const uv = new Float32Array(totalVerts * 2);
+  const idx = new Uint32Array(totalIdx);
+
+  let vOff = 0;
+  let iOff = 0;
+  for (const g of geos) {
+    const p = g.attributes.position;
+    const n = g.attributes.normal;
+    const u = g.attributes.uv;
+    for (let i = 0; i < p.count; i++) {
+      pos[(vOff + i) * 3] = p.getX(i);
+      pos[(vOff + i) * 3 + 1] = p.getY(i);
+      pos[(vOff + i) * 3 + 2] = p.getZ(i);
+      norm[(vOff + i) * 3] = n.getX(i);
+      norm[(vOff + i) * 3 + 1] = n.getY(i);
+      norm[(vOff + i) * 3 + 2] = n.getZ(i);
+      uv[(vOff + i) * 2] = u.getX(i);
+      uv[(vOff + i) * 2 + 1] = u.getY(i);
+    }
+    if (g.index) {
+      for (let i = 0; i < g.index.count; i++) idx[iOff++] = g.index.getX(i) + vOff;
+    } else {
+      for (let i = 0; i < p.count; i++) idx[iOff++] = vOff + i;
+    }
+    vOff += p.count;
+    g.dispose();
+  }
+  const merged = new THREE.BufferGeometry();
+  merged.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  merged.setAttribute('normal', new THREE.BufferAttribute(norm, 3));
+  merged.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+  merged.setIndex(new THREE.BufferAttribute(idx, 1));
+  return merged;
+}
+
+/** Procedural 256x256 alpha-cutout deciduous oak/beech leaf cluster texture (with sky-through gaps). */
+function createOakLeafClusterTexture(): THREE.CanvasTexture {
+  const size = 256;
+  const c = document.createElement('canvas');
+  c.width = size;
+  c.height = size;
+  const ctx = c.getContext('2d')!;
+  ctx.clearRect(0, 0, size, size);
+
+  const rand = mulberry32(8123);
+
+  // Subtle interior twigs
+  ctx.strokeStyle = '#4a3b2a';
+  ctx.lineWidth = 4;
+  ctx.beginPath();
+  ctx.moveTo(size * 0.5, size * 0.92);
+  ctx.lineTo(size * 0.5, size * 0.35);
+  ctx.moveTo(size * 0.5, size * 0.65);
+  ctx.lineTo(size * 0.24, size * 0.42);
+  ctx.moveTo(size * 0.5, size * 0.58);
+  ctx.lineTo(size * 0.78, size * 0.38);
+  ctx.stroke();
+
+  // Layered leaf dabs clustered organically with natural perimeter & interior sky gaps
+  const clusters: Array<[number, number, number]> = [
+    [0.5, 0.48, 0.32],
+    [0.32, 0.44, 0.23],
+    [0.68, 0.46, 0.23],
+    [0.44, 0.28, 0.21],
+    [0.58, 0.30, 0.20],
+    [0.36, 0.66, 0.19],
+    [0.64, 0.64, 0.19],
+  ];
+
+  // Draw darker shaded interior leaves first, then bright sunlit top leaves (neutral-light so instanceColor tints cleanly)
+  for (let pass = 0; pass < 2; pass++) {
+    const count = pass === 0 ? 150 : 190;
+    for (let i = 0; i < count; i++) {
+      const [cx, cy, rad] = clusters[Math.floor(rand() * clusters.length)];
+      const ang = rand() * Math.PI * 2;
+      const dist = Math.sqrt(rand()) * rad;
+      const lx = (cx + Math.cos(ang) * dist) * size;
+      const ly = (cy + Math.sin(ang) * dist) * size;
+      const lw = 8 + rand() * 11;
+      const lh = 5 + rand() * 7;
+      const rot = rand() * Math.PI;
+
+      // Vertical sunlit gradient: brighter toward top of cluster
+      const sunBoost = Math.max(0, 1 - ly / size) * 42;
+      const base = pass === 0 ? 132 + Math.floor(rand() * 34) : 178 + Math.floor(rand() * 45);
+      const r = Math.min(255, Math.floor(base * 0.92 + sunBoost * 0.8));
+      const g = Math.min(255, Math.floor(base * 1.04 + sunBoost));
+      const b = Math.min(255, Math.floor(base * 0.78 + sunBoost * 0.4));
+
+      ctx.save();
+      ctx.translate(lx, ly);
+      ctx.rotate(rot);
+      ctx.fillStyle = `rgb(${r},${g},${b})`;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, lw, lh, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
+  return tex;
+}
+
+/** Procedural 256x256 alpha-cutout Scots pine / conifer bough texture. */
+function createPineBoughTexture(): THREE.CanvasTexture {
+  const size = 256;
+  const c = document.createElement('canvas');
+  c.width = size;
+  c.height = size;
+  const ctx = c.getContext('2d')!;
+  ctx.clearRect(0, 0, size, size);
+  const rand = mulberry32(9311);
+
+  // Triangular layered pine silhouette built from needle tufts
+  for (let i = 0; i < 360; i++) {
+    const t = rand(); // 0 = top, 1 = bottom
+    const spread = 0.06 + t * 0.42;
+    const x = (0.5 + (rand() * 2 - 1) * spread) * size;
+    const y = (0.06 + t * 0.86) * size;
+    const len = 10 + rand() * 14;
+    const ang = (x < size * 0.5 ? Math.PI * 0.75 : Math.PI * 0.25) + (rand() - 0.5) * 0.9;
+    const v = 135 + Math.floor((1 - t) * 55 + rand() * 45);
+    ctx.strokeStyle = `rgb(${Math.floor(v * 0.82)},${Math.min(255, Math.floor(v * 1.02))},${Math.floor(v * 0.84)})`;
+    ctx.lineWidth = 3 + rand() * 2.5;
+    ctx.beginPath();
+    ctx.moveTo(x, y);
+    ctx.lineTo(x + Math.cos(ang) * len, y + Math.sin(ang) * len);
+    ctx.stroke();
+  }
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
+  return tex;
+}
+
+/** Procedural furrowed tree bark texture. */
+function createBarkTexture(): THREE.CanvasTexture {
+  const c = document.createElement('canvas');
+  c.width = 128;
+  c.height = 256;
+  const ctx = c.getContext('2d')!;
+  ctx.fillStyle = '#5a4636';
+  ctx.fillRect(0, 0, 128, 256);
+  const rand = mulberry32(4049);
+  for (let i = 0; i < 420; i++) {
+    const x = rand() * 128;
+    const y = rand() * 256;
+    const h = 14 + rand() * 38;
+    const dark = rand() > 0.42;
+    ctx.fillStyle = dark ? 'rgba(38,28,20,0.45)' : 'rgba(130,115,96,0.28)';
+    ctx.fillRect(x, y, 2 + rand() * 3, h);
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+export interface FoliageResources {
+  oakTrunkGeo: THREE.BufferGeometry;
+  oakCanopyGeo: THREE.BufferGeometry;
+  pineTrunkGeo: THREE.BufferGeometry;
+  pineCanopyGeo: THREE.BufferGeometry;
+  barkMat: THREE.MeshLambertMaterial;
+  oakLeafMat: THREE.MeshLambertMaterial;
+  pineLeafMat: THREE.MeshLambertMaterial;
+}
+
+let cachedFoliage: FoliageResources | null = null;
+
+/**
+ * Shared alpha-tested crossed-card foliage geometries & materials (0 KB asset weight,
+ * organic sky-through silhouettes, fewer triangles than smooth dodecahedrons).
+ */
+export function getFoliageResources(): FoliageResources {
+  if (cachedFoliage) return cachedFoliage;
+
+  // Oak trunk with subtle Y-fork branches near the crown
+  const mainStem = new THREE.CylinderGeometry(0.14, 0.27, 4.4, 7);
+  mainStem.translate(0, 2.2, 0);
+  const b1 = new THREE.CylinderGeometry(0.07, 0.13, 2.2, 5);
+  b1.rotateZ(0.45);
+  b1.translate(-0.45, 4.5, 0.12);
+  const b2 = new THREE.CylinderGeometry(0.07, 0.13, 2.1, 5);
+  b2.rotateZ(-0.42);
+  b2.rotateY(0.9);
+  b2.translate(0.42, 4.45, -0.18);
+  const oakTrunkGeo = mergeTexturedGeometries([mainStem, b1, b2]);
+
+  // Multi-card organic oak crown (5 intersecting tilted foliage planes -> lush 3D volume from all angles)
+  const oakPlanes: THREE.BufferGeometry[] = [];
+  const cardSpecs: Array<[number, number, number, number, number, number, number]> = [
+    // [w, h, x, y, z, rotY, tiltX]
+    [5.4, 4.8, 0, 5.7, 0, 0, 0.08],
+    [5.4, 4.8, 0, 5.7, 0, Math.PI / 3, -0.08],
+    [5.4, 4.8, 0, 5.7, 0, (Math.PI * 2) / 3, 0.06],
+    [4.4, 3.8, 0.65, 4.85, 0.45, 0.5, 0.28],
+    [4.4, 3.8, -0.65, 5.1, -0.45, 2.1, -0.25],
+  ];
+  for (const [w, h, x, y, z, ry, rx] of cardSpecs) {
+    const p = new THREE.PlaneGeometry(w, h);
+    p.rotateX(rx);
+    p.rotateY(ry);
+    p.translate(x, y, z);
+    // Point vertex normals softly upward/outward for warm golden-hour crown shading
+    const nAttr = p.attributes.normal;
+    for (let i = 0; i < nAttr.count; i++) {
+      const py = p.attributes.position.getY(i);
+      const ny = py > 5.5 ? 0.85 : 0.35;
+      const nx = p.attributes.position.getX(i) * 0.2;
+      const nz = p.attributes.position.getZ(i) * 0.2;
+      const inv = 1 / Math.hypot(nx, ny, nz);
+      nAttr.setXYZ(i, nx * inv, ny * inv, nz * inv);
+    }
+    oakPlanes.push(p);
+  }
+  const oakCanopyGeo = mergeTexturedGeometries(oakPlanes);
+
+  // Pine trunk + 3 crossed alpha-tested bough planes
+  const pineTrunkGeo = new THREE.CylinderGeometry(0.11, 0.22, 4.2, 6);
+  pineTrunkGeo.translate(0, 2.1, 0);
+
+  const pinePlanes: THREE.BufferGeometry[] = [];
+  for (let k = 0; k < 3; k++) {
+    const p = new THREE.PlaneGeometry(4.4, 7.2);
+    p.rotateY((k * Math.PI) / 3);
+    p.translate(0, 5.4, 0);
+    const nAttr = p.attributes.normal;
+    for (let i = 0; i < nAttr.count; i++) {
+      nAttr.setXYZ(i, 0, 0.8, 0.6);
+    }
+    pinePlanes.push(p);
+  }
+  const pineCanopyGeo = mergeTexturedGeometries(pinePlanes);
+
+  const barkMat = new THREE.MeshLambertMaterial({ map: createBarkTexture() });
+  const oakLeafMat = new THREE.MeshLambertMaterial({
+    map: createOakLeafClusterTexture(),
+    alphaTest: 0.42,
+    side: THREE.DoubleSide,
+  });
+  const pineLeafMat = new THREE.MeshLambertMaterial({
+    map: createPineBoughTexture(),
+    alphaTest: 0.38,
+    side: THREE.DoubleSide,
+  });
+
+  cachedFoliage = {
+    oakTrunkGeo,
+    oakCanopyGeo,
+    pineTrunkGeo,
+    pineCanopyGeo,
+    barkMat,
+    oakLeafMat,
+    pineLeafMat,
+  };
+  return cachedFoliage;
+}
+
+/**
+ * Procedural Dutch Brabant brick + window facade material (1 tile = 3.2 m wide x 3.0 m floor height)
+ * and clay/slate roof-tile material so BGT buildings read as real houses instead of flat colored boxes.
+ */
+export function createDutchBuildingMaterials(): {
+  wallMat: THREE.MeshStandardMaterial;
+  roofMat: THREE.MeshStandardMaterial;
+} {
+  const size = 256;
+  const rand = mulberry32(5521);
+
+  // 1. Neutral-warm brick + dark glazed window with white Dutch kozijn (frame)
+  // Kept light enough so per-building vertexColors still vary red/brown/cream brick naturally
+  const wc = document.createElement('canvas');
+  wc.width = size;
+  wc.height = size;
+  const wctx = wc.getContext('2d')!;
+  wctx.fillStyle = '#c8c4be'; // mortar
+  wctx.fillRect(0, 0, size, size);
+
+  const rows = 32;
+  const cols = 12;
+  const bh = size / rows;
+  const bw = size / cols;
+  for (let r = 0; r < rows; r++) {
+    const off = (r % 2) * (bw * 0.5);
+    for (let c = -1; c <= cols; c++) {
+      const v = 185 + Math.floor(rand() * 48);
+      wctx.fillStyle = `rgb(${v},${Math.floor(v * 0.96)},${Math.floor(v * 0.92)})`;
+      wctx.fillRect(c * bw + off + 1, r * bh + 1, bw - 2, bh - 1.5);
+    }
+  }
+
+  // Two Dutch residential windows per 3.2 m x 3.0 m tile
+  for (const wx of [34, 150]) {
+    const wy = 56;
+    const ww = 72;
+    const wh = 104;
+    // White wooden window frame (kozijn) + sill
+    wctx.fillStyle = '#eceef0';
+    wctx.fillRect(wx - 6, wy - 6, ww + 12, wh + 12);
+    wctx.fillStyle = '#d0d5dd';
+    wctx.fillRect(wx - 9, wy + wh + 4, ww + 18, 7);
+    // Dark reflective window glass with subtle sky reflection gradient
+    const g = wctx.createLinearGradient(wx, wy, wx, wy + wh);
+    g.addColorStop(0, '#3a5068');
+    g.addColorStop(0.55, '#243242');
+    g.addColorStop(1, '#18222e');
+    wctx.fillStyle = g;
+    wctx.fillRect(wx, wy, ww, wh);
+    // Mullion crossbar
+    wctx.fillStyle = '#e5e7eb';
+    wctx.fillRect(wx + ww * 0.5 - 2, wy, 4, wh);
+    wctx.fillRect(wx, wy + wh * 0.38, ww, 4);
+  }
+
+  const wallTex = new THREE.CanvasTexture(wc);
+  wallTex.wrapS = THREE.RepeatWrapping;
+  wallTex.wrapT = THREE.RepeatWrapping;
+  wallTex.colorSpace = THREE.SRGBColorSpace;
+  wallTex.anisotropy = 4;
+
+  // 2. Dutch clay/concrete roof tiles (dakpannen)
+  const rc = document.createElement('canvas');
+  rc.width = 128;
+  rc.height = 128;
+  const rctx = rc.getContext('2d')!;
+  rctx.fillStyle = '#c4c4c4';
+  rctx.fillRect(0, 0, 128, 128);
+  for (let y = 0; y < 128; y += 16) {
+    for (let x = 0; x < 128; x += 12) {
+      const v = 180 + Math.floor(rand() * 48);
+      rctx.fillStyle = `rgb(${v},${v},${v})`;
+      rctx.fillRect(x + 1, y + 1, 10, 14);
+      rctx.fillStyle = 'rgba(0,0,0,0.22)';
+      rctx.fillRect(x, y + 13, 12, 3);
+    }
+  }
+  const roofTex = new THREE.CanvasTexture(rc);
+  roofTex.wrapS = THREE.RepeatWrapping;
+  roofTex.wrapT = THREE.RepeatWrapping;
+  roofTex.colorSpace = THREE.SRGBColorSpace;
+  roofTex.anisotropy = 4;
+
+  return {
+    wallMat: new THREE.MeshStandardMaterial({
+      map: wallTex,
+      vertexColors: true,
+      roughness: 0.88,
+      metalness: 0.04,
+      side: THREE.DoubleSide,
+    }),
+    roofMat: new THREE.MeshStandardMaterial({
+      map: roofTex,
+      vertexColors: true,
+      roughness: 0.84,
+      metalness: 0.05,
+      side: THREE.DoubleSide,
+    }),
+  };
+}
+
+/** Procedural circular blue Dutch G11 compulsory fietspad sign texture. */
+function createG11SignTexture(): THREE.CanvasTexture {
+  const c = document.createElement('canvas');
+  c.width = 128;
+  c.height = 128;
+  const ctx = c.getContext('2d')!;
+  ctx.clearRect(0, 0, 128, 128);
+  // Blue disc + crisp white rim
+  ctx.fillStyle = '#1d4ed8';
+  ctx.beginPath();
+  ctx.arc(64, 64, 60, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = '#f8fafc';
+  ctx.lineWidth = 6;
+  ctx.stroke();
+
+  // Simple white Dutch bicycle pictogram
+  ctx.strokeStyle = '#ffffff';
+  ctx.lineWidth = 5;
+  ctx.beginPath();
+  ctx.arc(42, 78, 14, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.arc(86, 78, 14, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(42, 78);
+  ctx.lineTo(60, 54);
+  ctx.lineTo(80, 54);
+  ctx.lineTo(86, 78);
+  ctx.moveTo(60, 54);
+  ctx.lineTo(64, 78);
+  ctx.lineTo(42, 78);
+  ctx.moveTo(54, 48);
+  ctx.lineTo(65, 48);
+  ctx.moveTo(78, 46);
+  ctx.lineTo(88, 46);
+  ctx.stroke();
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+/** Procedural alpha-cutout grass / reed tuft texture for road verges and canal banks. */
+function createGrassTuftTexture(): THREE.CanvasTexture {
+  const c = document.createElement('canvas');
+  c.width = 128;
+  c.height = 128;
+  const ctx = c.getContext('2d')!;
+  ctx.clearRect(0, 0, 128, 128);
+  const rand = mulberry32(6619);
+
+  for (let i = 0; i < 42; i++) {
+    const bx = 18 + rand() * 92;
+    const h = 42 + rand() * 76;
+    const lean = (bx - 64) * 0.45 + (rand() - 0.5) * 28;
+    const g = 135 + Math.floor(rand() * 75);
+    const r = Math.floor(g * (0.68 + rand() * 0.18));
+    const b = Math.floor(g * 0.45);
+    ctx.strokeStyle = `rgb(${r},${g},${b})`;
+    ctx.lineWidth = 3 + rand() * 2.5;
+    ctx.beginPath();
+    ctx.moveTo(bx, 126);
+    ctx.quadraticCurveTo(bx + lean * 0.45, 126 - h * 0.55, bx + lean, 126 - h);
+    ctx.stroke();
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+/**
+ * Instanced Dutch roadside micro-props matched to the Panoramax street-level references:
+ * - Low wooden park bollards around Philips de Jongh Wandelpark & Collection Square
+ * - Blue round Dutch G11 fietspad signs at cycleway entries & square approaches
+ * - Instanced grass & canal-reed tufts softening the road-to-terrain & bank seams
+ */
+export function buildMicroProps(
+  route: Route,
+  collectionS: number,
+  warmupEndS: number,
+  endS: number,
+  heightField: RouteHeightField,
+  water: WaterIndex,
+): THREE.Group {
+  const group = new THREE.Group();
+  const sample: RouteSample = { x: 0, z: 0, ele: 0, ground: 0, heading: 0, grade: 0, radius: 10000 };
+  const world = { x: 0, y: 0, z: 0 };
+  const dummy = new THREE.Object3D();
+  const rand = mulberry32(31415);
+
+  // 1. Low wooden park bollards (matching ref_01_collection_square.jpg timber posts along verges)
+  const bollards: Array<{ x: number; y: number; z: number; yaw: number }> = [];
+  for (let s = Math.max(0, collectionS - 60); s <= Math.min(endS, collectionS + 1400); s += 11) {
+    if (isOnDeck(ROUTE_STRUCTURES, s, 3)) continue;
+    // Skip the open center of the 4-way square itself, place along approaches & park edges
+    if (Math.abs(s - collectionS) < 10) continue;
+    sampleRoute(route, s, sample);
+    const hw = smoothRoadHalfWidthAt(ROAD_PROFILE, s);
+    for (const side of [-1, 1]) {
+      if (rand() < 0.35) continue;
+      const lat = side * (hw + 0.55);
+      routeToWorld(sample, lat, world);
+      if (water.isWater(world.x, world.z, 1.5)) continue;
+      bollards.push({
+        x: world.x,
+        y: vergeHeight(sample.ele, sample.ground, lat),
+        z: world.z,
+        yaw: -sample.heading + (rand() - 0.5) * 0.25,
+      });
+    }
+  }
+  if (bollards.length > 0) {
+    const postGeo = new THREE.CylinderGeometry(0.065, 0.075, 0.72, 6);
+    const postMat = new THREE.MeshLambertMaterial({ color: 0x6b5642 });
+    const inst = new THREE.InstancedMesh(postGeo, postMat, bollards.length);
+    inst.castShadow = true;
+    inst.receiveShadow = true;
+    for (let i = 0; i < bollards.length; i++) {
+      const b = bollards[i];
+      dummy.position.set(b.x, b.y + 0.34, b.z);
+      dummy.rotation.set(0, b.yaw, 0);
+      dummy.scale.set(1, 1, 1);
+      dummy.updateMatrix();
+      inst.setMatrixAt(i, dummy.matrix);
+    }
+    inst.instanceMatrix.needsUpdate = true;
+    inst.frustumCulled = false;
+    group.add(inst);
+  }
+
+  // 2. Dutch blue round G11 fietspad signs at the square + fietspad transitions
+  const signPositions: Array<{ s: number; side: -1 | 1 }> = [
+    { s: collectionS + 15, side: -1 },
+    { s: collectionS + 18, side: 1 },
+  ];
+  for (let i = 1; i < ROAD_PROFILE.segments.length; i++) {
+    const prev = ROAD_PROFILE.segments[i - 1];
+    const cur = ROAD_PROFILE.segments[i];
+    if (cur.surface === 'fietspad' && prev.surface !== 'fietspad' && cur.s0 <= endS) {
+      signPositions.push({ s: cur.s0 + 3, side: 1 });
+    }
+  }
+  if (signPositions.length > 0) {
+    const poleGeo = new THREE.CylinderGeometry(0.032, 0.038, 2.35, 6);
+    const poleMat = new THREE.MeshStandardMaterial({ color: 0xcbd5e1, roughness: 0.45, metalness: 0.65 });
+    const discGeo = new THREE.CircleGeometry(0.28, 16);
+    const discMat = new THREE.MeshLambertMaterial({
+      map: createG11SignTexture(),
+      alphaTest: 0.5,
+      side: THREE.DoubleSide,
+    });
+    const poleInst = new THREE.InstancedMesh(poleGeo, poleMat, signPositions.length);
+    const discInst = new THREE.InstancedMesh(discGeo, discMat, signPositions.length);
+    poleInst.castShadow = true;
+
+    for (let i = 0; i < signPositions.length; i++) {
+      const sp = signPositions[i];
+      sampleRoute(route, sp.s, sample);
+      const hw = smoothRoadHalfWidthAt(ROAD_PROFILE, sp.s);
+      const lat = sp.side * (hw + 0.85);
+      routeToWorld(sample, lat, world);
+      const y = isOnDeck(ROUTE_STRUCTURES, sp.s, 0)
+        ? sample.ele
+        : vergeHeight(sample.ele, sample.ground, lat);
+
+      dummy.position.set(world.x, y + 1.175, world.z);
+      dummy.rotation.set(0, -sample.heading, 0);
+      dummy.scale.set(1, 1, 1);
+      dummy.updateMatrix();
+      poleInst.setMatrixAt(i, dummy.matrix);
+
+      // Face approaching cyclists (+Z in rider frame = toward rear/camera)
+      dummy.position.set(world.x, y + 2.2, world.z);
+      dummy.rotation.set(0, -sample.heading, 0);
+      dummy.updateMatrix();
+      discInst.setMatrixAt(i, dummy.matrix);
+    }
+    poleInst.instanceMatrix.needsUpdate = true;
+    discInst.instanceMatrix.needsUpdate = true;
+    poleInst.frustumCulled = false;
+    discInst.frustumCulled = false;
+    group.add(poleInst, discInst);
+  }
+
+  // 3. Instanced verge grass & canal-reed tufts along the warmup section (hides sharp road/bank seams)
+  const tufts: Array<{ x: number; y: number; z: number; scale: number; yaw: number; reed: boolean }> = [];
+  for (let s = Math.max(0, collectionS - 80); s <= Math.min(endS, warmupEndS); s += 6.5) {
+    if (isOnDeck(ROUTE_STRUCTURES, s, 3)) continue;
+    if (Math.abs(s - collectionS) < 12) continue;
+    sampleRoute(route, s, sample);
+    const hw = smoothRoadHalfWidthAt(ROAD_PROFILE, s);
+    for (const side of [-1, 1]) {
+      const lat = side * (hw + 0.35 + rand() * 2.2);
+      routeToWorld(sample, lat, world);
+      if (water.isWater(world.x, world.z, 0.4)) continue;
+      const nearCanal = water.isWater(world.x, world.z, 6.5);
+      const y = heightField.sideSurfaceAt(world.x, world.z, heightField.nearestIndex(world.x, world.z), sample.ground);
+      tufts.push({
+        x: world.x,
+        y,
+        z: world.z,
+        scale: nearCanal ? 0.95 + rand() * 0.7 : 0.45 + rand() * 0.45,
+        yaw: rand() * Math.PI,
+        reed: nearCanal,
+      });
+    }
+  }
+  if (tufts.length > 0) {
+    const p1 = new THREE.PlaneGeometry(0.95, 0.72);
+    p1.translate(0, 0.32, 0);
+    const p2 = new THREE.PlaneGeometry(0.95, 0.72);
+    p2.rotateY(Math.PI / 2);
+    p2.translate(0, 0.32, 0);
+    const tuftGeo = mergeTexturedGeometries([p1, p2]);
+    const tuftMat = new THREE.MeshLambertMaterial({
+      map: createGrassTuftTexture(),
+      alphaTest: 0.35,
+      side: THREE.DoubleSide,
+    });
+    const inst = new THREE.InstancedMesh(tuftGeo, tuftMat, tufts.length);
+    const col = new THREE.Color();
+    for (let i = 0; i < tufts.length; i++) {
+      const t = tufts[i];
+      dummy.position.set(t.x, t.y - 0.03, t.z);
+      dummy.rotation.set(0, t.yaw, 0);
+      dummy.scale.set(t.scale, t.scale * (t.reed ? 1.35 : 0.9), t.scale);
+      dummy.updateMatrix();
+      inst.setMatrixAt(i, dummy.matrix);
+      if (t.reed) col.setHSL(0.2 + rand() * 0.05, 0.32, 0.45 + rand() * 0.12);
+      else col.setHSL(0.26 + rand() * 0.05, 0.36, 0.42 + rand() * 0.14);
+      inst.setColorAt(i, col);
+    }
+    inst.instanceMatrix.needsUpdate = true;
+    if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
+    inst.frustumCulled = false;
+    group.add(inst);
+  }
+
+  return group;
+}

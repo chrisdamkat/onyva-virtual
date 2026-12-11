@@ -141,16 +141,16 @@ function buildKlinkersMaps(
   rCanvas.height = size;
   const rctx = rCanvas.getContext('2d')!;
 
-  // Sand joints background
-  ctx.fillStyle = '#5c554c';
+  // Sand joints background (warm Dutch paving sand)
+  ctx.fillStyle = '#9a9285';
   ctx.fillRect(0, 0, size, size);
   rctx.fillStyle = '#e8e8e8';
   rctx.fillRect(0, 0, size, size);
 
   const heights = new Float32Array(size * size);
-  heights.fill(0.15);
+  heights.fill(0.18);
 
-  // Dutch running-bond waalformaat brick pavers (klinkers)
+  // Dutch running-bond betonklinkers (matching real Philips de Jongh Park square cobblestones)
   const rows = 32;
   const cols = 16;
   const bh = size / rows;
@@ -162,31 +162,31 @@ function buildKlinkersMaps(
     for (let col = -1; col <= cols; col++) {
       const bx = col * bw + offset;
       const by = row * bh;
-      // Warm Brabant klinker palette (slate grey, muted terracotta, weathered brown)
+      // Warm light-grey / weathered beige Dutch betonklinkers
       const pick = rand();
       let r: number;
       let g: number;
       let b: number;
-      if (pick < 0.45) {
-        const v = 104 + Math.floor(rand() * 24);
-        r = v + 12;
-        g = v;
-        b = v - 6;
-      } else if (pick < 0.78) {
-        const v = 96 + Math.floor(rand() * 22);
-        r = v + 26;
-        g = v - 2;
-        b = v - 14;
-      } else {
-        const v = 86 + Math.floor(rand() * 20);
+      if (pick < 0.55) {
+        const v = 152 + Math.floor(rand() * 24);
         r = v + 6;
-        g = v + 3;
-        b = v;
+        g = v + 2;
+        b = v - 6;
+      } else if (pick < 0.85) {
+        const v = 144 + Math.floor(rand() * 22);
+        r = v + 12;
+        g = v + 4;
+        b = v - 8;
+      } else {
+        const v = 132 + Math.floor(rand() * 20);
+        r = v + 4;
+        g = v + 2;
+        b = v - 2;
       }
       ctx.fillStyle = `rgb(${r},${g},${b})`;
       ctx.fillRect(bx + gap * 0.5, by + gap * 0.5, bw - gap, bh - gap);
 
-      const rv = 155 + Math.floor(rand() * 45);
+      const rv = 175 + Math.floor(rand() * 45);
       rctx.fillStyle = `rgb(${rv},${rv},${rv})`;
       rctx.fillRect(bx + gap * 0.5, by + gap * 0.5, bw - gap, bh - gap);
 
@@ -203,23 +203,18 @@ function buildKlinkersMaps(
     }
   }
 
-  // Subtle gutter border strips on edges
-  ctx.fillStyle = 'rgba(55, 52, 48, 0.35)';
-  ctx.fillRect(0, 0, 14, size);
-  ctx.fillRect(size - 14, 0, 14, size);
-
   const map = new THREE.CanvasTexture(canvas);
-  map.wrapS = THREE.ClampToEdgeWrapping;
+  map.wrapS = THREE.RepeatWrapping;
   map.wrapT = THREE.RepeatWrapping;
   map.anisotropy = anisotropy;
   map.colorSpace = THREE.SRGBColorSpace;
 
   const roughness = new THREE.CanvasTexture(rCanvas);
-  roughness.wrapS = THREE.ClampToEdgeWrapping;
+  roughness.wrapS = THREE.RepeatWrapping;
   roughness.wrapT = THREE.RepeatWrapping;
   roughness.anisotropy = anisotropy;
 
-  const normal = heightToNormalTexture(heights, size, 2.2, THREE.ClampToEdgeWrapping, anisotropy);
+  const normal = heightToNormalTexture(heights, size, 1.5, THREE.RepeatWrapping, anisotropy);
   return { map, normal, roughness };
 }
 
@@ -731,6 +726,7 @@ export function buildRealisticRoadAndVerge(
   roadGeo.computeVertexNormals();
   const roadMesh = new THREE.Mesh(roadGeo, palette.materials);
   roadMesh.frustumCulled = false;
+  roadMesh.receiveShadow = true;
 
   const vergeGeo = new THREE.BufferGeometry();
   vergeGeo.setAttribute('position', new THREE.BufferAttribute(vergePos, 3));
@@ -740,6 +736,7 @@ export function buildRealisticRoadAndVerge(
   vergeGeo.computeVertexNormals();
   const vergeMesh = new THREE.Mesh(vergeGeo, groundMaterial);
   vergeMesh.frustumCulled = false;
+  vergeMesh.receiveShadow = true;
 
   container.add(vergeMesh, roadMesh);
 
@@ -756,6 +753,7 @@ export function buildRealisticRoadAndVerge(
     });
     const curbMesh = new THREE.Mesh(curbGeo, curbMat);
     curbMesh.frustumCulled = false;
+    curbMesh.receiveShadow = true;
     container.add(curbMesh);
   }
 
@@ -815,7 +813,7 @@ export function buildTexturedSideRoads(
 
     const bucket = buckets.get(road.kind)!;
     const half = road.width / 2;
-    const lift = road.level > 0 ? 5.5 : 0.02;
+    const lift = road.level > 0 ? 5.5 : -0.04;
     const fallback = route.groundEle[Math.max(0, midIdx)];
     const heightAt = (x: number, z: number): number => {
       const ni = heightField.nearestIndex(x, z);
@@ -864,6 +862,7 @@ export function buildTexturedSideRoads(
     geo.computeVertexNormals();
     const mesh = new THREE.Mesh(geo, palette.sideMaterials[kind]);
     mesh.frustumCulled = false;
+    mesh.receiveShadow = true;
     group.add(mesh);
   }
 
@@ -956,6 +955,7 @@ export function buildRoadFurniture(
     for (const inst of [poleInst, armInst, headInst, glowInst]) {
       inst.instanceMatrix.needsUpdate = true;
       inst.frustumCulled = false;
+      if (inst !== glowInst) inst.castShadow = true;
       group.add(inst);
     }
   }
