@@ -26,6 +26,8 @@ export interface DraftNeighbor {
   s: number;
   lateral: number;
   speed: number;
+  /** Frontal-area / wake scale relative to an average rider (1.0). Typical range 0.80–1.25. */
+  aeroScale?: number;
 }
 
 export const DEFAULT_WIND: WindConfig = {
@@ -76,6 +78,7 @@ export function computeDraftReduction(
   wind: WindConfig,
 ): number {
   const self = riders[selfIndex];
+  const selfScale = self.aeroScale ?? 1.0;
   const aw = computeApparentWind(self.speed, headingRad, wind);
   const vaLong = Math.max(2.0, self.speed + aw.headwind);
   // Wake trails leeward: wind from right (crosswindFromRight > 0) pushes wake to negative lateral (left).
@@ -85,31 +88,39 @@ export function computeDraftReduction(
   for (let j = 0; j < riders.length; j++) {
     if (j === selfIndex) continue;
     const other = riders[j];
+    const otherScale = other.aeroScale ?? 1.0;
     const ds = other.s - self.s;
 
     // Small pressure-wave benefit (~3% max) when another rider sits closely behind our rear wheel
     if (ds < -0.25 && ds > -2.0) {
       const dLatBack = Math.abs(self.lateral - other.lateral);
-      if (dLatBack < 0.85) {
-        const backShelter = 0.03 * Math.exp(-Math.abs(ds + 0.6) / 0.8) * Math.exp(-0.5 * (dLatBack / 0.45) ** 2);
+      if (dLatBack < 0.85 * otherScale) {
+        const backShelter =
+          0.03 *
+          otherScale *
+          Math.exp(-Math.abs(ds + 0.6) / 0.8) *
+          Math.exp(-0.5 * (dLatBack / (0.45 * otherScale)) ** 2);
         totalDraft += (1 - totalDraft) * backShelter;
       }
       continue;
     }
 
-    if (ds <= 0.25 || ds >= 8.5) continue;
+    const maxWakeDist = 8.5 * Math.pow(otherScale, 0.4);
+    if (ds <= 0.25 || ds >= maxWakeDist) continue;
 
     const wakeCenterLat = other.lateral + ds * wakeSlope;
     const dLat = Math.abs(self.lateral - wakeCenterLat);
 
-    // Broad, fuzzy turbulent wake that widens downstream (gives realistic windward-wall coverage)
-    const sigmaLat = 0.52 + 0.11 * ds;
+    // Broad, fuzzy turbulent wake whose width, length, and strength scale with rider size
+    const sigmaLat = (0.52 + 0.11 * ds) * Math.pow(otherScale, 0.7);
     if (dLat > sigmaLat * 3.2) continue;
 
+    const decayLen = 3.4 * Math.pow(otherScale, 0.5);
     const longFactor =
-      ds < 0.8 ? (ds - 0.25) / 0.55 : Math.exp(-(ds - 0.8) / 3.4);
+      ds < 0.8 ? (ds - 0.25) / 0.55 : Math.exp(-(ds - 0.8) / decayLen);
     const latFactor = Math.exp(-0.5 * (dLat / sigmaLat) ** 2);
-    const shelter = 0.36 * longFactor * latFactor;
+    const sizeRatio = Math.max(0.72, Math.min(1.28, Math.pow(otherScale / selfScale, 0.85)));
+    const shelter = 0.36 * sizeRatio * longFactor * latFactor;
 
     totalDraft += (1 - totalDraft) * shelter;
     if (totalDraft >= MAX_DRAFT_REDUCTION) return MAX_DRAFT_REDUCTION;

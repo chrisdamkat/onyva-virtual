@@ -42,6 +42,29 @@ describe('cycling physics & drafting', () => {
     expect(pFront - pWheel).toBeGreaterThan(80);
   });
 
+  it('gives noticeably more draft behind a tall broad rouleur than behind a compact climber', () => {
+    const calm = { speedMs: 0, fromDeg: 0 };
+    const behindBig = computeDraftReduction(
+      1,
+      [
+        { s: 100, lateral: 0, speed: 11.5, aeroScale: 1.22 },
+        { s: 98.3, lateral: 0.25, speed: 11.5, aeroScale: 1.0 },
+      ],
+      0,
+      calm,
+    );
+    const behindSmall = computeDraftReduction(
+      1,
+      [
+        { s: 100, lateral: 0, speed: 11.5, aeroScale: 0.82 },
+        { s: 98.3, lateral: 0.25, speed: 11.5, aeroScale: 1.0 },
+      ],
+      0,
+      calm,
+    );
+    expect(behindBig).toBeGreaterThan(behindSmall + 0.08);
+  });
+
   it('shifts optimal drafting pocket leeward in a crosswind (echelon)', () => {
     // Heading north (0 rad), wind blowing FROM east (90 deg) -> crosswind from right to left
     const wind = { speedMs: 5, fromDeg: 90 };

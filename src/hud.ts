@@ -552,20 +552,22 @@ export class ChaingangHud {
 
       const rx = w / 2 + r.lateral * pxPerMeterLat;
       const ry = playerY - ds * pxPerMeterLong;
-      const wakeLenM = 6.2;
+      const wakeScale = r.aeroScale;
+      const wakeLenM = 6.2 * Math.pow(wakeScale, 0.5);
       const midDistM = wakeLenM * 0.48;
       const cx = rx + midDistM * wakeSlope * pxPerMeterLat;
       const cy = ry + midDistM * pxPerMeterLong;
       const angle = Math.atan2(wakeLenM * pxPerMeterLong, wakeLenM * wakeSlope * pxPerMeterLat);
       const radLong = wakeLenM * 0.56 * pxPerMeterLong;
-      const radLat = 1.15 * pxPerMeterLat;
+      const radLat = 1.15 * Math.pow(wakeScale, 0.7) * pxPerMeterLat;
 
       ctx.save();
       ctx.translate(cx, cy);
       ctx.rotate(angle);
       ctx.scale(1, radLat / radLong);
       const grad = ctx.createRadialGradient(0, 0, 1, 0, 0, radLong);
-      grad.addColorStop(0, 'rgba(56, 189, 248, 0.20)');
+      const alpha0 = Math.min(0.28, 0.20 * wakeScale);
+      grad.addColorStop(0, `rgba(56, 189, 248, ${alpha0.toFixed(2)})`);
       grad.addColorStop(0.55, 'rgba(148, 163, 184, 0.10)');
       grad.addColorStop(1, 'rgba(148, 163, 184, 0)');
       ctx.fillStyle = grad;
@@ -575,7 +577,7 @@ export class ChaingangHud {
       ctx.restore();
     }
 
-    // Draw rider dots on top of the merged wake field
+    // Draw rider dots on top of the merged wake field (colored by kit, sized by build)
     for (const r of sim.riders) {
       const ds = r.s - p.s;
       if (ds < -14 || ds > 22) continue;
@@ -586,17 +588,20 @@ export class ChaingangHud {
       if (r.isPlayer) {
         ctx.fillStyle = '#38bdf8';
         ctx.beginPath();
-        ctx.arc(rx, ry, 5.5, 0, Math.PI * 2);
+        ctx.arc(rx, ry, 5.4, 0, Math.PI * 2);
         ctx.fill();
         ctx.strokeStyle = '#ffffff';
         ctx.lineWidth = 1.8;
         ctx.stroke();
       } else {
-        const cfg = DEFAULT_GROUP_CONFIGS[(r.groupId ?? 1) - 1] ?? DEFAULT_GROUP_CONFIGS[0];
-        ctx.fillStyle = cfg.cssColor;
+        const dotR = 3.2 + (r.aeroScale - 0.8) * 3.8; // ~3.2 px climber .. ~4.9 px tall rouleur
+        ctx.fillStyle = r.kit.jerseyCss;
         ctx.beginPath();
-        ctx.arc(rx, ry, 4.2, 0, Math.PI * 2);
+        ctx.arc(rx, ry, dotR, 0, Math.PI * 2);
         ctx.fill();
+        ctx.strokeStyle = 'rgba(248, 250, 252, 0.45)';
+        ctx.lineWidth = 0.8;
+        ctx.stroke();
       }
     }
 

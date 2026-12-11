@@ -1,4 +1,9 @@
 import {
+  PLAYER_KIT_DEF,
+  PRO_TEAM_KITS,
+  type RiderKit,
+} from './kits.ts';
+import {
   DEFAULT_RIDER_AERO,
   DEFAULT_WIND,
   DRIVETRAIN_EFF,
@@ -22,17 +27,28 @@ export interface GroupConfig {
   cssColor: string;
 }
 
+export type { RiderKit } from './kits.ts';
+
 export interface RiderState {
   id: number;
   name: string;
   isPlayer: boolean;
   groupId: number | null; // null = solo (dropped)
   slotIndex: number; // 0..9 within group for AI paceline rotation
+  /** Rider standing height in metres (1.66–1.94 m). */
+  heightM: number;
+  /** Shoulder/torso breadth multiplier relative to average (0.86–1.18). */
+  buildWidth: number;
+  /** Frontal area & wake multiplier relative to average (0.80–1.24); directly impacts drafting. */
+  aeroScale: number;
+  /** Slight posture variation: 0 = upright hoods, 1 = deep aero tuck. */
+  tuckFactor: number;
+  kit: RiderKit;
   s: number; // route distance, m
   lateral: number; // lateral offset on road, m (positive = right)
   speed: number; // m/s
   powerW: number; // current mechanical power, W
-  draftReduction: number; // 0..0.45
+  draftReduction: number; // 0..0.48
   cadenceRpm: number;
   phase: RidePhase;
   finishedTimeSec: number | null;
@@ -116,6 +132,58 @@ export const DEFAULT_GROUP_CONFIGS: readonly GroupConfig[] = [
   { id: 5, name: 'Group 5', targetKmh: 34, rolloutSec: 480, colorHex: 0x3b82f6, cssColor: '#3b82f6' },
   { id: 6, name: 'Peloton Plaisir', targetKmh: 32, rolloutSec: 600, colorHex: 0xa855f7, cssColor: '#a855f7' },
 ];
+
+const SKIN_TONES = [0xf1c7a5, 0xe6b89c, 0xd9a17c, 0xc68b63, 0xa86f4c, 0x7c4d34] as const;
+
+function hash01(seed: number): number {
+  let x = (seed * 2654435761) >>> 0;
+  x = Math.imul(x ^ (x >>> 15), 2246822519) >>> 0;
+  x = (x ^ (x >>> 13)) >>> 0;
+  return x / 4294967296;
+}
+
+function generateRiderProfile(
+  id: number,
+  groupId: number,
+  slot: number,
+  isPlayer: boolean,
+): Pick<RiderState, 'heightM' | 'buildWidth' | 'aeroScale' | 'tuckFactor' | 'kit'> {
+  if (isPlayer) {
+    return {
+      heightM: 1.79,
+      buildWidth: 1.0,
+      aeroScale: 1.0,
+      tuckFactor: 0.55,
+      kit: { ...PLAYER_KIT_DEF, skinHex: 0xe6b89c },
+    };
+  }
+
+  // Mix distinct archetypes within every 10-rider group (climbers, all-rounders, tall rouleurs)
+  const r1 = hash01(id * 17 + groupId * 31 + slot * 7);
+  const r2 = hash01(id * 29 + slot * 13 + 5);
+  const r3 = hash01(id * 43 + groupId * 11 + 19);
+
+  // Height spans 1.66 m (compact climber) to 1.94 m (tall Dutch rouleur)
+  const heightM = 1.66 + r1 * 0.28;
+  // Correlate shoulder breadth loosely with height + individual build variation
+  const heightNorm = (heightM - 1.79) / 0.14; // roughly -1..+1
+  const buildWidth = Math.max(0.85, Math.min(1.19, 1.0 + heightNorm * 0.10 + (r2 - 0.5) * 0.18));
+  const tuckFactor = 0.25 + r3 * 0.65;
+  // Frontal area & wake scale (~0.82 small climber to ~1.22 tall broad rouleur)
+  const aeroScale = Math.max(
+    0.80,
+    Math.min(1.24, (heightM / 1.79) * (0.45 + 0.55 * buildWidth) * (1.04 - tuckFactor * 0.08)),
+  );
+
+  // Ensure every 10-rider group showcases a varied set of iconic WorldTour kits without clumping
+  const teamDef = PRO_TEAM_KITS[(slot + (groupId - 1) * 4) % PRO_TEAM_KITS.length];
+  const kit: RiderKit = {
+    ...teamDef,
+    skinHex: SKIN_TONES[Math.floor(hash01(id * 79 + 11) * SKIN_TONES.length)],
+  };
+
+  return { heightM, buildWidth, aeroScale, tuckFactor, kit };
+}
 
 const _sample: RouteSample = { x: 0, z: 0, ele: 0, heading: 0, grade: 0, radius: 10000, ground: 0 };
 const CALM_WIND: WindConfig = { speedMs: 0, fromDeg: 0 };
@@ -285,13 +353,16 @@ export function createPelotonSim(
   for (const g of groups) {
     for (let slot = 0; slot < RIDERS_PER_GROUP; slot++) {
       const isPlayer = g.config.id === startGroupId && slot === 2;
+      const id = nextId++;
       const pos = doublePacelineSlot(slot, RIDERS_PER_GROUP, g.fastLaneSign);
+      const profile = generateRiderProfile(id, g.config.id, slot, isPlayer);
       const rider: RiderState = {
-        id: nextId++,
+        id,
         name: isPlayer ? 'You' : `G${g.config.id}-${slot + 1}`,
         isPlayer,
         groupId: g.config.id,
         slotIndex: slot,
+        ...profile,
         s: g.leadS + pos.ds,
         lateral: pos.lateral,
         speed: 0,
