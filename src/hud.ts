@@ -13,7 +13,6 @@ const STRUCTURE_LABEL: Record<StructureType, string> = {
 import {
   DEFAULT_GROUP_CONFIGS,
   NEUTRAL_CADENCE_RPM,
-  ROAD_HALF_WIDTH_M,
   advanceSimTime,
   findApproachingGroup,
   formatEventClock,
@@ -514,44 +513,43 @@ export class ChaingangHud {
     const h = this.radarCanvas.height;
     ctx.clearRect(0, 0, w, h);
 
-    // Road background
-    ctx.fillStyle = '#27303f';
-    ctx.fillRect(18, 0, w - 36, h);
-
-    // Road edges & center dashed line
-    ctx.strokeStyle = 'rgba(226, 232, 240, 0.55)';
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    ctx.moveTo(18, 0);
-    ctx.lineTo(18, h);
-    ctx.moveTo(w - 18, 0);
-    ctx.lineTo(w - 18, h);
-    ctx.stroke();
-
-    ctx.strokeStyle = 'rgba(148, 163, 184, 0.35)';
-    ctx.setLineDash([6, 6]);
-    ctx.beginPath();
-    ctx.moveTo(w / 2, 0);
-    ctx.lineTo(w / 2, h);
-    ctx.stroke();
-    ctx.setLineDash([]);
-
     const p = sim.player;
-    const roadWidthPx = w - 36;
-    const pxPerMeterLat = roadWidthPx / (ROAD_HALF_WIDTH_M * 2);
-    const pxPerMeterLong = 7.2; // ~30 m vertical window
-    const playerY = h * 0.62;
+    const grp = p.groupId !== null ? sim.groups[p.groupId - 1] : null;
+
+    // Always center the radar on the player's rotating pack (or on the player when solo)
+    let centerS = p.s;
+    let centerLat = p.lateral;
+    if (grp) {
+      let sumS = 0;
+      let sumLat = 0;
+      let count = 0;
+      for (const r of sim.riders) {
+        if (r.groupId !== grp.config.id) continue;
+        sumS += r.s;
+        sumLat += r.lateral;
+        count++;
+      }
+      if (count > 0) {
+        centerS = sumS / count;
+        centerLat = sumLat / count;
+      }
+    }
+
+    const pxPerMeterLat = 24;
+    const pxPerMeterLong = 9.2;
+    const cx0 = w / 2;
+    const cy0 = h / 2;
 
     const vaLong = Math.max(2.0, p.speed + headwind);
     const wakeSlope = Math.max(-0.6, Math.min(0.6, -crossFromRight / vaLong));
 
-    // Draw soft feathered wake clouds first so overlapping riders merge naturally
+    // Draw soft feathered draft wake clouds first so overlapping riders merge naturally
     for (const r of sim.riders) {
-      const ds = r.s - p.s;
-      if (ds < -14 || ds > 22 || r.speed <= 2) continue;
+      const ds = r.s - centerS;
+      if (ds < -14 || ds > 14 || r.speed <= 2) continue;
 
-      const rx = w / 2 + r.lateral * pxPerMeterLat;
-      const ry = playerY - ds * pxPerMeterLong;
+      const rx = cx0 + (r.lateral - centerLat) * pxPerMeterLat;
+      const ry = cy0 - ds * pxPerMeterLong;
       const wakeScale = r.aeroScale;
       const wakeLenM = 6.2 * Math.pow(wakeScale, 0.5);
       const midDistM = wakeLenM * 0.48;
@@ -566,9 +564,9 @@ export class ChaingangHud {
       ctx.rotate(angle);
       ctx.scale(1, radLat / radLong);
       const grad = ctx.createRadialGradient(0, 0, 1, 0, 0, radLong);
-      const alpha0 = Math.min(0.28, 0.20 * wakeScale);
+      const alpha0 = Math.min(0.32, 0.23 * wakeScale);
       grad.addColorStop(0, `rgba(56, 189, 248, ${alpha0.toFixed(2)})`);
-      grad.addColorStop(0.55, 'rgba(148, 163, 184, 0.10)');
+      grad.addColorStop(0.55, 'rgba(148, 163, 184, 0.12)');
       grad.addColorStop(1, 'rgba(148, 163, 184, 0)');
       ctx.fillStyle = grad;
       ctx.beginPath();
@@ -579,11 +577,11 @@ export class ChaingangHud {
 
     // Draw rider dots on top of the merged wake field (colored by kit, sized by build)
     for (const r of sim.riders) {
-      const ds = r.s - p.s;
-      if (ds < -14 || ds > 22) continue;
+      const ds = r.s - centerS;
+      if (ds < -14 || ds > 14) continue;
 
-      const rx = w / 2 + r.lateral * pxPerMeterLat;
-      const ry = playerY - ds * pxPerMeterLong;
+      const rx = cx0 + (r.lateral - centerLat) * pxPerMeterLat;
+      const ry = cy0 - ds * pxPerMeterLong;
 
       if (r.isPlayer) {
         ctx.fillStyle = '#38bdf8';
@@ -594,7 +592,7 @@ export class ChaingangHud {
         ctx.lineWidth = 1.8;
         ctx.stroke();
       } else {
-        const dotR = 3.2 + (r.aeroScale - 0.8) * 3.8; // ~3.2 px climber .. ~4.9 px tall rouleur
+        const dotR = 3.4 + (r.aeroScale - 0.8) * 3.8;
         ctx.fillStyle = r.kit.jerseyCss;
         ctx.beginPath();
         ctx.arc(rx, ry, dotR, 0, Math.PI * 2);
@@ -603,20 +601,6 @@ export class ChaingangHud {
         ctx.lineWidth = 0.8;
         ctx.stroke();
       }
-    }
-
-    // Wind vector arrow in top-left corner of radar
-    if (sim.wind.speedMs > 0.2) {
-      const cx = 22;
-      const cy = 22;
-      const angle = Math.atan2(headwind, -crossFromRight); // direction air blows TO on radar
-      const len = Math.min(13, 4 + sim.wind.speedMs * 1.1);
-      ctx.strokeStyle = '#38bdf8';
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.moveTo(cx - Math.cos(angle) * len * 0.5, cy - Math.sin(angle) * len * 0.5);
-      ctx.lineTo(cx + Math.cos(angle) * len * 0.5, cy + Math.sin(angle) * len * 0.5);
-      ctx.stroke();
     }
   }
 
@@ -795,6 +779,56 @@ export class ChaingangHud {
       ctx.arc(this.sample.x * scale + ox, this.sample.z * scale + oz, 4.5, 0, Math.PI * 2);
       ctx.fill();
       ctx.stroke();
+    }
+
+    // Wind direction indicator badge in top-left corner of the map (shows direction air blows TO)
+    if (sim.wind.speedMs > 0.1) {
+      const fromRad = (sim.wind.fromDeg * Math.PI) / 180;
+      const rel = this.minimapMode === 'local' ? fromRad - heading : fromRad;
+      const wx = -Math.sin(rel);
+      const wy = Math.cos(rel);
+      const cx = 23;
+      const cy = 23;
+      const r = 15;
+
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.78)';
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.45)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      // Arrow shaft + crisp arrowhead pointing in blow-to direction
+      const halfLen = 9;
+      const tx = cx + wx * halfLen;
+      const ty = cy + wy * halfLen;
+      const bx = cx - wx * halfLen;
+      const by = cy - wy * halfLen;
+      ctx.strokeStyle = '#38bdf8';
+      ctx.fillStyle = '#38bdf8';
+      ctx.lineWidth = 2;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(bx, by);
+      ctx.lineTo(tx, ty);
+      ctx.stroke();
+
+      const headLen = 5.5;
+      const perpX = -wy;
+      const perpY = wx;
+      ctx.beginPath();
+      ctx.moveTo(tx + wx * 1.5, ty + wy * 1.5);
+      ctx.lineTo(tx - wx * headLen + perpX * 3.5, ty - wy * headLen + perpY * 3.5);
+      ctx.lineTo(tx - wx * headLen - perpX * 3.5, ty - wy * headLen - perpY * 3.5);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.fillStyle = '#cbd5e1';
+      ctx.font = 'bold 9px system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'top';
+      ctx.fillText(`${sim.wind.speedMs.toFixed(1)}`, cx, cy + r + 2);
     }
   }
 
