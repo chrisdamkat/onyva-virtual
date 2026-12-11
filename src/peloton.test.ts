@@ -265,4 +265,22 @@ describe('double paceline & multi-group simulation', () => {
     expect(minClimbKmh).toBeLessThan(27);
     expect(maxDescentPowerW).toBeLessThan(150);
   });
+
+  it('reverses rotation direction on crosswind flip without swapping left/right paceline lanes', () => {
+    for (let u = 0; u < 10; u += 0.5) {
+      const cw = doublePacelineSlot(u, 10, -1, 0, 0);
+      const ccw = doublePacelineSlot(u, 10, 1, 0, 0);
+      // Every rider stays at the exact same (ds, lateral) when rotation reverses
+      expect(ccw.ds).toBeCloseTo(cw.ds, 6);
+      expect(ccw.lateral).toBeCloseTo(cw.lateral, 6);
+      // Velocity along the loop reverses sign
+      expect(ccw.dsPerSlot).toBeCloseTo(-cw.dsPerSlot, 6);
+    }
+    // Left column (u = 1) advances clockwise (-1) and drops back counter-clockwise (+1)
+    expect(doublePacelineSlot(1, 10, -1).isAdvancing).toBe(true);
+    expect(doublePacelineSlot(1, 10, 1).isAdvancing).toBe(false);
+    // Right column (u = 6) drops back clockwise (-1) and advances counter-clockwise (+1)
+    expect(doublePacelineSlot(6, 10, -1).isAdvancing).toBe(false);
+    expect(doublePacelineSlot(6, 10, 1).isAdvancing).toBe(true);
+  });
 });
