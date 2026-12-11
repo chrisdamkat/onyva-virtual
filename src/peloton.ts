@@ -210,28 +210,27 @@ export function echelonLateralForOffset(
   echelonStrength: number,
 ): number {
   const d = Math.max(0, dsBehind);
-  const classicFast = fastLaneSign * PACELINE_LANE_OFFSET_M;
-  const classicSlow = -fastLaneSign * PACELINE_LANE_OFFSET_M;
-
-  // Gentle diagonal cant (~0.08 m leeward per metre back, ~0.7 m total across the pack)
+  // Gentle diagonal cant (~0.08 m leeward per metre back) + smooth windward bias, continuous across wind flips
   const gentleSlope = Math.max(-0.09, Math.min(0.09, wakeSlope * 0.28));
-  const rowGap = 1.15; // tight shoulder-to-shoulder spacing between windward wall and leeward row
-  const windwardTip = -fastLaneSign * 0.85;
+  const rowGap = 1.15;
+  const centerShift = Math.max(-0.32, Math.min(0.32, -wakeSlope * 0.9)) * echelonStrength;
 
-  const echelonSlow = clampRoadLat(windwardTip + d * gentleSlope); // windward receding wall
-  const echelonFast = clampRoadLat(echelonSlow + fastLaneSign * rowGap); // leeward sheltered advancing row
+  const echelonLeft = clampRoadLat(centerShift - rowGap * 0.5 + d * gentleSlope);
+  const echelonRight = clampRoadLat(centerShift + rowGap * 0.5 + d * gentleSlope);
 
-  const slowLat = classicSlow + (echelonSlow - classicSlow) * echelonStrength;
-  const fastLat = classicFast + (echelonFast - classicFast) * echelonStrength;
-  return column === 'fast' ? fastLat : slowLat;
+  const leftLat = -PACELINE_LANE_OFFSET_M + (echelonLeft - -PACELINE_LANE_OFFSET_M) * echelonStrength;
+  const rightLat = PACELINE_LANE_OFFSET_M + (echelonRight - PACELINE_LANE_OFFSET_M) * echelonStrength;
+  const wantLeft = column === 'fast' ? fastLaneSign < 0 : fastLaneSign > 0;
+  return wantLeft ? leftLat : rightLat;
 }
 
 /**
  * Compute double-paceline / echelon slot offset (ds relative to group lead, lateral position)
  * for a continuous phase `u` in [0, count).
  *
- * Uses a C1-smooth stadium loop: riders pull ahead (~1 m) to clear the front wheel before
- * peeling across, and drop behind (~1 m) to clear the rear wheel before swinging over at the tail.
+ * The stadium loop geometry is fixed in world left/right lanes (u in [0, span) = left column,
+ * u in [half, half + span) = right column). When crosswind flips `fastLaneSign`, riders stay in
+ * their own left/right lane and only the rotation direction reverses (clockwise <-> counter-clockwise).
  */
 export function doublePacelineSlot(
   u: number,
@@ -249,52 +248,57 @@ export function doublePacelineSlot(
   const vStraight = packLength / span;
   // Exact C1 velocity match at both ends of the semicircular turnarounds
   const arcExt = (vStraight * trans) / Math.PI;
+  // +1 = clockwise (left advances, right drops); -1 = counter-clockwise (right advances, left drops)
+  const rotDir = -fastLaneSign;
+
+  const leftLatAt = (d: number) => echelonLateralForOffset(d, 'fast', -1, wakeSlope, echelonStrength);
+  const rightLatAt = (d: number) => echelonLateralForOffset(d, 'slow', -1, wakeSlope, echelonStrength);
 
   if (wrapped < span) {
-    // Advancing (leeward / sheltered) column: tail -> front
+    // Left column (ds increases with +u)
     const dsBehind = packLength - vStraight * wrapped;
     return {
       ds: -dsBehind,
-      lateral: echelonLateralForOffset(dsBehind, 'fast', fastLaneSign, wakeSlope, echelonStrength),
-      isAdvancing: true,
-      dsPerSlot: vStraight,
+      lateral: leftLatAt(dsBehind),
+      isAdvancing: rotDir > 0,
+      dsPerSlot: rotDir * vStraight,
     };
   }
   if (wrapped < half) {
-    // Front turnaround: pull ahead to clear the front wheel, then peel across fast -> slow
+    // Front turnaround between left and right columns
     const t = (wrapped - span) / trans;
     const smooth = 0.5 - 0.5 * Math.cos(Math.PI * t);
     const ds = arcExt * Math.sin(Math.PI * t);
-    const fastLat = echelonLateralForOffset(0, 'fast', fastLaneSign, wakeSlope, echelonStrength);
-    const slowLat = echelonLateralForOffset(0, 'slow', fastLaneSign, wakeSlope, echelonStrength);
+    const leftLat = leftLatAt(0);
+    const rightLat = rightLatAt(0);
     return {
       ds,
-      lateral: fastLat + (slowLat - fastLat) * smooth,
-      isAdvancing: t < 0.5,
-      dsPerSlot: vStraight * Math.cos(Math.PI * t),
+      lateral: leftLat + (rightLat - leftLat) * smooth,
+      isAdvancing: rotDir > 0 ? t < 0.5 : t > 0.5,
+      dsPerSlot: rotDir * vStraight * Math.cos(Math.PI * t),
     };
   }
   if (wrapped < half + span) {
-    // Dropping (windward / coverage) column: front -> tail
+    // Right column (ds decreases with +u)
     const dsBehind = vStraight * (wrapped - half);
     return {
       ds: -dsBehind,
-      lateral: echelonLateralForOffset(dsBehind, 'slow', fastLaneSign, wakeSlope, echelonStrength),
-      isAdvancing: false,
-      dsPerSlot: -vStraight,
+      lateral: rightLatAt(dsBehind),
+      isAdvancing: rotDir < 0,
+      dsPerSlot: -rotDir * vStraight,
     };
   }
-  // Tail turnaround: drop behind to clear the rear wheel, then swing across slow -> fast
+  // Tail turnaround between right and left columns
   const t = (wrapped - (half + span)) / trans;
   const smooth = 0.5 - 0.5 * Math.cos(Math.PI * t);
   const ds = -packLength - arcExt * Math.sin(Math.PI * t);
-  const slowLat = echelonLateralForOffset(packLength, 'slow', fastLaneSign, wakeSlope, echelonStrength);
-  const fastLat = echelonLateralForOffset(packLength, 'fast', fastLaneSign, wakeSlope, echelonStrength);
+  const rightLat = rightLatAt(packLength);
+  const leftLat = leftLatAt(packLength);
   return {
     ds,
-    lateral: slowLat + (fastLat - slowLat) * smooth,
-    isAdvancing: t > 0.5,
-    dsPerSlot: -vStraight * Math.cos(Math.PI * t),
+    lateral: rightLat + (leftLat - rightLat) * smooth,
+    isAdvancing: rotDir > 0 ? t > 0.5 : t < 0.5,
+    dsPerSlot: -rotDir * vStraight * Math.cos(Math.PI * t),
   };
 }
 
@@ -608,7 +612,8 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
           ? WARMUP_ROTATION_SLOTS_PER_SEC
           : 0;
     const rotRate = baseRotRate * speedScale;
-    g.rotationPhase = (g.rotationPhase + rotRate * dt) % g.slotCount;
+    const rotDir = -g.fastLaneSign; // +1 = clockwise (left advances), -1 = counter-clockwise (right advances)
+    g.rotationPhase = (((g.rotationPhase + rotDir * rotRate * dt) % g.slotCount) + g.slotCount) % g.slotCount;
   }
 
   // 2. Compute 2D wake drafting for all riders
