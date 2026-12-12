@@ -1,4 +1,11 @@
 import * as THREE from 'three';
+import {
+  MOVABLE_BRIDGE_BANNER,
+  UNDERPASS_BANNERS,
+  computeViaductBannerPlacement,
+  createOnyvaBannerGroup,
+  type OnyvaBannerCopy,
+} from './onyvaBanners.ts';
 import { ROAD_HALF_WIDTH_M } from './peloton.ts';
 import { routeToWorld, sampleRoute, type Route, type RouteSample } from './route.ts';
 import {
@@ -296,12 +303,18 @@ export function buildStructureMeshes(
   const railIdx: number[] = [];
   const posts: Array<{ x: number; y: number; z: number; rot: number; white: boolean }> = [];
   const halfW = ROAD_HALF_WIDTH_M + 0.55;
+  let underpassIdx = 0;
 
   for (const st of structures) {
-    if (st.s1 < startS || st.s0 > endS) continue;
+    if (st.s1 < startS || st.s0 > endS) {
+      if (st.type === 'underpass') underpassIdx++;
+      continue;
+    }
 
     if (st.type === 'underpass') {
-      group.add(buildViaduct(route, st, concrete, darkConcrete, sample));
+      const copy = UNDERPASS_BANNERS[underpassIdx % UNDERPASS_BANNERS.length];
+      group.add(buildViaduct(route, st, concrete, darkConcrete, sample, copy, underpassIdx + 1));
+      underpassIdx++;
       continue;
     }
 
@@ -352,7 +365,8 @@ export function buildStructureMeshes(
 
     // Lift towers make the movable Wilhelminakanaal bridge recognisable from afar
     if (st.type === 'movable') {
-      for (const s of [st.s0 + 1.5, st.s1 - 1.5]) {
+      const towerPositions = [st.s0 + 1.5, st.s1 - 1.5];
+      towerPositions.forEach((s, idx) => {
         sampleRoute(route, s, sample);
         const towerH = 11;
         for (const side of [-1, 1]) {
@@ -369,7 +383,21 @@ export function buildStructureMeshes(
         beam.position.set(sample.x, sample.ele + towerH - 0.4, sample.z);
         beam.rotation.y = -sample.heading;
         group.add(beam);
-      }
+
+        // Hang an Onyva cloth banner from the entry lift-tower crossbeam facing approaching riders
+        if (idx === 0) {
+          const bannerH = 2.1;
+          const banner = createOnyvaBannerGroup(MOVABLE_BRIDGE_BANNER, 5.4, bannerH, 99);
+          const frontOffset = 0.46;
+          banner.position.set(
+            sample.x - Math.sin(sample.heading) * frontOffset,
+            sample.ele + towerH - 0.82 - bannerH / 2,
+            sample.z + Math.cos(sample.heading) * frontOffset,
+          );
+          banner.rotation.y = -sample.heading;
+          group.add(banner);
+        }
+      });
     }
   }
 
@@ -407,13 +435,15 @@ export function buildStructureMeshes(
   return group;
 }
 
-/** Concrete motorway viaduct deck over an underpass, with parapets and side walls along the route. */
+/** Concrete motorway viaduct deck over an underpass, with parapets, side walls and an Onyva cloth banner. */
 function buildViaduct(
   route: Route,
   st: RouteStructure,
   concrete: THREE.Material,
   darkConcrete: THREE.Material,
   sample: RouteSample,
+  bannerCopy?: OnyvaBannerCopy,
+  bannerSeed = 1,
 ): THREE.Group {
   const g = new THREE.Group();
   const mid = (st.s0 + st.s1) / 2;
@@ -460,6 +490,14 @@ function buildViaduct(
     wall.position.set(sample.x + latX, roadLow - 0.4 + wallH / 2, sample.z + latZ);
     wall.rotation.y = -sample.heading;
     g.add(wall);
+  }
+
+  if (bannerCopy) {
+    const place = computeViaductBannerPlacement(route, st, deckLen);
+    const banner = createOnyvaBannerGroup(bannerCopy, place.width, place.height, bannerSeed);
+    banner.position.set(place.x, place.y, place.z);
+    banner.rotation.y = place.rotY;
+    g.add(banner);
   }
   return g;
 }
