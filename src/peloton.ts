@@ -47,6 +47,10 @@ export interface RiderState {
   kit: RiderKit;
   s: number; // route distance, m
   lateral: number; // lateral offset on road, m (positive = right)
+  /** Previous physics-step route distance for sub-frame render interpolation. */
+  prevS: number;
+  /** Previous physics-step lateral offset for sub-frame render interpolation. */
+  prevLateral: number;
   speed: number; // m/s
   powerW: number; // current mechanical power, W
   draftReduction: number; // 0..0.48
@@ -370,6 +374,8 @@ export function createPelotonSim(
         ...profile,
         s: g.leadS + pos.ds,
         lateral: pos.lateral,
+        prevS: g.leadS + pos.ds,
+        prevLateral: pos.lateral,
         speed: 0,
         powerW: 0,
         draftReduction: 0,
@@ -430,6 +436,8 @@ export function selectStartGroup(sim: PelotonSim, groupId: number): void {
     const oldPos = doublePacelineSlot(oldSlot, RIDERS_PER_GROUP, oldG.fastLaneSign);
     swapRider.s = oldG.leadS + oldPos.ds;
     swapRider.lateral = oldPos.lateral;
+    swapRider.prevS = swapRider.s;
+    swapRider.prevLateral = swapRider.lateral;
   }
 
   sim.playerStartGroupId = groupId;
@@ -438,6 +446,8 @@ export function selectStartGroup(sim: PelotonSim, groupId: number): void {
   const pos = doublePacelineSlot(2, RIDERS_PER_GROUP, targetGroup.fastLaneSign);
   sim.player.s = targetGroup.leadS + pos.ds;
   sim.player.lateral = pos.lateral;
+  sim.player.prevS = sim.player.s;
+  sim.player.prevLateral = sim.player.lateral;
   sim.notice = {
     text: `Moved to ${targetGroup.config.name} (${targetGroup.config.targetKmh} km/h)`,
     timeSec: sim.simTimeSec,
@@ -460,6 +470,13 @@ function phaseForDistance(s: number, wp: RouteWaypoints, launched: boolean): Rid
 /** Advance simulation by dt seconds (fixed timestep, e.g. 1/60 s). */
 export function stepPelotonSim(sim: PelotonSim, dt: number): void {
   sim.simTimeSec += dt;
+
+  // Snapshot previous positions for smooth sub-frame render interpolation
+  for (let i = 0; i < sim.riders.length; i++) {
+    const r = sim.riders[i];
+    r.prevS = r.s;
+    r.prevLateral = r.lateral;
+  }
 
   // 1. Update each group's virtual paceline leader & rotation
   for (const g of sim.groups) {
@@ -966,6 +983,10 @@ export function advanceSimTime(sim: PelotonSim, seconds: number): void {
   for (let i = 0; i < steps; i++) {
     stepPelotonSim(sim, actualDt);
   }
+  for (const r of sim.riders) {
+    r.prevS = r.s;
+    r.prevLateral = r.lateral;
+  }
 }
 
 /** Skip directly to the player's starting group rollout time. */
@@ -1016,6 +1037,8 @@ export function skipToMainSegment(sim: PelotonSim): void {
       );
       r.s = grp.leadS + slot.ds;
       r.lateral = slot.lateral;
+      r.prevS = r.s;
+      r.prevLateral = r.lateral;
       r.speed = grp.speed;
       r.phase = grp.phase;
     }

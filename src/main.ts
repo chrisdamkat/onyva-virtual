@@ -226,7 +226,8 @@ function boot(): void {
     // Record 1 Hz GPS + power + cadence activity telemetry
     recorder.record(sim);
 
-    scene.render(sim, rawDt);
+    const renderAlpha = Math.max(0, Math.min(1, accumulator / FIXED_DT));
+    scene.render(sim, rawDt, renderAlpha);
 
     hudTimer += rawDt;
     if (hudTimer >= 0.05) {

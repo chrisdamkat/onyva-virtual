@@ -771,9 +771,16 @@ export class ChaingangScene {
   private readonly sample: RouteSample = { x: 0, z: 0, ele: 0, heading: 0, grade: 0, radius: 10000, ground: 0 };
   private readonly sampleAhead: RouteSample = { x: 0, z: 0, ele: 0, heading: 0, grade: 0, radius: 10000, ground: 0 };
   private readonly worldPos = { x: 0, y: 0, z: 0 };
-  private readonly camPos = new THREE.Vector3();
-  private readonly camLook = new THREE.Vector3();
+  private readonly zeroMatrix = new THREE.Matrix4().makeScale(0, 0, 0);
+  private camHeading = 0;
+  private camLateral = 0;
+  private camBack = 5.6;
+  private camRight = 0;
+  private camHeight = 2.35;
+  private camLookDist = 14;
+  private camLookHeight = 1.25;
   private camInitialized = false;
+  private lastCamMode: CameraMode = 'chase';
 
   public cameraMode: CameraMode = 'chase';
 
@@ -1036,7 +1043,7 @@ export class ChaingangScene {
     inst.setMatrixAt(index, this.composedMatrix);
   }
 
-  public render(sim: PelotonSim, dt: number): void {
+  public render(sim: PelotonSim, dt: number, renderAlpha = 1): void {
     const color = new THREE.Color();
     const riders = sim.riders;
 
@@ -1046,9 +1053,39 @@ export class ChaingangScene {
 
     for (let i = 0; i < riders.length; i++) {
       const r = riders[i];
-      sampleRoute(this.route, r.s, this.sample);
-      sampleRoute(this.route, r.s + 12, this.sampleAhead);
-      routeToWorld(this.sample, r.lateral, this.worldPos);
+      // Sub-frame interpolation between previous and current fixed physics step removes 60 Hz judder
+      const renderS = r.prevS + (r.s - r.prevS) * renderAlpha;
+      const renderLat = r.prevLateral + (r.lateral - r.prevLateral) * renderAlpha;
+
+      // Hide the player's own avatar in first-person cockpit mode so it never obstructs the view
+      if (r.isPlayer && this.cameraMode === 'cockpit') {
+        this.frameInst.setMatrixAt(i, this.zeroMatrix);
+        this.wheelInst.setMatrixAt(i * 2, this.zeroMatrix);
+        this.wheelInst.setMatrixAt(i * 2 + 1, this.zeroMatrix);
+        this.shortsInst.setMatrixAt(i, this.zeroMatrix);
+        this.sleeveInst.setMatrixAt(i * 2, this.zeroMatrix);
+        this.sleeveInst.setMatrixAt(i * 2 + 1, this.zeroMatrix);
+        this.armInst.setMatrixAt(i * 2, this.zeroMatrix);
+        this.armInst.setMatrixAt(i * 2 + 1, this.zeroMatrix);
+        this.headInst.setMatrixAt(i, this.zeroMatrix);
+        this.visorInst.setMatrixAt(i, this.zeroMatrix);
+        this.helmetInst.setMatrixAt(i, this.zeroMatrix);
+        this.thighInst.setMatrixAt(i * 2, this.zeroMatrix);
+        this.thighInst.setMatrixAt(i * 2 + 1, this.zeroMatrix);
+        this.calfInst.setMatrixAt(i * 2, this.zeroMatrix);
+        this.calfInst.setMatrixAt(i * 2 + 1, this.zeroMatrix);
+        this.sockInst.setMatrixAt(i * 2, this.zeroMatrix);
+        this.sockInst.setMatrixAt(i * 2 + 1, this.zeroMatrix);
+        this.shoeInst.setMatrixAt(i * 2, this.zeroMatrix);
+        this.shoeInst.setMatrixAt(i * 2 + 1, this.zeroMatrix);
+        this.shadowInst.setMatrixAt(i, this.zeroMatrix);
+        this.playerRing.visible = false;
+        continue;
+      }
+
+      sampleRoute(this.route, renderS, this.sample);
+      sampleRoute(this.route, renderS + 12, this.sampleAhead);
+      routeToWorld(this.sample, renderLat, this.worldPos);
 
       const yaw = -this.sample.heading;
       const x = this.worldPos.x;
@@ -1267,10 +1304,12 @@ export class ChaingangScene {
       if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
     }
 
-    // Update camera & terrain tile around player
+    // Update camera & terrain tile around player's exact sub-frame interpolated position
     const p = sim.player;
-    sampleRoute(this.route, p.s, this.sample);
-    routeToWorld(this.sample, p.lateral, this.worldPos);
+    const pRenderS = p.prevS + (p.s - p.prevS) * renderAlpha;
+    const pRenderLat = p.prevLateral + (p.lateral - p.prevLateral) * renderAlpha;
+    sampleRoute(this.route, pRenderS, this.sample);
+    routeToWorld(this.sample, pRenderLat, this.worldPos);
 
     this.terrain.update(this.worldPos.x, this.worldPos.z, this.worldPos.y);
     this.aerialTerrain.update(this.worldPos.x, this.worldPos.z, this.worldPos.y);
@@ -1282,65 +1321,87 @@ export class ChaingangScene {
     this.sun.position.set(sx + this.sunOffset.x, this.worldPos.y + this.sunOffset.y, sz + this.sunOffset.z);
     this.sun.target.updateMatrixWorld();
 
+    // Target camera rig offsets in the player's heading frame (zero longitudinal trailing lag!)
+    let targetBack = 5.6;
+    let targetRight = 0;
+    let targetHeight = 2.35;
+    let targetLookDist = 14;
+    let targetLookHeight = 1.25;
+
+    if (this.cameraMode === 'cockpit') {
+      targetBack = -0.45; // ahead of bottom bracket, at rider eye position
+      targetRight = 0;
+      targetHeight = 1.48;
+      targetLookDist = 24;
+      targetLookHeight = 1.32;
+    } else if (this.cameraMode === 'echelon') {
+      targetBack = 6.5;
+      targetRight = 5.2;
+      targetHeight = 3.8;
+      targetLookDist = 6.0;
+      targetLookHeight = 1.2;
+    }
+
+    const modeChanged = this.cameraMode !== this.lastCamMode;
+    const snapRig = !this.camInitialized || (modeChanged && (this.cameraMode === 'cockpit' || this.lastCamMode === 'cockpit'));
+    this.lastCamMode = this.cameraMode;
+
+    if (!this.camInitialized) {
+      this.camHeading = this.sample.heading;
+      this.camLateral = pRenderLat;
+      this.camInitialized = true;
+    } else {
+      // Frame-rate independent exponential damping for heading & lateral sway
+      const headAlpha = 1 - Math.exp(-(this.cameraMode === 'cockpit' ? 12 : 6.5) * dt);
+      const dH = Math.atan2(
+        Math.sin(this.sample.heading - this.camHeading),
+        Math.cos(this.sample.heading - this.camHeading),
+      );
+      this.camHeading += dH * headAlpha;
+
+      const latAlpha = 1 - Math.exp(-(this.cameraMode === 'cockpit' ? 18 : 5.5) * dt);
+      this.camLateral += (pRenderLat - this.camLateral) * latAlpha;
+    }
+
+    if (snapRig) {
+      this.camBack = targetBack;
+      this.camRight = targetRight;
+      this.camHeight = targetHeight;
+      this.camLookDist = targetLookDist;
+      this.camLookHeight = targetLookHeight;
+    } else {
+      const rigAlpha = 1 - Math.exp(-9.0 * dt);
+      this.camBack += (targetBack - this.camBack) * rigAlpha;
+      this.camRight += (targetRight - this.camRight) * rigAlpha;
+      this.camHeight += (targetHeight - this.camHeight) * rigAlpha;
+      this.camLookDist += (targetLookDist - this.camLookDist) * rigAlpha;
+      this.camLookHeight += (targetLookHeight - this.camLookHeight) * rigAlpha;
+    }
+
+    // Anchor longitudinally to the exact interpolated road point (eliminates v/k trailing lag & dt jitter)
+    const anchorX = this.sample.x + Math.cos(this.sample.heading) * this.camLateral;
+    const anchorY = this.sample.ele;
+    const anchorZ = this.sample.z + Math.sin(this.sample.heading) * this.camLateral;
+
+    const fx = Math.sin(this.camHeading);
+    const fz = -Math.cos(this.camHeading);
+    const rx = Math.cos(this.camHeading);
+    const rz = Math.sin(this.camHeading);
+
+    this.camera.position.set(
+      anchorX - fx * this.camBack + rx * this.camRight,
+      anchorY + this.camHeight,
+      anchorZ - fz * this.camBack + rz * this.camRight,
+    );
+    this.camera.lookAt(
+      anchorX + fx * this.camLookDist,
+      anchorY + this.camLookHeight,
+      anchorZ + fz * this.camLookDist,
+    );
+
     this.skyElapsed += dt;
     this.skyDome.update(this.camera.position, this.skyElapsed);
 
-    const fx = Math.sin(this.sample.heading);
-    const fz = -Math.cos(this.sample.heading);
-    const rx = Math.cos(this.sample.heading);
-    const rz = Math.sin(this.sample.heading);
-
-    const targetPos = new THREE.Vector3();
-    const targetLook = new THREE.Vector3();
-
-    if (this.cameraMode === 'cockpit') {
-      targetPos.set(
-        this.worldPos.x + fx * 0.45,
-        this.worldPos.y + 1.48,
-        this.worldPos.z + fz * 0.45,
-      );
-      targetLook.set(
-        this.worldPos.x + fx * 22,
-        this.worldPos.y + 1.32,
-        this.worldPos.z + fz * 22,
-      );
-    } else if (this.cameraMode === 'echelon') {
-      targetPos.set(
-        this.worldPos.x - fx * 6.5 + rx * 5.2,
-        this.worldPos.y + 3.8,
-        this.worldPos.z - fz * 6.5 + rz * 5.2,
-      );
-      targetLook.set(
-        this.worldPos.x + fx * 6.0,
-        this.worldPos.y + 1.2,
-        this.worldPos.z + fz * 6.0,
-      );
-    } else {
-      // 'chase'
-      targetPos.set(
-        this.worldPos.x - fx * 5.6,
-        this.worldPos.y + 2.35,
-        this.worldPos.z - fz * 5.6,
-      );
-      targetLook.set(
-        this.worldPos.x + fx * 14,
-        this.worldPos.y + 1.25,
-        this.worldPos.z + fz * 14,
-      );
-    }
-
-    if (!this.camInitialized) {
-      this.camPos.copy(targetPos);
-      this.camLook.copy(targetLook);
-      this.camInitialized = true;
-    } else {
-      const alpha = Math.min(1, dt * 8.5);
-      this.camPos.lerp(targetPos, alpha);
-      this.camLook.lerp(targetLook, alpha);
-    }
-
-    this.camera.position.copy(this.camPos);
-    this.camera.lookAt(this.camLook);
     this.renderer.render(this.scene, this.camera);
   }
 }
