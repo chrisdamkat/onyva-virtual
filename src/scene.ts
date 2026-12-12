@@ -7,6 +7,7 @@ import {
   createB1PrioritySignTexture,
   createDuikerbordTexture,
   createDutchBuildingMaterials,
+  createGrassTuftTexture,
   createHorizonTreeline,
   createSkyDome,
   getFoliageResources,
@@ -708,6 +709,74 @@ function buildBrabantScenery(
     inst.setColorAt(i, color);
   });
 
+  // Route-wide chunked roadside grass & Brabant yellow-wildflower verge tufts (softens road-to-terrain edges)
+  const vergeTufts: Array<{ s: number; x: number; y: number; z: number; scale: number; yaw: number; tint: number }> = [];
+  for (let s = Math.max(startS, WARMUP_BGT_MAX_S); s <= endS; s += 14) {
+    if (isOnDeck(ROUTE_STRUCTURES, s, 4)) continue;
+    if (roadSegmentAt(ROAD_PROFILE, s).curbs) continue;
+    sampleRoute(route, s, sample);
+    const halfW = smoothRoadHalfWidthAt(ROAD_PROFILE, s);
+    for (const side of [-1, 1]) {
+      if (rand() < 0.25) continue;
+      const lat = side * (halfW + 0.45 + rand() * 1.4);
+      routeToWorld(sample, lat, world);
+      if (water.isWater(world.x, world.z, 0.5) || network.isNearRoad(world.x, world.z, 0.4)) continue;
+      vergeTufts.push({
+        s,
+        x: world.x,
+        y: vergeHeight(sample.ele, sample.ground, Math.abs(lat)),
+        z: world.z,
+        scale: 0.65 + rand() * 0.6,
+        yaw: rand() * Math.PI,
+        tint: rand(),
+      });
+    }
+  }
+  if (vergeTufts.length > 0) {
+    const t1 = new THREE.PlaneGeometry(1.05, 0.72);
+    t1.translate(0, 0.32, 0);
+    const t2 = new THREE.PlaneGeometry(1.05, 0.72);
+    t2.rotateY(Math.PI / 2);
+    t2.translate(0, 0.32, 0);
+    // Merge the 2 crossed planes preserving UVs & normals
+    const p1 = t1.toNonIndexed();
+    const p2 = t2.toNonIndexed();
+    const count1 = p1.attributes.position.count;
+    const count2 = p2.attributes.position.count;
+    const mergedPos = new Float32Array((count1 + count2) * 3);
+    const mergedNorm = new Float32Array((count1 + count2) * 3);
+    const mergedUv = new Float32Array((count1 + count2) * 2);
+    mergedPos.set(p1.attributes.position.array as Float32Array, 0);
+    mergedPos.set(p2.attributes.position.array as Float32Array, count1 * 3);
+    mergedNorm.set(p1.attributes.normal.array as Float32Array, 0);
+    mergedNorm.set(p2.attributes.normal.array as Float32Array, count1 * 3);
+    mergedUv.set(p1.attributes.uv.array as Float32Array, 0);
+    mergedUv.set(p2.attributes.uv.array as Float32Array, count1 * 2);
+    const tuftGeo = new THREE.BufferGeometry();
+    tuftGeo.setAttribute('position', new THREE.BufferAttribute(mergedPos, 3));
+    tuftGeo.setAttribute('normal', new THREE.BufferAttribute(mergedNorm, 3));
+    tuftGeo.setAttribute('uv', new THREE.BufferAttribute(mergedUv, 2));
+    t1.dispose();
+    t2.dispose();
+    p1.dispose();
+    p2.dispose();
+
+    const tuftMat = new THREE.MeshLambertMaterial({
+      map: createGrassTuftTexture(true),
+      alphaTest: 0.35,
+      side: THREE.DoubleSide,
+    });
+    addChunkedInstanced(group, vergeTufts, tuftGeo, tuftMat, 4, false, (t, i, inst, d) => {
+      d.position.set(t.x, t.y - 0.03, t.z);
+      d.rotation.set(0, t.yaw, 0);
+      d.scale.set(t.scale, t.scale, t.scale);
+      d.updateMatrix();
+      inst.setMatrixAt(i, d.matrix);
+      color.setHSL(0.24 + t.tint * 0.06, 0.36, 0.44 + t.tint * 0.14);
+      inst.setColorAt(i, color);
+    });
+  }
+
   // 2. Chunked Dutch roadside reflector posts, red/white culvert markers (duikerborden), pasture posts & airport fence
   const posts: Array<{ s: number; x: number; y: number; z: number; h: number }> = [];
   const duikers: Array<{ s: number; x: number; y: number; z: number; h: number; side: -1 | 1 }> = [];
@@ -847,22 +916,29 @@ function buildBrabantScenery(
   if (houses.length > 0) {
     const bldgMats = createDutchBuildingMaterials();
     const wallMat = new THREE.MeshLambertMaterial({ color: 0xb67a64, map: bldgMats.wallMat.map });
-    const roofMat = new THREE.MeshLambertMaterial({ color: 0x8a4332, map: bldgMats.roofMat.map });
-    const wallGeo = new THREE.BoxGeometry(10, 4.2, 6.5);
-    const roofGeo = new THREE.ConeGeometry(7.2, 3.2, 4);
-    roofGeo.rotateY(Math.PI / 4);
+    const roofMat = new THREE.MeshLambertMaterial({ color: 0x733b2e, map: bldgMats.roofMat.map });
+    const wallGeo = new THREE.BoxGeometry(11.5, 4.0, 6.6);
+    // Authentic pitched Dutch gable roof (triangular prism with slight eaves overhang) instead of a pyramid cone
+    const gableShape = new THREE.Shape();
+    gableShape.moveTo(-3.65, 0);
+    gableShape.lineTo(3.65, 0);
+    gableShape.lineTo(0, 3.1);
+    gableShape.closePath();
+    const roofGeo = new THREE.ExtrudeGeometry(gableShape, { depth: 12.1, bevelEnabled: false });
+    roofGeo.translate(0, 0, -6.05);
+    roofGeo.rotateY(Math.PI / 2);
 
     addChunkedInstanced(group, houses, wallGeo, wallMat, 12, false, (h, i, inst, d) => {
-      d.position.set(h.x, h.y + 2.1 * h.scale, h.z);
+      d.position.set(h.x, h.y + 2.0 * h.scale, h.z);
       d.rotation.set(0, h.rot, 0);
       d.scale.set(h.scale, h.scale, h.scale);
       d.updateMatrix();
       inst.setMatrixAt(i, d.matrix);
     });
     addChunkedInstanced(group, houses, roofGeo, roofMat, 12, false, (h, i, inst, d) => {
-      d.position.set(h.x, h.y + 5.7 * h.scale, h.z);
+      d.position.set(h.x, h.y + 3.98 * h.scale, h.z);
       d.rotation.set(0, h.rot, 0);
-      d.scale.set(h.scale * 1.18, h.scale, h.scale * 0.84);
+      d.scale.set(h.scale, h.scale, h.scale);
       d.updateMatrix();
       inst.setMatrixAt(i, d.matrix);
     });

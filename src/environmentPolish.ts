@@ -591,13 +591,13 @@ function createG11SignTexture(): THREE.CanvasTexture {
 }
 
 /** Procedural alpha-cutout grass / reed tuft texture for road verges and canal banks. */
-function createGrassTuftTexture(): THREE.CanvasTexture {
+export function createGrassTuftTexture(withWildflowers = false): THREE.CanvasTexture {
   const c = document.createElement('canvas');
   c.width = 128;
   c.height = 128;
   const ctx = c.getContext('2d')!;
   ctx.clearRect(0, 0, 128, 128);
-  const rand = mulberry32(6619);
+  const rand = mulberry32(withWildflowers ? 6637 : 6619);
 
   for (let i = 0; i < 42; i++) {
     const bx = 18 + rand() * 92;
@@ -612,6 +612,16 @@ function createGrassTuftTexture(): THREE.CanvasTexture {
     ctx.moveTo(bx, 126);
     ctx.quadraticCurveTo(bx + lean * 0.45, 126 - h * 0.55, bx + lean, 126 - h);
     ctx.stroke();
+
+    // Subtle golden-yellow Brabant roadside wildflowers (matching Oostelbeersedijk summer verges)
+    if (withWildflowers && i % 7 === 0) {
+      const tx = bx + lean;
+      const ty = 126 - h;
+      ctx.fillStyle = rand() > 0.3 ? '#eab308' : '#fef08a';
+      ctx.beginPath();
+      ctx.arc(tx, ty, 3.2 + rand() * 2.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
   }
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
@@ -951,6 +961,58 @@ export function createB1PrioritySignTexture(): THREE.CanvasTexture {
   ctx.lineWidth = 2;
   ctx.strokeRect(-20, -20, 40, 40);
   ctx.restore();
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+/** Tileable subtle ripple normal map for dark reflective Dutch canals and Beerze streams. */
+export function createWaterNormalTexture(): THREE.DataTexture {
+  const size = 128;
+  const data = new Uint8Array(size * size * 4);
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const u = (x / size) * Math.PI * 2;
+      const v = (y / size) * Math.PI * 2;
+      const dx =
+        Math.cos(u * 3 + v * 2) * 0.25 +
+        Math.cos(u * 7 - v * 5) * 0.15 +
+        Math.sin(u * 11 + v * 4) * 0.08;
+      const dy =
+        Math.sin(v * 4 - u * 2) * 0.25 +
+        Math.cos(v * 9 + u * 3) * 0.14;
+      const idx = (y * size + x) * 4;
+      data[idx] = Math.max(0, Math.min(255, Math.round((dx * 0.5 + 0.5) * 255)));
+      data[idx + 1] = Math.max(0, Math.min(255, Math.round((dy * 0.5 + 0.5) * 255)));
+      data[idx + 2] = 240;
+      data[idx + 3] = 255;
+    }
+  }
+  const tex = new THREE.DataTexture(data, size, size, THREE.RGBAFormat);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+/** Vertical red-and-white Dutch bridge-end hazard marker (schampblok / BB21) texture. */
+export function createBridgeHazardTexture(): THREE.CanvasTexture {
+  const c = document.createElement('canvas');
+  c.width = 32;
+  c.height = 96;
+  const ctx = c.getContext('2d')!;
+  ctx.fillStyle = '#f8fafc';
+  ctx.fillRect(0, 0, 32, 96);
+  ctx.fillStyle = '#dc2626';
+  for (let y = -16; y < 112; y += 28) {
+    ctx.beginPath();
+    ctx.moveTo(0, y);
+    ctx.lineTo(32, y + 14);
+    ctx.lineTo(32, y + 28);
+    ctx.lineTo(0, y + 14);
+    ctx.closePath();
+    ctx.fill();
+  }
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
   return tex;

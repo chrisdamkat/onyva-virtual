@@ -1,5 +1,9 @@
 import * as THREE from 'three';
-import { createWeatheredConcreteTexture } from './environmentPolish.ts';
+import {
+  createBridgeHazardTexture,
+  createWaterNormalTexture,
+  createWeatheredConcreteTexture,
+} from './environmentPolish.ts';
 import {
   MOVABLE_BRIDGE_BANNER,
   UNDERPASS_BANNERS,
@@ -170,6 +174,7 @@ export function buildWaterMeshes(
 ): THREE.Group {
   const group = new THREE.Group();
   const surfPos: number[] = [];
+  const surfUv: number[] = [];
   const surfIdx: number[] = [];
   const bankPos: number[] = [];
   const bankIdx: number[] = [];
@@ -187,7 +192,10 @@ export function buildWaterMeshes(
     for (let i = 0; i < n; i++) contour.push(new THREE.Vector2(b.ring[i * 2], b.ring[i * 2 + 1]));
     const tris = THREE.ShapeUtils.triangulateShape(contour, []);
     const base = surfPos.length / 3;
-    for (let i = 0; i < n; i++) surfPos.push(b.ring[i * 2], level, b.ring[i * 2 + 1]);
+    for (let i = 0; i < n; i++) {
+      surfPos.push(b.ring[i * 2], level, b.ring[i * 2 + 1]);
+      surfUv.push(b.ring[i * 2] / 12, b.ring[i * 2 + 1] / 12);
+    }
     for (const t of tris) surfIdx.push(base + t[0], base + t[1], base + t[2]);
 
     if (!b.carved) return;
@@ -237,14 +245,19 @@ export function buildWaterMeshes(
 
   const surfGeo = new THREE.BufferGeometry();
   surfGeo.setAttribute('position', new THREE.Float32BufferAttribute(surfPos, 3));
+  surfGeo.setAttribute('uv', new THREE.Float32BufferAttribute(surfUv, 2));
   surfGeo.setIndex(surfIdx);
   surfGeo.computeVertexNormals();
+  // Dark olive-slate Brabant canal & stream water with golden-hour PMREM sky reflection
   const surface = new THREE.Mesh(
     surfGeo,
-    new THREE.MeshPhongMaterial({
-      color: 0x2b5876,
-      specular: 0x9fc6e0,
-      shininess: 90,
+    new THREE.MeshStandardMaterial({
+      color: 0x22332c,
+      roughness: 0.14,
+      metalness: 0.34,
+      normalMap: createWaterNormalTexture(),
+      normalScale: new THREE.Vector2(0.18, 0.18),
+      envMapIntensity: 1.45,
       side: THREE.DoubleSide,
       polygonOffset: true,
       polygonOffsetFactor: -1,
@@ -296,6 +309,8 @@ export function buildStructureMeshes(
   const concrete = new THREE.MeshLambertMaterial({ color: 0xb8bdc2, map: concreteTex, side: THREE.DoubleSide });
   const darkConcrete = new THREE.MeshLambertMaterial({ color: 0x898f96, map: concreteTex });
   const steel = new THREE.MeshLambertMaterial({ color: 0x5b6573 });
+  const trussGreen = new THREE.MeshLambertMaterial({ color: 0x6f9670 });
+  const hazardMat = new THREE.MeshLambertMaterial({ map: createBridgeHazardTexture() });
   const white = new THREE.MeshLambertMaterial({ color: 0xeef2f6 });
   const red = new THREE.MeshLambertMaterial({ color: 0xc62828 });
 
@@ -363,6 +378,61 @@ export function buildStructureMeshes(
       abut.position.set(sample.x, bottom + height / 2, sample.z);
       abut.rotation.y = -sample.heading;
       group.add(abut);
+    }
+
+    // Red-and-white vertical bridge-end hazard markers (matching Dutch Beerze & canal bridges)
+    if (st.type === 'stream' || st.type === 'canal' || st.type === 'minor') {
+      const markerGeo = new THREE.BoxGeometry(0.14, 0.78, 0.08);
+      for (const sEndMark of [st.s0 - 0.6, st.s1 + 0.6]) {
+        sampleRoute(route, sEndMark, sample);
+        for (const side of [-1, 1]) {
+          routeToWorld(sample, side * (halfW - 0.05), world);
+          const mk = new THREE.Mesh(markerGeo, hazardMat);
+          mk.position.set(world.x, sample.ele + 0.56, world.z);
+          mk.rotation.y = -sample.heading;
+          group.add(mk);
+        }
+      }
+    }
+
+    // Iconic sage-green steel pony-truss sides on the Wilhelminakanaal fixed bridge (De Rijt, 11.1 km)
+    if (st.type === 'canal' && st.name === 'Wilhelminakanaal') {
+      const spanLen = st.s1 - st.s0;
+      const midS = (st.s0 + st.s1) / 2;
+      sampleRoute(route, midS, sample);
+      const trussH = 2.15;
+      const bays = Math.max(4, Math.round(spanLen / 3.2));
+      const bayLen = spanLen / bays;
+      for (const side of [-1, 1]) {
+        const trussGroup = new THREE.Group();
+        routeToWorld(sample, side * (halfW + 0.12), world);
+        trussGroup.position.set(world.x, sample.ele + 0.06, world.z);
+        trussGroup.rotation.y = -sample.heading;
+
+        // Top & bottom chords
+        const topChord = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.22, spanLen), trussGreen);
+        topChord.position.set(0, trussH, 0);
+        const botChord = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.2, spanLen), trussGreen);
+        botChord.position.set(0, 0.12, 0);
+        trussGroup.add(topChord, botChord);
+
+        // Vertical posts + Warren diagonals
+        const diagLen = Math.hypot(bayLen, trussH);
+        const diagAng = Math.atan2(bayLen, trussH);
+        for (let b = 0; b <= bays; b++) {
+          const z = -spanLen / 2 + b * bayLen;
+          const post = new THREE.Mesh(new THREE.BoxGeometry(0.18, trussH, 0.18), trussGreen);
+          post.position.set(0, trussH / 2, z);
+          trussGroup.add(post);
+          if (b < bays) {
+            const diag = new THREE.Mesh(new THREE.BoxGeometry(0.14, diagLen, 0.14), trussGreen);
+            diag.position.set(0, trussH / 2, z + bayLen / 2);
+            diag.rotation.x = b % 2 === 0 ? diagAng : -diagAng;
+            trussGroup.add(diag);
+          }
+        }
+        group.add(trussGroup);
+      }
     }
 
     // Lift towers make the movable Wilhelminakanaal bridge recognisable from afar
