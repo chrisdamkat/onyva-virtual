@@ -720,6 +720,11 @@ function solveKneeYZ(
   };
 }
 
+/** Slightly widen vertical FOV on portrait mobile viewports so the peloton stays framed. */
+function cameraFovForAspect(aspect: number): number {
+  return aspect < 1 ? Math.min(78, 62 + (1 - aspect) * 26) : 62;
+}
+
 export class ChaingangScene {
   private readonly renderer: THREE.WebGLRenderer;
   private readonly scene: THREE.Scene;
@@ -797,9 +802,10 @@ export class ChaingangScene {
     this.scene.fog = new THREE.FogExp2(0xcadbe6, 0.00175);
     this.scene.environment = createGoldenHourEnvMap(this.renderer);
 
+    const aspect = container.clientWidth / Math.max(1, container.clientHeight);
     this.camera = new THREE.PerspectiveCamera(
-      62,
-      container.clientWidth / Math.max(1, container.clientHeight),
+      cameraFovForAspect(aspect),
+      aspect,
       0.2,
       1400,
     );
@@ -999,7 +1005,9 @@ export class ChaingangScene {
   }
 
   public resize(width: number, height: number): void {
-    this.camera.aspect = width / Math.max(1, height);
+    const aspect = width / Math.max(1, height);
+    this.camera.aspect = aspect;
+    this.camera.fov = cameraFovForAspect(aspect);
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(width, height);
   }
