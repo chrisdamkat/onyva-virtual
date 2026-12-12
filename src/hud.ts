@@ -33,6 +33,7 @@ import type { TrainerTelemetry } from './trainer.ts';
 
 export interface HudCallbacks {
   onCycleCamera: () => CameraMode;
+  onSurgeChange?: (active: boolean) => void;
   onToggleTrainer?: () => void;
   onExportActivity?: () => void;
 }
@@ -58,11 +59,17 @@ export class ChaingangHud {
   private readonly controlSlider: HTMLInputElement;
   private readonly controlDownBtn: HTMLButtonElement;
   private readonly controlUpBtn: HTMLButtonElement;
+  private readonly controlResetBtn: HTMLButtonElement;
+  private readonly surgeBtn: HTMLButtonElement;
   private readonly ergModeBtn: HTMLButtonElement;
   private readonly controlHintsEl: HTMLElement;
   private readonly camBtn: HTMLButtonElement;
+  private readonly mobileCamBtn: HTMLButtonElement;
+  private readonly mobileMenuBtn: HTMLButtonElement;
   private readonly trainerBtn: HTMLButtonElement;
   private readonly exportBtn: HTMLButtonElement;
+  private readonly minimapPanelEl: HTMLElement;
+  private readonly radarPanelEl: HTMLElement;
   private trainerConnected = false;
   private readonly startGroupSelect: HTMLSelectElement;
   private readonly groupSpeedSlider: HTMLInputElement;
@@ -99,9 +106,17 @@ export class ChaingangHud {
         <div class="top-bar">
           <div class="left-col">
           <div class="panel clock-panel">
-            <span class="clock-time" id="hud-clock">18:58:30</span>
-            <span class="badge badge-assembly" id="hud-phase">Assembly</span>
-            <span class="badge" id="hud-group" style="background:#ef4444;color:#fff;">Group 1 · 42 km/h</span>
+            <div class="clock-main">
+              <span class="clock-time" id="hud-clock">18:58:30</span>
+              <span class="badge badge-assembly" id="hud-phase">Assembly</span>
+              <span class="badge" id="hud-group" style="background:#ef4444;color:#fff;">Group 1 · 42 km/h</span>
+              <div class="mobile-quick-bar">
+                <button id="btn-cam-mobile" type="button" title="Cycle camera">Cam</button>
+                <button id="btn-toggle-map" type="button" aria-pressed="false" title="Toggle minimap">Map</button>
+                <button id="btn-toggle-radar" type="button" aria-pressed="false" title="Toggle paceline radar">Radar</button>
+                <button id="btn-toggle-menu" type="button" aria-expanded="false" title="Ride controls &amp; settings">Menu</button>
+              </div>
+            </div>
             <div class="btn-row">
               <button id="btn-skip-30">+30s</button>
               <button id="btn-skip-rollout">Rollout</button>
@@ -191,10 +206,12 @@ export class ChaingangHud {
         <div class="bottom-center-col">
           <div class="panel controls-panel">
             <div class="power-slider-row">
-              <button id="btn-ctrl-down">-5 rpm</button>
+              <button id="btn-ctrl-down" type="button">-5 rpm</button>
               <input id="rng-control" type="range" min="50" max="120" step="1" value="${sim.playerTargetCadenceRpm}" />
-              <button id="btn-ctrl-up">+5 rpm</button>
-              <button id="btn-erg-mode" class="active">ERG: ON</button>
+              <button id="btn-ctrl-up" type="button">+5 rpm</button>
+              <button id="btn-ctrl-reset" type="button" title="Reset cadence to 90 rpm">90</button>
+              <button id="btn-surge" type="button" title="Hold to surge">Surge</button>
+              <button id="btn-erg-mode" type="button" class="active">ERG: ON</button>
             </div>
             <div class="key-hints" id="hud-key-hints">
               <kbd>W</kbd>/<kbd>S</kbd> Cadence &nbsp;·&nbsp;
@@ -241,11 +258,17 @@ export class ChaingangHud {
     this.controlSlider = hud.querySelector('#rng-control')!;
     this.controlDownBtn = hud.querySelector('#btn-ctrl-down')!;
     this.controlUpBtn = hud.querySelector('#btn-ctrl-up')!;
+    this.controlResetBtn = hud.querySelector('#btn-ctrl-reset')!;
+    this.surgeBtn = hud.querySelector('#btn-surge')!;
     this.ergModeBtn = hud.querySelector('#btn-erg-mode')!;
     this.controlHintsEl = hud.querySelector('#hud-key-hints')!;
     this.camBtn = hud.querySelector('#btn-cam')!;
+    this.mobileCamBtn = hud.querySelector('#btn-cam-mobile')!;
+    this.mobileMenuBtn = hud.querySelector('#btn-toggle-menu')!;
     this.trainerBtn = hud.querySelector('#btn-trainer')!;
     this.exportBtn = hud.querySelector('#btn-export')!;
+    this.minimapPanelEl = hud.querySelector('.minimap-panel')!;
+    this.radarPanelEl = hud.querySelector('.radar-panel')!;
     this.startGroupSelect = hud.querySelector('#sel-group')!;
     this.groupSpeedSlider = hud.querySelector('#rng-group-speed')!;
     this.groupSpeedLabel = hud.querySelector('#lbl-group-speed')!;
@@ -280,10 +303,31 @@ export class ChaingangHud {
     hud.querySelector('#btn-skip-start')!.addEventListener('click', () => {
       skipToMainSegment(sim);
     });
-    this.camBtn.addEventListener('click', () => {
+    const cycleCam = () => {
       const mode = callbacks.onCycleCamera();
       this.setCameraLabel(mode);
+    };
+    this.camBtn.addEventListener('click', cycleCam);
+    this.mobileCamBtn.addEventListener('click', cycleCam);
+
+    const mapToggleBtn = hud.querySelector<HTMLButtonElement>('#btn-toggle-map')!;
+    const radarToggleBtn = hud.querySelector<HTMLButtonElement>('#btn-toggle-radar')!;
+    mapToggleBtn.addEventListener('click', () => {
+      const open = hud.classList.toggle('show-minimap');
+      mapToggleBtn.classList.toggle('active', open);
+      mapToggleBtn.setAttribute('aria-pressed', String(open));
     });
+    radarToggleBtn.addEventListener('click', () => {
+      const open = hud.classList.toggle('show-radar');
+      radarToggleBtn.classList.toggle('active', open);
+      radarToggleBtn.setAttribute('aria-pressed', String(open));
+    });
+    this.mobileMenuBtn.addEventListener('click', () => {
+      const open = hud.classList.toggle('show-menu');
+      this.mobileMenuBtn.classList.toggle('active', open);
+      this.mobileMenuBtn.setAttribute('aria-expanded', String(open));
+    });
+
     this.trainerBtn.addEventListener('click', () => {
       callbacks.onToggleTrainer?.();
     });
@@ -316,6 +360,27 @@ export class ChaingangHud {
         this.controlSlider.value = String(sim.playerTargetPowerW);
       }
     });
+    this.controlResetBtn.addEventListener('click', () => {
+      if (sim.ergMode) {
+        sim.playerTargetCadenceRpm = NEUTRAL_CADENCE_RPM;
+        this.controlSlider.value = String(sim.playerTargetCadenceRpm);
+      }
+    });
+
+    const setSurge = (active: boolean) => {
+      this.surgeBtn.classList.toggle('surging', active);
+      callbacks.onSurgeChange?.(active);
+    };
+    this.surgeBtn.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      this.surgeBtn.setPointerCapture(e.pointerId);
+      setSurge(true);
+    });
+    const endSurge = () => setSurge(false);
+    this.surgeBtn.addEventListener('pointerup', endSurge);
+    this.surgeBtn.addEventListener('pointercancel', endSurge);
+    this.surgeBtn.addEventListener('lostpointercapture', endSurge);
+    this.surgeBtn.addEventListener('contextmenu', (e) => e.preventDefault());
     this.ergModeBtn.addEventListener('click', () => {
       sim.ergMode = !sim.ergMode;
       this.syncErgControls(sim);
@@ -356,7 +421,13 @@ export class ChaingangHud {
       cockpit: 'Cam: Cockpit',
       echelon: 'Cam: Echelon',
     };
+    const shortNames: Record<CameraMode, string> = {
+      chase: 'Chase',
+      cockpit: 'Cockpit',
+      echelon: 'Echelon',
+    };
     this.camBtn.textContent = names[mode];
+    this.mobileCamBtn.textContent = shortNames[mode];
   }
 
   public setExportEnabled(enabled: boolean): void {
@@ -367,6 +438,7 @@ export class ChaingangHud {
     const wasConnected = this.trainerConnected;
     this.trainerConnected = t.status === 'connected';
     this.trainerBtn.classList.remove('trainer-connected', 'trainer-connecting');
+    this.mobileMenuBtn.classList.toggle('trainer-connected', this.trainerConnected);
 
     if (t.status === 'unsupported') {
       this.trainerBtn.disabled = true;
@@ -400,6 +472,8 @@ export class ChaingangHud {
         ? 'SIM: ROAD'
         : 'ERG: OFF';
     this.ergModeBtn.classList.toggle('active', sim.ergMode);
+    this.controlResetBtn.hidden = !sim.ergMode || this.trainerConnected;
+    this.surgeBtn.hidden = this.trainerConnected;
     if (sim.ergMode) {
       this.controlDownBtn.textContent = '-5 rpm';
       this.controlUpBtn.textContent = '+5 rpm';
@@ -542,8 +616,12 @@ export class ChaingangHud {
     const crossDir = aw.crosswindFromRight >= 0 ? 'R→L' : 'L→R';
     this.windInfoEl.textContent = `Wind ${compassLabel(sim.wind.fromDeg)} ${sim.wind.speedMs.toFixed(1)} m/s · ${headSign} ${Math.abs(aw.headwind).toFixed(1)} · Cross ${Math.abs(aw.crosswindFromRight).toFixed(1)} (${crossDir})`;
 
-    this.drawRadar(sim, aw.crosswindFromRight, aw.headwind);
-    this.drawMinimap(sim);
+    if (this.radarPanelEl.getClientRects().length > 0) {
+      this.drawRadar(sim, aw.crosswindFromRight, aw.headwind);
+    }
+    if (this.minimapPanelEl.getClientRects().length > 0) {
+      this.drawMinimap(sim);
+    }
     this.updatePowerGraph(sim);
 
     const nextJ = ROAD_NETWORK.nextJunction(p.s, 450);

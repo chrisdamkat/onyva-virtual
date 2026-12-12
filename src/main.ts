@@ -52,8 +52,12 @@ function boot(): void {
   const scene = new ChaingangScene(viewport, route, waypoints, sim.riders.length);
   const trainer = new SmartTrainer();
   const recorder = new ActivityRecorder();
+  let touchSurgeActive = false;
   const hud = new ChaingangHud(app, sim, {
     onCycleCamera: () => scene.cycleCamera(),
+    onSurgeChange: (active) => {
+      touchSurgeActive = active;
+    },
     onToggleTrainer: () => {
       if (trainer.isConnected) {
         trainer.disconnect();
@@ -123,10 +127,17 @@ function boot(): void {
   window.addEventListener('keyup', (e) => {
     keys.delete(e.code);
   });
-
-  window.addEventListener('resize', () => {
-    scene.resize(viewport.clientWidth, viewport.clientHeight);
+  window.addEventListener('blur', () => {
+    keys.clear();
+    touchSurgeActive = false;
   });
+
+  const handleResize = (): void => {
+    scene.resize(viewport.clientWidth, viewport.clientHeight);
+  };
+  window.addEventListener('resize', handleResize);
+  window.addEventListener('orientationchange', handleResize);
+  window.visualViewport?.addEventListener('resize', handleResize);
 
   document.querySelector('#loading')?.remove();
 
@@ -153,7 +164,7 @@ function boot(): void {
     }
 
     // Surge input (in ERG mode boosts cadence +12 rpm; in manual mode boosts +90 W)
-    const surge = !trainer.isConnected && (keys.has('ShiftLeft') || keys.has('ShiftRight') || keys.has('Space'));
+    const surge = !trainer.isConnected && (touchSurgeActive || keys.has('ShiftLeft') || keys.has('ShiftRight') || keys.has('Space'));
     const savedPower = sim.playerTargetPowerW;
     const savedCadence = sim.playerTargetCadenceRpm;
     if (surge) {
