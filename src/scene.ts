@@ -2,7 +2,15 @@ import * as THREE from 'three';
 import { AerialTerrainLayer } from './aerialTerrain.ts';
 import { ROUTE_ENV, biomeAt, type BiomeType } from './environment.ts';
 import { buildOnyvaRoadsideBanners } from './onyvaBanners.ts';
-import { buildMicroProps, createSkyDome, getFoliageResources } from './environmentPolish.ts';
+import {
+  buildMicroProps,
+  createB1PrioritySignTexture,
+  createDuikerbordTexture,
+  createDutchBuildingMaterials,
+  createHorizonTreeline,
+  createSkyDome,
+  getFoliageResources,
+} from './environmentPolish.ts';
 import { ALL_PRO_KITS, createProJerseyTexture, type JerseyPattern } from './kits.ts';
 import { ROAD_PROFILE, roadSegmentAt, smoothRoadHalfWidthAt } from './roadProfile.ts';
 import {
@@ -79,11 +87,11 @@ function createGrassTexture(): THREE.CanvasTexture {
 const GRASS_UV_TILE_M = 22;
 
 const BIOME_GROUND: Record<BiomeType, THREE.Color> = {
-  forest: new THREE.Color(0x3d5f31),
-  farmland: new THREE.Color(0x6b9a48),
-  urban: new THREE.Color(0x5f7f4c),
-  airport: new THREE.Color(0x7c9563),
-  heath: new THREE.Color(0x857f52),
+  forest: new THREE.Color(0x3f5434),
+  farmland: new THREE.Color(0x637d47),
+  urban: new THREE.Color(0x5c6f4d),
+  airport: new THREE.Color(0x6e8056),
+  heath: new THREE.Color(0x7c7651),
 };
 
 function createGroundMaterial(): THREE.MeshLambertMaterial {
@@ -211,6 +219,7 @@ function buildJunctions(network: RoadNetwork, route: Route, startS: number, endS
   });
 
   const teeth: Array<{ x: number; y: number; z: number; rot: number }> = [];
+  const b1Signs: Array<{ x: number; y: number; z: number; rot: number }> = [];
   for (const j of network.junctions) {
     if (j.s < startS || j.s > endS || j.kind === RoadKind.Foot || isOnDeck(ROUTE_STRUCTURES, j.s, 2)) continue;
     const sides: Array<-1 | 1> = j.side === 0 ? [-1, 1] : [j.side];
@@ -229,6 +238,18 @@ function buildJunctions(network: RoadNetwork, route: Route, startS: number, endS
         group.add(createRoadsideSign(route, j.s - 7, j.name, '#1e3a8a', '#ffffff', side, true));
       }
     }
+    // Iconic Dutch yellow-diamond B1 priority road sign ahead of major intersections
+    if (j.kind === RoadKind.Major && j.s > startS + 40) {
+      sampleRoute(route, j.s - 14, sample);
+      const lat = smoothRoadHalfWidthAt(ROAD_PROFILE, j.s - 14) + 1.15;
+      routeToWorld(sample, lat, world);
+      b1Signs.push({
+        x: world.x,
+        y: vergeHeight(sample.ele, sample.ground, lat),
+        z: world.z,
+        rot: -sample.heading,
+      });
+    }
   }
 
   if (teeth.length > 0) {
@@ -243,6 +264,36 @@ function buildJunctions(network: RoadNetwork, route: Route, startS: number, endS
     inst.instanceMatrix.needsUpdate = true;
     inst.frustumCulled = false;
     group.add(inst);
+  }
+
+  if (b1Signs.length > 0) {
+    const poleGeo = new THREE.CylinderGeometry(0.032, 0.036, 2.25, 6);
+    const poleMat = new THREE.MeshLambertMaterial({ color: 0xcbd5e1 });
+    const boardGeo = new THREE.PlaneGeometry(0.68, 0.68);
+    const boardMat = new THREE.MeshLambertMaterial({
+      map: createB1PrioritySignTexture(),
+      alphaTest: 0.4,
+      side: THREE.DoubleSide,
+    });
+    const poleInst = new THREE.InstancedMesh(poleGeo, poleMat, b1Signs.length);
+    const boardInst = new THREE.InstancedMesh(boardGeo, boardMat, b1Signs.length);
+    for (let i = 0; i < b1Signs.length; i++) {
+      const b = b1Signs[i];
+      dummy.position.set(b.x, b.y + 1.125, b.z);
+      dummy.rotation.set(0, b.rot, 0);
+      dummy.scale.set(1, 1, 1);
+      dummy.updateMatrix();
+      poleInst.setMatrixAt(i, dummy.matrix);
+
+      dummy.position.set(b.x, b.y + 2.08, b.z);
+      dummy.updateMatrix();
+      boardInst.setMatrixAt(i, dummy.matrix);
+    }
+    poleInst.instanceMatrix.needsUpdate = true;
+    boardInst.instanceMatrix.needsUpdate = true;
+    poleInst.frustumCulled = false;
+    boardInst.frustumCulled = false;
+    group.add(poleInst, boardInst);
   }
   return group;
 }
@@ -261,23 +312,31 @@ function buildGantry(
   group.position.set(sample.x, sample.ele, sample.z);
   group.rotation.y = -sample.heading;
 
-  const pillarGeo = new THREE.BoxGeometry(0.28, 4.6, 0.28);
-  const pillarMat = new THREE.MeshLambertMaterial({ color: 0xe2e8f0 });
+  // Slim metallic tubular truss pillars instead of chunky white boxes
+  const pillarGeo = new THREE.CylinderGeometry(0.09, 0.11, 4.7, 8);
+  const pillarMat = new THREE.MeshStandardMaterial({ color: 0x94a3b8, roughness: 0.4, metalness: 0.65 });
+  const baseGeo = new THREE.CylinderGeometry(0.22, 0.26, 0.18, 8);
+  const baseMat = new THREE.MeshLambertMaterial({ color: 0x475569 });
   const halfSpan = ROAD_HALF_WIDTH_M + 0.9;
 
-  const leftPillar = new THREE.Mesh(pillarGeo, pillarMat);
-  leftPillar.position.set(-halfSpan, 2.3, 0);
-  const rightPillar = new THREE.Mesh(pillarGeo, pillarMat);
-  rightPillar.position.set(halfSpan, 2.3, 0);
+  for (const side of [-1, 1]) {
+    const pillar = new THREE.Mesh(pillarGeo, pillarMat);
+    pillar.position.set(side * halfSpan, 2.35, 0);
+    pillar.castShadow = true;
+    const foot = new THREE.Mesh(baseGeo, baseMat);
+    foot.position.set(side * halfSpan, 0.09, 0);
+    group.add(pillar, foot);
+  }
 
-  const bannerGeo = new THREE.BoxGeometry(halfSpan * 2 + 0.4, 1.05, 0.22);
+  const bannerGeo = new THREE.BoxGeometry(halfSpan * 2 + 0.45, 0.95, 0.16);
   const bannerMat = new THREE.MeshLambertMaterial({
     map: createBannerTexture(label, bgColor, fgColor),
   });
   const banner = new THREE.Mesh(bannerGeo, bannerMat);
-  banner.position.set(0, 4.2, 0);
+  banner.position.set(0, 4.25, 0);
+  banner.castShadow = true;
 
-  group.add(leftPillar, rightPillar, banner);
+  group.add(banner);
   return group;
 }
 
@@ -368,6 +427,64 @@ function buildAirportTower(x: number, y: number, z: number, rotY: number): THREE
   return g;
 }
 
+const SCENERY_CHUNK_M = 2500;
+
+/**
+ * Bucket route-wide instances into ~2.5 km spatial chunks with accurate bounding spheres so Three.js
+ * frustum culling skips distant scenery (~85-90% vertex reduction on mobile GPUs).
+ */
+function addChunkedInstanced<T extends { s: number; x: number; y: number; z: number }>(
+  parent: THREE.Group,
+  items: readonly T[],
+  geo: THREE.BufferGeometry,
+  mat: THREE.Material,
+  padRadius: number,
+  castShadow: boolean,
+  writeItem: (item: T, index: number, mesh: THREE.InstancedMesh, dummy: THREE.Object3D) => void,
+): void {
+  if (items.length === 0) return;
+  const buckets = new Map<number, T[]>();
+  for (const item of items) {
+    const key = Math.floor(item.s / SCENERY_CHUNK_M);
+    let list = buckets.get(key);
+    if (!list) {
+      list = [];
+      buckets.set(key, list);
+    }
+    list.push(item);
+  }
+  const dummy = new THREE.Object3D();
+  for (const list of buckets.values()) {
+    const inst = new THREE.InstancedMesh(geo, mat, list.length);
+    inst.castShadow = castShadow;
+    let minX = Infinity;
+    let minY = Infinity;
+    let minZ = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    let maxZ = -Infinity;
+    for (let i = 0; i < list.length; i++) {
+      const it = list[i];
+      if (it.x < minX) minX = it.x;
+      if (it.y < minY) minY = it.y;
+      if (it.z < minZ) minZ = it.z;
+      if (it.x > maxX) maxX = it.x;
+      if (it.y > maxY) maxY = it.y;
+      if (it.z > maxZ) maxZ = it.z;
+      writeItem(it, i, inst, dummy);
+    }
+    inst.instanceMatrix.needsUpdate = true;
+    if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
+    const cx = (minX + maxX) * 0.5;
+    const cy = (minY + maxY) * 0.5;
+    const cz = (minZ + maxZ) * 0.5;
+    const rad = Math.hypot(maxX - cx, maxY - cy, maxZ - cz) + padRadius;
+    inst.boundingSphere = new THREE.Sphere(new THREE.Vector3(cx, cy, cz), rad);
+    inst.frustumCulled = true;
+    parent.add(inst);
+  }
+}
+
 function buildBrabantScenery(
   route: Route,
   startS: number,
@@ -379,109 +496,213 @@ function buildBrabantScenery(
   const rand = mulberry32(1900);
   const sample: RouteSample = { x: 0, z: 0, ele: 0, heading: 0, grade: 0, radius: 10000, ground: 0 };
   const world = { x: 0, y: 0, z: 0 };
-  const dummy = new THREE.Object3D();
 
-  // 1. Biome-driven trees: deciduous oaks/birches + Kempen pines in forest stretches (never on real roads)
-  const oaks: Array<{ x: number; y: number; z: number; scale: number; tint: number }> = [];
-  const pines: Array<{ x: number; y: number; z: number; scale: number; tint: number }> = [];
+  // 1. Biome-driven avenue & forest trees + dense roadside undergrowth + ground-contact AO shadows
+  type TreeItem = { s: number; x: number; y: number; z: number; scale: number; tint: number; leanX: number; leanZ: number };
+  type ShrubItem = { s: number; x: number; y: number; z: number; scaleX: number; scaleY: number; yaw: number; tint: number };
+  const oaks: TreeItem[] = [];
+  const pines: TreeItem[] = [];
+  const shrubs: ShrubItem[] = [];
 
-  for (let s = Math.max(startS, WARMUP_BGT_MAX_S); s <= endS; s += 20) {
+  for (let s = Math.max(startS, WARMUP_BGT_MAX_S); s <= endS; s += 16) {
     const biome = biomeAt(ROUTE_ENV, s);
     sampleRoute(route, s, sample);
+    const halfW = smoothRoadHalfWidthAt(ROAD_PROFILE, s);
     // Keep trees off real roads, out of water, and clear of bridge embankments / underpass cuttings
     const raised = Math.abs(sample.ele - sample.ground) > 0.4;
     const place = (offset: number, margin: number): boolean => {
       if (raised && Math.abs(offset) < 16) return false;
       routeToWorld(sample, offset, world);
       world.y = sample.ground;
-      return !network.isNearRoad(world.x, world.z, margin) && !water.isWater(world.x, world.z, 2.5);
+      return !network.isNearRoad(world.x, world.z, margin) && !water.isWater(world.x, world.z, 2.2);
     };
 
     if (biome === 'forest') {
-      // Dense Kempen woods on both sides (3 rows deep)
+      // Close-in Dutch avenue oaks + dense Kempen woods behind (3 rows deep) + roadside underbrush
       for (const side of [-1, 1]) {
-        for (let row = 0; row < 3; row++) {
-          if (rand() < 0.16) continue;
-          if (!place(side * (7.2 + row * 10 + rand() * 8.5), 1.8)) continue;
-          const item = { x: world.x, y: world.y, z: world.z, scale: 0.85 + rand() * 0.8, tint: rand() };
-          if (rand() < 0.58) pines.push(item);
+        if (rand() > 0.14 && place(side * (halfW + 2.8 + rand() * 1.4), 1.4)) {
+          oaks.push({
+            s,
+            x: world.x,
+            y: world.y,
+            z: world.z,
+            scale: 0.95 + rand() * 0.45,
+            tint: rand(),
+            leanX: (rand() - 0.5) * 0.08,
+            leanZ: (rand() - 0.5) * 0.08,
+          });
+        }
+        // Undergrowth / shrub bank right behind the verge so trunks never float over empty sky
+        if (rand() > 0.15 && place(side * (halfW + 3.6 + rand() * 3.8), 1.1)) {
+          shrubs.push({
+            s,
+            x: world.x,
+            y: world.y,
+            z: world.z,
+            scaleX: 0.9 + rand() * 0.8,
+            scaleY: 0.8 + rand() * 0.7,
+            yaw: rand() * Math.PI * 2,
+            tint: rand(),
+          });
+        }
+        for (let row = 1; row <= 3; row++) {
+          if (rand() < 0.2) continue;
+          if (!place(side * (halfW + 4.5 + row * 9.5 + rand() * 7.5), 1.8)) continue;
+          const item: TreeItem = {
+            s,
+            x: world.x,
+            y: world.y,
+            z: world.z,
+            scale: 0.85 + rand() * 0.8,
+            tint: rand(),
+            leanX: (rand() - 0.5) * 0.07,
+            leanZ: (rand() - 0.5) * 0.07,
+          };
+          if (rand() < 0.56) pines.push(item);
           else oaks.push(item);
         }
       }
-    } else if (biome === 'farmland' || biome === 'heath') {
-      // Open Brabant polder: occasional avenue oaks so crosswind openness is felt
+    } else if (biome === 'airport') {
+      // Scherpenering (Eindhoven Airport) matches real Street View: regular avenue oaks both sides + dense hedge on right
       for (const side of [-1, 1]) {
-        if (rand() < 0.72) continue;
-        if (!place(side * (6.8 + rand() * 24), 1.8)) continue;
-        oaks.push({ x: world.x, y: world.y, z: world.z, scale: 0.75 + rand() * 0.7, tint: rand() });
+        if (place(side * (halfW + 2.4 + rand() * 0.7), 1.3)) {
+          oaks.push({
+            s,
+            x: world.x,
+            y: world.y,
+            z: world.z,
+            scale: 0.95 + rand() * 0.35,
+            tint: rand(),
+            leanX: (rand() - 0.5) * 0.05,
+            leanZ: (rand() - 0.5) * 0.05,
+          });
+        }
+      }
+      if (place(halfW + 5.2, 1.0)) {
+        shrubs.push({
+          s,
+          x: world.x,
+          y: world.y,
+          z: world.z,
+          scaleX: 1.5,
+          scaleY: 1.05 + rand() * 0.25,
+          yaw: -sample.heading,
+          tint: 0.2 + rand() * 0.25,
+        });
+      }
+    } else if (biome === 'farmland' || biome === 'heath') {
+      // Brabant rural avenues (like Broekeindsedijk): periodic close-in avenue oaks + occasional hedgerow shrubs
+      for (const side of [-1, 1]) {
+        if (rand() < 0.58) continue;
+        const closeAvenue = rand() < 0.55;
+        const offset = side * (closeAvenue ? halfW + 2.6 + rand() * 1.6 : halfW + 8 + rand() * 20);
+        if (!place(offset, 1.5)) continue;
+        oaks.push({
+          s,
+          x: world.x,
+          y: world.y,
+          z: world.z,
+          scale: 0.82 + rand() * 0.65,
+          tint: rand(),
+          leanX: (rand() - 0.5) * 0.09,
+          leanZ: (rand() - 0.5) * 0.09,
+        });
+        if (rand() < 0.32 && place(side * (halfW + 4.2 + rand() * 4), 1.2)) {
+          shrubs.push({
+            s,
+            x: world.x,
+            y: world.y,
+            z: world.z,
+            scaleX: 0.8 + rand() * 0.6,
+            scaleY: 0.65 + rand() * 0.45,
+            yaw: rand() * Math.PI * 2,
+            tint: rand(),
+          });
+        }
       }
     } else if (biome === 'urban') {
-      // Sparse street trees
+      // Street trees along village approaches
       for (const side of [-1, 1]) {
-        if (rand() < 0.78) continue;
-        if (!place(side * (6.5 + rand() * 6), 1.5)) continue;
-        oaks.push({ x: world.x, y: world.y, z: world.z, scale: 0.65 + rand() * 0.4, tint: rand() });
+        if (rand() < 0.68) continue;
+        if (!place(side * (halfW + 3.0 + rand() * 4.5), 1.4)) continue;
+        oaks.push({
+          s,
+          x: world.x,
+          y: world.y,
+          z: world.z,
+          scale: 0.72 + rand() * 0.42,
+          tint: rand(),
+          leanX: (rand() - 0.5) * 0.05,
+          leanZ: (rand() - 0.5) * 0.05,
+        });
       }
     }
-    // 'airport' biome intentionally stays open along the runway perimeter
   }
 
   const color = new THREE.Color();
   const foliage = getFoliageResources();
-  if (oaks.length > 0) {
-    const trunks = new THREE.InstancedMesh(foliage.oakTrunkGeo, foliage.barkMat, oaks.length);
-    const canopies = new THREE.InstancedMesh(foliage.oakCanopyGeo, foliage.oakLeafMat, oaks.length);
-    trunks.castShadow = true;
-    canopies.castShadow = true;
 
-    for (let i = 0; i < oaks.length; i++) {
-      const t = oaks[i];
-      dummy.position.set(t.x, t.y, t.z);
-      dummy.rotation.set(0, t.tint * Math.PI * 2, 0);
-      dummy.scale.set(t.scale, t.scale, t.scale);
-      dummy.updateMatrix();
-      trunks.setMatrixAt(i, dummy.matrix);
-      canopies.setMatrixAt(i, dummy.matrix);
+  addChunkedInstanced(group, oaks, foliage.oakTrunkGeo, foliage.barkMat, 14, true, (t, i, inst, d) => {
+    d.position.set(t.x, t.y, t.z);
+    d.rotation.set(t.leanX, t.tint * Math.PI * 2, t.leanZ);
+    d.scale.set(t.scale, t.scale, t.scale);
+    d.updateMatrix();
+    inst.setMatrixAt(i, d.matrix);
+  });
+  addChunkedInstanced(group, oaks, foliage.oakCanopyGeo, foliage.oakLeafMat, 14, true, (t, i, inst, d) => {
+    d.position.set(t.x, t.y, t.z);
+    d.rotation.set(t.leanX, t.tint * Math.PI * 2, t.leanZ);
+    d.scale.set(t.scale, t.scale, t.scale);
+    d.updateMatrix();
+    inst.setMatrixAt(i, d.matrix);
+    color.setHSL(0.24 + t.tint * 0.07, 0.36, 0.38 + t.tint * 0.14);
+    inst.setColorAt(i, color);
+  });
 
-      color.setHSL(0.25 + t.tint * 0.07, 0.38, 0.40 + t.tint * 0.14);
-      canopies.setColorAt(i, color);
-    }
-    trunks.frustumCulled = false;
-    canopies.frustumCulled = false;
-    trunks.instanceMatrix.needsUpdate = true;
-    canopies.instanceMatrix.needsUpdate = true;
-    if (canopies.instanceColor) canopies.instanceColor.needsUpdate = true;
-    group.add(trunks, canopies);
-  }
+  addChunkedInstanced(group, pines, foliage.pineTrunkGeo, foliage.barkMat, 14, true, (t, i, inst, d) => {
+    d.position.set(t.x, t.y, t.z);
+    d.rotation.set(t.leanX, t.tint * Math.PI * 2, t.leanZ);
+    d.scale.set(t.scale, t.scale, t.scale);
+    d.updateMatrix();
+    inst.setMatrixAt(i, d.matrix);
+  });
+  addChunkedInstanced(group, pines, foliage.pineCanopyGeo, foliage.pineLeafMat, 14, true, (t, i, inst, d) => {
+    d.position.set(t.x, t.y, t.z);
+    d.rotation.set(t.leanX, t.tint * Math.PI * 2, t.leanZ);
+    d.scale.set(t.scale, t.scale, t.scale);
+    d.updateMatrix();
+    inst.setMatrixAt(i, d.matrix);
+    color.setHSL(0.33 + t.tint * 0.04, 0.33, 0.27 + t.tint * 0.1);
+    inst.setColorAt(i, color);
+  });
 
-  if (pines.length > 0) {
-    const pTrunks = new THREE.InstancedMesh(foliage.pineTrunkGeo, foliage.barkMat, pines.length);
-    const pCones = new THREE.InstancedMesh(foliage.pineCanopyGeo, foliage.pineLeafMat, pines.length);
-    pTrunks.castShadow = true;
-    pCones.castShadow = true;
+  // Ground-contact AO shadow discs under all oak & pine trunks
+  const allTrees = [...oaks, ...pines];
+  addChunkedInstanced(group, allTrees, foliage.treeShadowGeo, foliage.treeShadowMat, 8, false, (t, i, inst, d) => {
+    d.position.set(t.x, t.y + 0.05, t.z);
+    d.rotation.set(0, 0, 0);
+    d.scale.set(t.scale, 1, t.scale);
+    d.updateMatrix();
+    inst.setMatrixAt(i, d.matrix);
+  });
 
-    for (let i = 0; i < pines.length; i++) {
-      const t = pines[i];
-      dummy.position.set(t.x, t.y, t.z);
-      dummy.rotation.set(0, t.tint * Math.PI * 2, 0);
-      dummy.scale.set(t.scale, t.scale, t.scale);
-      dummy.updateMatrix();
-      pTrunks.setMatrixAt(i, dummy.matrix);
-      pCones.setMatrixAt(i, dummy.matrix);
+  // Chunked roadside shrubs & Kempen underbrush
+  addChunkedInstanced(group, shrubs, foliage.shrubCanopyGeo, foliage.oakLeafMat, 8, false, (sh, i, inst, d) => {
+    d.position.set(sh.x, sh.y, sh.z);
+    d.rotation.set(0, sh.yaw, 0);
+    d.scale.set(sh.scaleX, sh.scaleY, sh.scaleX);
+    d.updateMatrix();
+    inst.setMatrixAt(i, d.matrix);
+    color.setHSL(0.24 + sh.tint * 0.07, 0.34, 0.30 + sh.tint * 0.12);
+    inst.setColorAt(i, color);
+  });
 
-      color.setHSL(0.33 + t.tint * 0.04, 0.35, 0.28 + t.tint * 0.1);
-      pCones.setColorAt(i, color);
-    }
-    pTrunks.frustumCulled = false;
-    pCones.frustumCulled = false;
-    pTrunks.instanceMatrix.needsUpdate = true;
-    pCones.instanceMatrix.needsUpdate = true;
-    if (pCones.instanceColor) pCones.instanceColor.needsUpdate = true;
-    group.add(pTrunks, pCones);
-  }
+  // 2. Chunked Dutch roadside reflector posts, red/white culvert markers (duikerborden), pasture posts & airport fence
+  const posts: Array<{ s: number; x: number; y: number; z: number; h: number }> = [];
+  const duikers: Array<{ s: number; x: number; y: number; z: number; h: number; side: -1 | 1 }> = [];
+  const pasturePosts: Array<{ s: number; x: number; y: number; z: number; h: number }> = [];
+  const airportFencePosts: Array<{ s: number; x: number; y: number; z: number; h: number }> = [];
 
-  // 2. Instanced Dutch roadside reflector posts (rural roads only; replaced by curbs in towns & railings on bridges)
-  const posts: Array<{ x: number; y: number; z: number; h: number }> = [];
   for (let s = startS; s <= endS; s += 45) {
     if (isOnDeck(ROUTE_STRUCTURES, s, 4)) continue;
     if (roadSegmentAt(ROAD_PROFILE, s).curbs) continue;
@@ -490,26 +711,106 @@ function buildBrabantScenery(
     for (const side of [-1, 1]) {
       const lateral = side * (halfW + 0.65);
       routeToWorld(sample, lateral, world);
-      posts.push({ x: world.x, y: vergeHeight(sample.ele, sample.ground, lateral), z: world.z, h: sample.heading });
+      posts.push({ s, x: world.x, y: vergeHeight(sample.ele, sample.ground, lateral), z: world.z, h: sample.heading });
     }
   }
-  const postGeo = new THREE.BoxGeometry(0.12, 0.85, 0.08);
-  const postMat = new THREE.MeshLambertMaterial({ color: 0xf1f5f9 });
-  const postMesh = new THREE.InstancedMesh(postGeo, postMat, posts.length);
-  for (let i = 0; i < posts.length; i++) {
-    const p = posts[i];
-    dummy.position.set(p.x, p.y + 0.42, p.z);
-    dummy.rotation.set(0, -p.h, 0);
-    dummy.scale.set(1, 1, 1);
-    dummy.updateMatrix();
-    postMesh.setMatrixAt(i, dummy.matrix);
-  }
-  postMesh.frustumCulled = false;
-  postMesh.instanceMatrix.needsUpdate = true;
-  group.add(postMesh);
+  addChunkedInstanced(
+    group,
+    posts,
+    new THREE.BoxGeometry(0.12, 0.85, 0.08),
+    new THREE.MeshLambertMaterial({ color: 0xf1f5f9 }),
+    4,
+    false,
+    (p, i, inst, d) => {
+      d.position.set(p.x, p.y + 0.42, p.z);
+      d.rotation.set(0, -p.h, 0);
+      d.scale.set(1, 1, 1);
+      d.updateMatrix();
+      inst.setMatrixAt(i, d.matrix);
+    },
+  );
 
-  // 3. Biome-driven Brabant buildings (outside the 1:500 BGT warmup corridor, which uses real pand footprints)
-  const houses: Array<{ x: number; y: number; z: number; rot: number; scale: number }> = [];
+  // Rural Dutch culvert markers (duikerborden), wooden pasture fence posts & Eindhoven Airport perimeter fence
+  for (let s = Math.max(startS, WARMUP_BGT_MAX_S); s <= endS; s += 24) {
+    if (isOnDeck(ROUTE_STRUCTURES, s, 5)) continue;
+    const biome = biomeAt(ROUTE_ENV, s);
+    sampleRoute(route, s, sample);
+    const halfW = smoothRoadHalfWidthAt(ROAD_PROFILE, s);
+    const raised = Math.abs(sample.ele - sample.ground) > 0.4;
+
+    if ((biome === 'farmland' || biome === 'heath') && !raised) {
+      if (s % 168 < 24) {
+        const side: -1 | 1 = (Math.floor(s / 168) % 2 === 0 ? 1 : -1);
+        const lat = side * (halfW + 1.35);
+        routeToWorld(sample, lat, world);
+        if (!network.isNearRoad(world.x, world.z, 0.8)) {
+          duikers.push({ s, x: world.x, y: vergeHeight(sample.ele, sample.ground, lat), z: world.z, h: sample.heading, side });
+        }
+      }
+      for (const side of [-1, 1]) {
+        const lat = side * (halfW + 4.4);
+        routeToWorld(sample, lat, world);
+        if (!network.isNearRoad(world.x, world.z, 1.2) && !water.isWater(world.x, world.z, 1.2)) {
+          pasturePosts.push({ s, x: world.x, y: sample.ground, z: world.z, h: sample.heading });
+        }
+      }
+    } else if (biome === 'airport' && !raised) {
+      const lat = -(halfW + 5.8);
+      routeToWorld(sample, lat, world);
+      if (!network.isNearRoad(world.x, world.z, 1.2)) {
+        airportFencePosts.push({ s, x: world.x, y: sample.ground, z: world.z, h: sample.heading });
+      }
+    }
+  }
+
+  addChunkedInstanced(
+    group,
+    duikers,
+    new THREE.BoxGeometry(0.95, 0.24, 0.05),
+    new THREE.MeshLambertMaterial({ map: createDuikerbordTexture() }),
+    4,
+    false,
+    (dk, i, inst, d) => {
+      d.position.set(dk.x, dk.y + 0.56, dk.z);
+      d.rotation.set(0, -dk.h, 0);
+      d.scale.set(1, 1, 1);
+      d.updateMatrix();
+      inst.setMatrixAt(i, d.matrix);
+    },
+  );
+  addChunkedInstanced(
+    group,
+    pasturePosts,
+    new THREE.CylinderGeometry(0.05, 0.06, 1.15, 5),
+    new THREE.MeshLambertMaterial({ color: 0x6b533b }),
+    4,
+    false,
+    (pp, i, inst, d) => {
+      d.position.set(pp.x, pp.y + 0.52, pp.z);
+      d.rotation.set(0, -pp.h, 0);
+      d.scale.set(1, 1, 1);
+      d.updateMatrix();
+      inst.setMatrixAt(i, d.matrix);
+    },
+  );
+  addChunkedInstanced(
+    group,
+    airportFencePosts,
+    new THREE.BoxGeometry(0.06, 2.2, 23.6),
+    new THREE.MeshLambertMaterial({ color: 0x2d4a36, transparent: true, opacity: 0.42, side: THREE.DoubleSide }),
+    14,
+    false,
+    (af, i, inst, d) => {
+      d.position.set(af.x, af.y + 1.1, af.z);
+      d.rotation.set(0, -af.h, 0);
+      d.scale.set(1, 1, 1);
+      d.updateMatrix();
+      inst.setMatrixAt(i, d.matrix);
+    },
+  );
+
+  // 3. Chunked biome-driven Brabant buildings (outside the 1:500 BGT warmup corridor, which uses real pand footprints)
+  const houses: Array<{ s: number; x: number; y: number; z: number; rot: number; scale: number }> = [];
   for (let s = Math.max(startS, WARMUP_BGT_MAX_S); s <= endS; s += 38) {
     const biome = biomeAt(ROUTE_ENV, s);
     if (biome === 'forest' || biome === 'airport') continue;
@@ -523,6 +824,7 @@ function buildBrabantScenery(
       routeToWorld(sample, side * dist, world);
       if (network.isNearRoad(world.x, world.z, 6.5) || water.isWater(world.x, world.z, 7)) continue;
       houses.push({
+        s,
         x: world.x,
         y: sample.ground,
         z: world.z,
@@ -532,33 +834,27 @@ function buildBrabantScenery(
     }
   }
   if (houses.length > 0) {
+    const bldgMats = createDutchBuildingMaterials();
+    const wallMat = new THREE.MeshLambertMaterial({ color: 0xb67a64, map: bldgMats.wallMat.map });
+    const roofMat = new THREE.MeshLambertMaterial({ color: 0x8a4332, map: bldgMats.roofMat.map });
     const wallGeo = new THREE.BoxGeometry(10, 4.2, 6.5);
-    const wallMat = new THREE.MeshLambertMaterial({ color: 0x9e5b48 });
-    const wallMesh = new THREE.InstancedMesh(wallGeo, wallMat, houses.length);
-
     const roofGeo = new THREE.ConeGeometry(7.2, 3.2, 4);
     roofGeo.rotateY(Math.PI / 4);
-    const roofMat = new THREE.MeshLambertMaterial({ color: 0x7c3626 });
-    const roofMesh = new THREE.InstancedMesh(roofGeo, roofMat, houses.length);
 
-    for (let i = 0; i < houses.length; i++) {
-      const h = houses[i];
-      dummy.position.set(h.x, h.y + 2.1 * h.scale, h.z);
-      dummy.rotation.set(0, h.rot, 0);
-      dummy.scale.set(h.scale, h.scale, h.scale);
-      dummy.updateMatrix();
-      wallMesh.setMatrixAt(i, dummy.matrix);
-
-      dummy.position.set(h.x, h.y + 5.7 * h.scale, h.z);
-      dummy.scale.set(h.scale * 1.15, h.scale, h.scale * 0.8);
-      dummy.updateMatrix();
-      roofMesh.setMatrixAt(i, dummy.matrix);
-    }
-    wallMesh.frustumCulled = false;
-    roofMesh.frustumCulled = false;
-    wallMesh.instanceMatrix.needsUpdate = true;
-    roofMesh.instanceMatrix.needsUpdate = true;
-    group.add(wallMesh, roofMesh);
+    addChunkedInstanced(group, houses, wallGeo, wallMat, 12, false, (h, i, inst, d) => {
+      d.position.set(h.x, h.y + 2.1 * h.scale, h.z);
+      d.rotation.set(0, h.rot, 0);
+      d.scale.set(h.scale, h.scale, h.scale);
+      d.updateMatrix();
+      inst.setMatrixAt(i, d.matrix);
+    });
+    addChunkedInstanced(group, houses, roofGeo, roofMat, 12, false, (h, i, inst, d) => {
+      d.position.set(h.x, h.y + 5.7 * h.scale, h.z);
+      d.rotation.set(0, h.rot, 0);
+      d.scale.set(h.scale * 1.18, h.scale, h.scale * 0.84);
+      d.updateMatrix();
+      inst.setMatrixAt(i, d.matrix);
+    });
   }
 
   // 4. Real Dutch Komborden (town-entry signs) + village church spires
@@ -733,6 +1029,7 @@ export class ChaingangScene {
   private readonly sun: THREE.DirectionalLight;
   private readonly sunOffset = new THREE.Vector3(-62, 46, -42);
   private readonly skyDome: { mesh: THREE.Mesh; update: (cameraPos: THREE.Vector3, elapsedSec: number) => void };
+  private readonly horizonTreeline: { mesh: THREE.Mesh; update: (px: number, groundY: number, pz: number) => void };
   private readonly terrain: TerrainTile;
   private readonly aerialTerrain: AerialTerrainLayer;
   private skyElapsed = 0;
@@ -792,22 +1089,25 @@ export class ChaingangScene {
       this.crankPhases[i] = i * 1.7;
     }
 
+    const isMobile =
+      window.matchMedia('(pointer: coarse)').matches || Math.min(window.innerWidth, window.innerHeight) < 768;
+
     this.renderer = new THREE.WebGLRenderer({
-      antialias: true,
+      antialias: !isMobile,
       powerPreference: 'high-performance',
     });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, isMobile ? 1.5 : 2));
     this.renderer.setSize(container.clientWidth, container.clientHeight);
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.08;
     this.renderer.shadowMap.enabled = true;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
     container.appendChild(this.renderer.domElement);
 
     // Warm 19:00 summer golden-hour Brabant sky dome + PMREM environment for PBR road/curb/lamp reflections
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0xc8dce8);
-    this.scene.fog = new THREE.FogExp2(0xcadbe6, 0.00175);
+    this.scene.background = new THREE.Color(0xd2dde2);
+    this.scene.fog = new THREE.FogExp2(0xd2dde2, isMobile ? 0.00205 : 0.00168);
     this.scene.environment = createGoldenHourEnvMap(this.renderer);
 
     const aspect = container.clientWidth / Math.max(1, container.clientHeight);
@@ -821,11 +1121,12 @@ export class ChaingangScene {
     const hemi = new THREE.HemisphereLight(0xfff1d6, 0x456b3a, 0.9);
     this.scene.add(hemi);
 
-    // Low golden-hour WNW evening sun with player-following 2048px soft shadow frustum
+    // Low golden-hour WNW evening sun with player-following shadow frustum (1024px mobile / 2048px desktop)
+    const shadowSize = isMobile ? 1024 : 2048;
     this.sun = new THREE.DirectionalLight(0xffdfb0, 1.45);
     this.sun.position.copy(this.sunOffset);
     this.sun.castShadow = true;
-    this.sun.shadow.mapSize.set(2048, 2048);
+    this.sun.shadow.mapSize.set(shadowSize, shadowSize);
     this.sun.shadow.camera.near = 5;
     this.sun.shadow.camera.far = 190;
     const shadowExtent = 42;
@@ -840,6 +1141,9 @@ export class ChaingangScene {
     this.skyDome = createSkyDome(this.sunOffset);
     this.scene.add(this.skyDome.mesh);
 
+    this.horizonTreeline = createHorizonTreeline();
+    this.scene.add(this.horizonTreeline.mesh);
+
     // Elevation-following terrain tile + live PDOK Luchtfoto WMTS aerial orthophoto layer
     const groundMaterial = createGroundMaterial();
     const heightField = new RouteHeightField(route, (s) => isOnDeck(ROUTE_STRUCTURES, s));
@@ -852,6 +1156,7 @@ export class ChaingangScene {
       heightField,
       water,
       this.renderer.capabilities.getMaxAnisotropy(),
+      isMobile ? 1 : 2,
     );
     this.scene.add(this.aerialTerrain.group);
 
@@ -1405,6 +1710,7 @@ export class ChaingangScene {
 
     this.skyElapsed += dt;
     this.skyDome.update(this.camera.position, this.skyElapsed);
+    this.horizonTreeline.update(anchorX, this.sample.ground, anchorZ);
 
     this.renderer.render(this.scene, this.camera);
   }

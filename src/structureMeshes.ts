@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { createWeatheredConcreteTexture } from './environmentPolish.ts';
 import {
   MOVABLE_BRIDGE_BANNER,
   UNDERPASS_BANNERS,
@@ -291,8 +292,9 @@ export function buildStructureMeshes(
   const sample: RouteSample = { x: 0, z: 0, ele: 0, heading: 0, grade: 0, radius: 10000, ground: 0 };
   const world = { x: 0, y: 0, z: 0 };
   const dummy = new THREE.Object3D();
-  const concrete = new THREE.MeshLambertMaterial({ color: 0xa3a8ae, side: THREE.DoubleSide });
-  const darkConcrete = new THREE.MeshLambertMaterial({ color: 0x7b8087 });
+  const concreteTex = createWeatheredConcreteTexture();
+  const concrete = new THREE.MeshLambertMaterial({ color: 0xb8bdc2, map: concreteTex, side: THREE.DoubleSide });
+  const darkConcrete = new THREE.MeshLambertMaterial({ color: 0x898f96, map: concreteTex });
   const steel = new THREE.MeshLambertMaterial({ color: 0x5b6573 });
   const white = new THREE.MeshLambertMaterial({ color: 0xeef2f6 });
   const red = new THREE.MeshLambertMaterial({ color: 0xc62828 });
@@ -396,6 +398,24 @@ export function buildStructureMeshes(
           );
           banner.rotation.y = -sample.heading;
           group.add(banner);
+
+          // Upright red-and-white Dutch drawbridge barrier arms beside the entry towers
+          for (const side of [-1, 1]) {
+            routeToWorld(sample, side * (halfW + 0.35), world);
+            const armGroup = new THREE.Group();
+            armGroup.position.set(world.x, sample.ele + 0.9, world.z);
+            armGroup.rotation.y = -sample.heading;
+            const post = new THREE.Mesh(new THREE.BoxGeometry(0.18, 1.1, 0.18), white);
+            post.position.y = -0.35;
+            const arm = new THREE.Mesh(new THREE.BoxGeometry(0.08, 3.6, 0.08), white);
+            arm.position.set(0, 1.75, 0);
+            const stripe1 = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.65, 0.09), red);
+            stripe1.position.set(0, 1.1, 0);
+            const stripe2 = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.65, 0.09), red);
+            stripe2.position.set(0, 2.4, 0);
+            armGroup.add(post, arm, stripe1, stripe2);
+            group.add(armGroup);
+          }
         }
       });
     }
@@ -470,6 +490,9 @@ function buildViaduct(
   deck.rotation.y = yaw;
   g.add(deck);
 
+  const railMat = new THREE.MeshLambertMaterial({ color: 0x6b7480 });
+  const taludMat = new THREE.MeshLambertMaterial({ color: 0x566e40 });
+
   for (const side of [-1, 1]) {
     const parapet = new THREE.Mesh(new THREE.BoxGeometry(deckLen, 1.0, 0.35), darkConcrete);
     // Local +z after yaw maps to the viaduct's right-hand side
@@ -478,6 +501,57 @@ function buildViaduct(
     parapet.position.set(cx + ox, deckTop + 0.5, cz + oz);
     parapet.rotation.y = yaw;
     g.add(parapet);
+
+    // Tubular steel bridge guardrail above the concrete parapet (matches real A2 viaduct)
+    const topRail = new THREE.Mesh(new THREE.BoxGeometry(deckLen, 0.08, 0.08), railMat);
+    topRail.position.set(cx + ox, deckTop + 1.52, cz + oz);
+    topRail.rotation.y = yaw;
+    const midRail = new THREE.Mesh(new THREE.BoxGeometry(deckLen, 0.06, 0.06), railMat);
+    midRail.position.set(cx + ox, deckTop + 1.24, cz + oz);
+    midRail.rotation.y = yaw;
+    g.add(topRail, midRail);
+
+    // Guardrail stanchions + curved motorway lamp posts rising above the viaduct deck
+    for (let u = -deckLen / 2 + 2; u <= deckLen / 2 - 2; u += 4) {
+      const post = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.58, 0.06), railMat);
+      post.position.set(cx + dirX * u + ox, deckTop + 1.28, cz + dirZ * u + oz);
+      post.rotation.y = yaw;
+      g.add(post);
+    }
+    for (const lu of [-16, 0, 16]) {
+      const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.11, 7.2, 6), railMat);
+      mast.position.set(cx + dirX * lu + ox * 0.92, deckTop + 4.4, cz + dirZ * lu + oz * 0.92);
+      g.add(mast);
+    }
+  }
+
+  // Ground both outer ends of the viaduct with grassy embankments (taluds) tucked under the deck outside the road opening
+  const routeAlongViaduct = routeDirX * dirX + routeDirZ * dirZ;
+  const openHalf = (ROAD_HALF_WIDTH_M + 3.8) / sinA + Math.abs(routeAlongViaduct) * (deckWidth / 2);
+  const embH = Math.max(1.5, deckBottom - (ground - 0.4));
+  for (const end of [-1, 1]) {
+    const innerEdge = openHalf;
+    const outerEdge = deckLen / 2 + 1.5;
+    const embLen = outerEdge - innerEdge;
+    if (embLen > 2) {
+      const embOffset = end * (innerEdge + embLen / 2);
+      const emb = new THREE.Mesh(new THREE.BoxGeometry(embLen, embH, deckWidth - 0.4), taludMat);
+      emb.position.set(cx + dirX * embOffset, ground - 0.4 + embH / 2, cz + dirZ * embOffset);
+      emb.rotation.y = yaw;
+      g.add(emb);
+    }
+
+    // Concrete support piers framing the underpass opening cleanly outside the road abutments
+    const pierOffset = end * (openHalf - 0.6);
+    const pierH = deckBottom - (roadLow - 0.4);
+    for (const side of [-1, 1]) {
+      const pox = -dirZ * side * (deckWidth / 2 - 1.4);
+      const poz = dirX * side * (deckWidth / 2 - 1.4);
+      const pier = new THREE.Mesh(new THREE.BoxGeometry(1.0, pierH, 1.2), darkConcrete);
+      pier.position.set(cx + dirX * pierOffset + pox, roadLow - 0.4 + pierH / 2, cz + dirZ * pierOffset + poz);
+      pier.rotation.y = yaw;
+      g.add(pier);
+    }
   }
 
   // Abutment walls along both sides of the route under the deck
