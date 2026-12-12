@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import {
   createBridgeHazardTexture,
   createWaterNormalTexture,
+  createWaterSurfaceTexture,
   createWeatheredConcreteTexture,
 } from './environmentPolish.ts';
 import {
@@ -194,9 +195,10 @@ export function buildWaterMeshes(
     const base = surfPos.length / 3;
     for (let i = 0; i < n; i++) {
       surfPos.push(b.ring[i * 2], level, b.ring[i * 2 + 1]);
-      surfUv.push(b.ring[i * 2] / 12, b.ring[i * 2 + 1] / 12);
+      surfUv.push(b.ring[i * 2] / 7, b.ring[i * 2 + 1] / 7);
     }
-    for (const t of tris) surfIdx.push(base + t[0], base + t[1], base + t[2]);
+    // Reverse winding from 2D (x, y) triangulation to XZ so triangles are front-facing upward (+Y)
+    for (const t of tris) surfIdx.push(base + t[0], base + t[2], base + t[1]);
 
     if (!b.carved) return;
 
@@ -248,16 +250,15 @@ export function buildWaterMeshes(
   surfGeo.setAttribute('uv', new THREE.Float32BufferAttribute(surfUv, 2));
   surfGeo.setIndex(surfIdx);
   surfGeo.computeVertexNormals();
-  // Dark olive-slate Brabant canal & stream water with golden-hour PMREM sky reflection
   const surface = new THREE.Mesh(
     surfGeo,
-    new THREE.MeshStandardMaterial({
-      color: 0x22332c,
-      roughness: 0.14,
-      metalness: 0.34,
+    new THREE.MeshPhongMaterial({
+      color: 0xffffff,
+      map: createWaterSurfaceTexture(),
       normalMap: createWaterNormalTexture(),
-      normalScale: new THREE.Vector2(0.18, 0.18),
-      envMapIntensity: 1.45,
+      normalScale: new THREE.Vector2(0.22, 0.22),
+      specular: 0xbfe0f5,
+      shininess: 85,
       side: THREE.DoubleSide,
       polygonOffset: true,
       polygonOffsetFactor: -1,

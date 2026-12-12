@@ -39,6 +39,37 @@ interface CachedTile {
   lastUsed: number;
 }
 
+let cachedMicroDetailTex: THREE.CanvasTexture | null = null;
+
+/** Shared tileable grass/soil/gravel grain overlay that sharpens zoom-17 aerial orthophotos up close. */
+function getTerrainMicroDetailTexture(): THREE.CanvasTexture {
+  if (cachedMicroDetailTex) return cachedMicroDetailTex;
+  const size = 256;
+  const c = document.createElement('canvas');
+  c.width = size;
+  c.height = size;
+  const ctx = c.getContext('2d')!;
+  ctx.fillStyle = '#808080';
+  ctx.fillRect(0, 0, size, size);
+  let seed = 4219;
+  const rand = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+  for (let i = 0; i < 6500; i++) {
+    const x = rand() * size;
+    const y = rand() * size;
+    const v = Math.floor(88 + rand() * 80);
+    ctx.fillStyle = `rgba(${v},${v},${v},0.42)`;
+    ctx.fillRect(x, y, 1 + rand() * 2.5, 1 + rand() * 3.5);
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  cachedMicroDetailTex = tex;
+  return tex;
+}
+
 /**
  * Streams real PDOK Luchtfoto Actueel_orthoHR (8–25 cm) WMTS aerial tiles around the rider,
  * projected into the route's local metre frame and draped onto the RouteHeightField + carved canals.
@@ -164,6 +195,7 @@ export class AerialTerrainLayer {
     geo.setIndex(indices);
     geo.computeVertexNormals();
 
+    const detailTex = getTerrainMicroDetailTexture();
     const material = new THREE.MeshLambertMaterial({
       color: 0xffffff,
       side: THREE.DoubleSide,
@@ -171,7 +203,33 @@ export class AerialTerrainLayer {
       polygonOffsetFactor: 1,
       polygonOffsetUnits: 1,
     });
+    // Inject close-range high-frequency terrain micro-detail so zoom-17 orthophoto reads crisp near the road
+    material.customProgramCacheKey = () => 'aerial-micro-detail-v1';
+    material.onBeforeCompile = (shader) => {
+      shader.uniforms.uDetailMap = { value: detailTex };
+      shader.vertexShader = shader.vertexShader
+        .replace('#include <common>', '#include <common>\nvarying vec3 vAerialWorldPos;')
+        .replace(
+          '#include <worldpos_vertex>',
+          '#include <worldpos_vertex>\nvAerialWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;',
+        );
+      shader.fragmentShader = shader.fragmentShader
+        .replace('#include <common>', '#include <common>\nuniform sampler2D uDetailMap;\nvarying vec3 vAerialWorldPos;')
+        .replace(
+          '#include <map_fragment>',
+          `#include <map_fragment>
+          float dCam = length(cameraPosition - vAerialWorldPos);
+          float detailFade = smoothstep(95.0, 12.0, dCam);
+          if (detailFade > 0.01) {
+            float d1 = texture2D(uDetailMap, vAerialWorldPos.xz * 0.19).r;
+            float d2 = texture2D(uDetailMap, vAerialWorldPos.xz * 0.78).r;
+            float grain = (d1 * 0.55 + d2 * 0.45 - 0.5) * 0.34 * detailFade;
+            diffuseColor.rgb *= (1.0 + grain);
+          }`,
+        );
+    };
     const mesh = new THREE.Mesh(geo, material);
+    mesh.receiveShadow = true;
     mesh.visible = false;
     mesh.frustumCulled = false;
     mesh.receiveShadow = true;
