@@ -1,0 +1,496 @@
+/**
+ * Web Bluetooth FTMS (0x1826) + Cycling Power (0x1818) client for Wahoo KICKR CORE
+ * and other standard Bluetooth Smart trainers.
+ *
+ * Supports:
+ * - Live power (W) & cadence (rpm) telemetry via FTMS Indoor Bike Data (0x2AD2)
+ *   with automatic fallback/supplement from Cycling Power Measurement (0x2A63).
+ * - ERG mode: FTMS Control Point Set Target Power (0x05).
+ * - SIM (road-feel) mode: FTMS Control Point Set Indoor Bike Simulation Parameters (0x11)
+ *   sending live road grade, apparent headwind, Crr, and drafted aerodynamic drag (Cw).
+ */
+
+export const FTMS_SERVICE_UUID = 0x1826;
+export const FTMS_INDOOR_BIKE_DATA_UUID = 0x2ad2;
+export const FTMS_CONTROL_POINT_UUID = 0x2ad9;
+
+export const CYCLING_POWER_SERVICE_UUID = 0x1818;
+export const CYCLING_POWER_MEASUREMENT_UUID = 0x2a63;
+
+export type TrainerStatus = 'disconnected' | 'connecting' | 'connected' | 'unsupported';
+
+export interface TrainerTelemetry {
+  status: TrainerStatus;
+  deviceName: string | null;
+  powerW: number;
+  cadenceRpm: number;
+  speedKmh: number;
+  hasControl: boolean;
+  lastDataAtMs: number;
+  error: string | null;
+}
+
+export interface IndoorBikeData {
+  speedKmh?: number;
+  cadenceRpm?: number;
+  powerW?: number;
+}
+
+export interface CyclingPowerData {
+  powerW: number;
+  crankRevs?: number;
+  lastCrankEventTime?: number; // 1/1024 s ticks (uint16)
+}
+
+export interface CrankState {
+  revs: number;
+  eventTime: number;
+  staleTicks: number;
+}
+
+// Minimal Web Bluetooth type subset so tsconfig works cleanly without extra @types packages
+interface BleCharacteristic extends EventTarget {
+  readonly value?: DataView;
+  startNotifications(): Promise<BleCharacteristic>;
+  stopNotifications(): Promise<BleCharacteristic>;
+  writeValueWithResponse?(value: BufferSource): Promise<void>;
+  writeValue?(value: BufferSource): Promise<void>;
+}
+
+interface BleService {
+  getCharacteristic(uuid: number | string): Promise<BleCharacteristic>;
+}
+
+interface BleGattServer {
+  readonly connected: boolean;
+  connect(): Promise<BleGattServer>;
+  disconnect(): void;
+  getPrimaryService(uuid: number | string): Promise<BleService>;
+}
+
+interface BleDevice extends EventTarget {
+  readonly name?: string;
+  readonly gatt?: BleGattServer;
+}
+
+interface BleNavigator {
+  requestDevice(options: {
+    filters?: Array<{ services?: Array<number | string>; namePrefix?: string }>;
+    optionalServices?: Array<number | string>;
+  }): Promise<BleDevice>;
+}
+
+function getBluetooth(): BleNavigator | null {
+  if (typeof navigator === 'undefined') return null;
+  const nav = navigator as Navigator & { bluetooth?: BleNavigator };
+  return nav.bluetooth ?? null;
+}
+
+export function isWebBluetoothSupported(): boolean {
+  return getBluetooth() !== null;
+}
+
+/**
+ * Parse BLE FTMS Indoor Bike Data characteristic (0x2AD2) per Bluetooth SIG FTMS v1.0 spec.
+ * Note: Bit 0 ("More Data") is inverted — when bit 0 == 0, Instantaneous Speed IS present.
+ */
+export function parseIndoorBikeData(dv: DataView): IndoorBikeData {
+  if (dv.byteLength < 2) return {};
+  const flags = dv.getUint16(0, true);
+  let off = 2;
+  const out: IndoorBikeData = {};
+
+  // Bit 0 == 0 -> Instantaneous Speed present (uint16, 0.01 km/h)
+  if ((flags & 0x0001) === 0 && off + 2 <= dv.byteLength) {
+    out.speedKmh = dv.getUint16(off, true) * 0.01;
+    off += 2;
+  }
+  // Bit 1 -> Average Speed (uint16)
+  if ((flags & 0x0002) !== 0) off += 2;
+  // Bit 2 -> Instantaneous Cadence (uint16, 0.5 rpm)
+  if ((flags & 0x0004) !== 0 && off + 2 <= dv.byteLength) {
+    out.cadenceRpm = dv.getUint16(off, true) * 0.5;
+    off += 2;
+  }
+  // Bit 3 -> Average Cadence (uint16)
+  if ((flags & 0x0008) !== 0) off += 2;
+  // Bit 4 -> Total Distance (uint24)
+  if ((flags & 0x0010) !== 0) off += 3;
+  // Bit 5 -> Resistance Level (sint16)
+  if ((flags & 0x0020) !== 0) off += 2;
+  // Bit 6 -> Instantaneous Power (sint16, 1 W)
+  if ((flags & 0x0040) !== 0 && off + 2 <= dv.byteLength) {
+    out.powerW = Math.max(0, dv.getInt16(off, true));
+    off += 2;
+  }
+
+  return out;
+}
+
+/**
+ * Parse BLE Cycling Power Measurement characteristic (0x2A63) per Bluetooth SIG CPS spec.
+ */
+export function parseCyclingPowerMeasurement(dv: DataView): CyclingPowerData | null {
+  if (dv.byteLength < 4) return null;
+  const flags = dv.getUint16(0, true);
+  const powerW = Math.max(0, dv.getInt16(2, true));
+  let off = 4;
+
+  // Bit 0: Pedal Power Balance (uint8)
+  if ((flags & 0x0001) !== 0) off += 1;
+  // Bit 2: Accumulated Torque (uint16)
+  if ((flags & 0x0004) !== 0) off += 2;
+  // Bit 4: Wheel Revolution Data (uint32 + uint16)
+  if ((flags & 0x0010) !== 0) off += 6;
+
+  // Bit 5: Crank Revolution Data (uint16 cumulative revs + uint16 last event time in 1/1024 s)
+  if ((flags & 0x0020) !== 0 && off + 4 <= dv.byteLength) {
+    const crankRevs = dv.getUint16(off, true);
+    const lastCrankEventTime = dv.getUint16(off + 2, true);
+    return { powerW, crankRevs, lastCrankEventTime };
+  }
+  return { powerW };
+}
+
+/** Compute instantaneous cadence (rpm) from consecutive CPS crank revolution readings (handles uint16 wraparound). */
+export function computeCrankCadenceRpm(
+  prev: CrankState | null,
+  crankRevs: number,
+  eventTime: number,
+): { rpm: number | null; next: CrankState } {
+  if (!prev) {
+    return { rpm: null, next: { revs: crankRevs, eventTime, staleTicks: 0 } };
+  }
+  const dRevs = (crankRevs - prev.revs + 0x10000) & 0xffff;
+  const dTime = (eventTime - prev.eventTime + 0x10000) & 0xffff;
+  if (dRevs === 0 || dTime === 0) {
+    const stale = prev.staleTicks + 1;
+    return {
+      rpm: stale >= 3 ? 0 : null,
+      next: { revs: crankRevs, eventTime, staleTicks: stale },
+    };
+  }
+  const dtSec = dTime / 1024;
+  const rpm = Math.max(0, Math.min(200, (dRevs / dtSec) * 60));
+  return { rpm, next: { revs: crankRevs, eventTime, staleTicks: 0 } };
+}
+
+/** FTMS Control Point (0x2AD9) OpCode 0x00: Request Control. */
+export function encodeRequestControl(): Uint8Array<ArrayBuffer> {
+  return new Uint8Array([0x00]);
+}
+
+/** FTMS Control Point (0x2AD9) OpCode 0x07: Start or Resume. */
+export function encodeStartOrResume(): Uint8Array<ArrayBuffer> {
+  return new Uint8Array([0x07]);
+}
+
+/** FTMS Control Point (0x2AD9) OpCode 0x05: Set Target Power (ERG mode, watts). */
+export function encodeSetTargetPower(watts: number): Uint8Array<ArrayBuffer> {
+  const clamped = Math.max(0, Math.min(1500, Math.round(watts)));
+  const buf = new ArrayBuffer(3);
+  const dv = new DataView(buf);
+  dv.setUint8(0, 0x05);
+  dv.setInt16(1, clamped, true);
+  return new Uint8Array(buf);
+}
+
+/**
+ * FTMS Control Point (0x2AD9) OpCode 0x11: Set Indoor Bike Simulation Parameters (SIM mode).
+ * - windSpeedMs: apparent headwind (m/s, positive = headwind), encoded in 0.001 m/s (sint16)
+ * - gradePct: road grade in percent (e.g. 5.0 for +5%), encoded in 0.01% (sint16)
+ * - crr: rolling resistance coefficient (e.g. 0.004), encoded in 0.0001 (uint8)
+ * - cwKgPerM: wind resistance coefficient 0.5 * rho * CdA_eff (kg/m), encoded in 0.01 kg/m (uint8)
+ */
+export function encodeSetSimulationParams(
+  windSpeedMs: number,
+  gradePct: number,
+  crr: number,
+  cwKgPerM: number,
+): Uint8Array<ArrayBuffer> {
+  const windRaw = Math.max(-32768, Math.min(32767, Math.round(windSpeedMs * 1000)));
+  const gradeRaw = Math.max(-4000, Math.min(4000, Math.round(gradePct * 100)));
+  const crrRaw = Math.max(0, Math.min(255, Math.round(crr * 10000)));
+  const cwRaw = Math.max(0, Math.min(255, Math.round(cwKgPerM * 100)));
+
+  const buf = new ArrayBuffer(7);
+  const dv = new DataView(buf);
+  dv.setUint8(0, 0x11);
+  dv.setInt16(1, windRaw, true);
+  dv.setInt16(3, gradeRaw, true);
+  dv.setUint8(5, crrRaw);
+  dv.setUint8(6, cwRaw);
+  return new Uint8Array(buf);
+}
+
+export class SmartTrainer {
+  private readonly state: TrainerTelemetry = {
+    status: isWebBluetoothSupported() ? 'disconnected' : 'unsupported',
+    deviceName: null,
+    powerW: 0,
+    cadenceRpm: 0,
+    speedKmh: 0,
+    hasControl: false,
+    lastDataAtMs: 0,
+    error: null,
+  };
+
+  private device: BleDevice | null = null;
+  private controlPoint: BleCharacteristic | null = null;
+  private indoorBikeChar: BleCharacteristic | null = null;
+  private cyclingPowerChar: BleCharacteristic | null = null;
+  private crankState: CrankState | null = null;
+  private hasFtmsCadence = false;
+
+  // Serialized BLE write queue to avoid "GATT operation already in progress"
+  private writing = false;
+  private pendingWrite: Uint8Array<ArrayBuffer> | null = null;
+  private lastCommandAtMs = 0;
+  private lastErgW = -999;
+  private lastSimKey = '';
+
+  private readonly listeners = new Set<(t: TrainerTelemetry) => void>();
+
+  public get telemetry(): Readonly<TrainerTelemetry> {
+    return this.state;
+  }
+
+  public get isConnected(): boolean {
+    return this.state.status === 'connected';
+  }
+
+  public subscribe(fn: (t: TrainerTelemetry) => void): () => void {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  }
+
+  private emit(): void {
+    for (const fn of this.listeners) fn(this.state);
+  }
+
+  public async connect(): Promise<boolean> {
+    const bt = getBluetooth();
+    if (!bt) {
+      this.state.status = 'unsupported';
+      this.state.error = 'Web Bluetooth requires Chrome or Edge over HTTPS / localhost.';
+      this.emit();
+      return false;
+    }
+
+    if (this.state.status === 'connecting') return false;
+    this.state.status = 'connecting';
+    this.state.error = null;
+    this.emit();
+
+    try {
+      const device = await bt.requestDevice({
+        filters: [
+          { services: [FTMS_SERVICE_UUID] },
+          { services: [CYCLING_POWER_SERVICE_UUID] },
+          { namePrefix: 'KICKR' },
+          { namePrefix: 'Wahoo' },
+        ],
+        optionalServices: [FTMS_SERVICE_UUID, CYCLING_POWER_SERVICE_UUID],
+      });
+
+      this.device = device;
+      this.state.deviceName = device.name || 'Smart Trainer';
+      device.addEventListener('gattserverdisconnected', this.onDisconnected);
+
+      const server = await device.gatt!.connect();
+
+      // 1. Subscribe to FTMS (0x1826) for Indoor Bike Data + Control Point
+      try {
+        const ftms = await server.getPrimaryService(FTMS_SERVICE_UUID);
+        try {
+          const bikeChar = await ftms.getCharacteristic(FTMS_INDOOR_BIKE_DATA_UUID);
+          bikeChar.addEventListener('characteristicvaluechanged', this.onIndoorBikeData);
+          await bikeChar.startNotifications();
+          this.indoorBikeChar = bikeChar;
+        } catch {
+          // Some power-only devices omit 0x2AD2
+        }
+
+        try {
+          const cp = await ftms.getCharacteristic(FTMS_CONTROL_POINT_UUID);
+          try {
+            await cp.startNotifications();
+          } catch {
+            // Indications optional if trainer doesn't expose CCCD
+          }
+          this.controlPoint = cp;
+          await this.writeImmediate(encodeRequestControl());
+          await this.writeImmediate(encodeStartOrResume());
+          this.state.hasControl = true;
+        } catch {
+          this.state.hasControl = false;
+        }
+      } catch {
+        // Fallback to Cycling Power Service only
+      }
+
+      // 2. Also subscribe to Cycling Power Service (0x1818) if FTMS bike data wasn't available
+      if (!this.indoorBikeChar) {
+        try {
+          const cps = await server.getPrimaryService(CYCLING_POWER_SERVICE_UUID);
+          const cpChar = await cps.getCharacteristic(CYCLING_POWER_MEASUREMENT_UUID);
+          cpChar.addEventListener('characteristicvaluechanged', this.onCyclingPower);
+          await cpChar.startNotifications();
+          this.cyclingPowerChar = cpChar;
+        } catch {
+          // Neither telemetry characteristic available
+        }
+      }
+
+      this.state.status = 'connected';
+      this.state.lastDataAtMs = performance.now();
+      this.lastErgW = -999;
+      this.lastSimKey = '';
+      this.emit();
+      return true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.state.status = 'disconnected';
+      // Don't show an error banner if user simply cancelled the Bluetooth picker
+      this.state.error = msg.toLowerCase().includes('cancel') ? null : msg;
+      this.cleanupRefs();
+      this.emit();
+      return false;
+    }
+  }
+
+  public disconnect(): void {
+    const gatt = this.device?.gatt;
+    this.cleanupRefs();
+    if (gatt?.connected) {
+      try {
+        gatt.disconnect();
+      } catch {
+        // ignore
+      }
+    }
+    this.state.status = isWebBluetoothSupported() ? 'disconnected' : 'unsupported';
+    this.state.deviceName = null;
+    this.state.hasControl = false;
+    this.state.powerW = 0;
+    this.state.cadenceRpm = 0;
+    this.state.speedKmh = 0;
+    this.emit();
+  }
+
+  /** Send ERG target wattage to KICKR CORE (rate-limited to ~1.5 Hz and >= 2 W delta). */
+  public setErgPower(watts: number, nowMs = performance.now()): void {
+    if (!this.isConnected || !this.state.hasControl || !this.controlPoint) return;
+    const target = Math.max(0, Math.min(1200, Math.round(watts)));
+    if (Math.abs(target - this.lastErgW) < 2 && nowMs - this.lastCommandAtMs < 2500) return;
+    if (nowMs - this.lastCommandAtMs < 650) return;
+    this.lastErgW = target;
+    this.lastSimKey = '';
+    this.lastCommandAtMs = nowMs;
+    this.enqueueWrite(encodeSetTargetPower(target));
+  }
+
+  /** Send SIM road-feel parameters (grade, apparent headwind, Crr, drafted Cw) to KICKR CORE. */
+  public setSimulationParams(
+    windSpeedMs: number,
+    gradePct: number,
+    crr: number,
+    cwKgPerM: number,
+    nowMs = performance.now(),
+  ): void {
+    if (!this.isConnected || !this.state.hasControl || !this.controlPoint) return;
+    const key = `${Math.round(windSpeedMs * 2)}|${Math.round(gradePct * 10)}|${Math.round(cwKgPerM * 50)}`;
+    if (key === this.lastSimKey && nowMs - this.lastCommandAtMs < 2500) return;
+    if (nowMs - this.lastCommandAtMs < 650) return;
+    this.lastSimKey = key;
+    this.lastErgW = -999;
+    this.lastCommandAtMs = nowMs;
+    this.enqueueWrite(encodeSetSimulationParams(windSpeedMs, gradePct, crr, cwKgPerM));
+  }
+
+  private async writeImmediate(payload: Uint8Array<ArrayBuffer>): Promise<void> {
+    if (!this.controlPoint) return;
+    if (this.controlPoint.writeValueWithResponse) {
+      await this.controlPoint.writeValueWithResponse(payload);
+    } else if (this.controlPoint.writeValue) {
+      await this.controlPoint.writeValue(payload);
+    }
+  }
+
+  private enqueueWrite(payload: Uint8Array<ArrayBuffer>): void {
+    this.pendingWrite = payload;
+    if (!this.writing) void this.drainWriteQueue();
+  }
+
+  private async drainWriteQueue(): Promise<void> {
+    this.writing = true;
+    while (this.pendingWrite && this.controlPoint && this.isConnected) {
+      const next = this.pendingWrite;
+      this.pendingWrite = null;
+      try {
+        await this.writeImmediate(next);
+      } catch {
+        // Ignore transient GATT busy errors; next periodic update will retry
+      }
+    }
+    this.writing = false;
+  }
+
+  private readonly onIndoorBikeData = (e: Event): void => {
+    const ch = e.target as BleCharacteristic | null;
+    if (!ch?.value) return;
+    const parsed = parseIndoorBikeData(ch.value);
+    if (parsed.powerW !== undefined) this.state.powerW = parsed.powerW;
+    if (parsed.cadenceRpm !== undefined) {
+      this.state.cadenceRpm = parsed.cadenceRpm;
+      this.hasFtmsCadence = true;
+    }
+    if (parsed.speedKmh !== undefined) this.state.speedKmh = parsed.speedKmh;
+    this.state.lastDataAtMs = performance.now();
+    this.emit();
+  };
+
+  private readonly onCyclingPower = (e: Event): void => {
+    const ch = e.target as BleCharacteristic | null;
+    if (!ch?.value) return;
+    const parsed = parseCyclingPowerMeasurement(ch.value);
+    if (!parsed) return;
+    this.state.powerW = parsed.powerW;
+    if (!this.hasFtmsCadence && parsed.crankRevs !== undefined && parsed.lastCrankEventTime !== undefined) {
+      const res = computeCrankCadenceRpm(this.crankState, parsed.crankRevs, parsed.lastCrankEventTime);
+      this.crankState = res.next;
+      if (res.rpm !== null) this.state.cadenceRpm = res.rpm;
+    }
+    this.state.lastDataAtMs = performance.now();
+    this.emit();
+  };
+
+  private readonly onDisconnected = (): void => {
+    this.cleanupRefs();
+    this.state.status = 'disconnected';
+    this.state.hasControl = false;
+    this.state.powerW = 0;
+    this.state.cadenceRpm = 0;
+    this.state.speedKmh = 0;
+    this.emit();
+  };
+
+  private cleanupRefs(): void {
+    if (this.device) {
+      this.device.removeEventListener('gattserverdisconnected', this.onDisconnected);
+      this.device = null;
+    }
+    if (this.indoorBikeChar) {
+      this.indoorBikeChar.removeEventListener('characteristicvaluechanged', this.onIndoorBikeData);
+      this.indoorBikeChar = null;
+    }
+    if (this.cyclingPowerChar) {
+      this.cyclingPowerChar.removeEventListener('characteristicvaluechanged', this.onCyclingPower);
+      this.cyclingPowerChar = null;
+    }
+    this.controlPoint = null;
+    this.pendingWrite = null;
+    this.crankState = null;
+    this.hasFtmsCadence = false;
+  }
+}

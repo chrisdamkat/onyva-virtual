@@ -2,10 +2,12 @@ import './style.css';
 import gpxRaw from '../ONYVA27.gpx?raw';
 import { ROUTE_ENV } from './environment.ts';
 import { createPelotonSim, stepPelotonSim } from './peloton.ts';
+import { AIR_DENSITY, DEFAULT_RIDER_AERO, computeApparentWind } from './physics.ts';
 import { ROAD_PROFILE } from './roadProfile.ts';
 import { ROAD_NETWORK } from './roads.ts';
-import { SAMPLE_STEP_M, buildRoute, computeWaypoints, parseGpx, prependCollectionSquare } from './route.ts';
+import { SAMPLE_STEP_M, buildRoute, computeWaypoints, parseGpx, prependCollectionSquare, sampleRoute, type RouteSample } from './route.ts';
 import { ROUTE_STRUCTURES, applyStructures } from './structures.ts';
+import { SmartTrainer } from './trainer.ts';
 import { ChaingangScene } from './scene.ts';
 import { ChaingangHud } from './hud.ts';
 
@@ -47,9 +49,35 @@ function boot(): void {
 
   const viewport = document.querySelector<HTMLDivElement>('#viewport')!;
   const scene = new ChaingangScene(viewport, route, waypoints, sim.riders.length);
+  const trainer = new SmartTrainer();
   const hud = new ChaingangHud(app, sim, {
     onCycleCamera: () => scene.cycleCamera(),
+    onToggleTrainer: () => {
+      if (trainer.isConnected) {
+        trainer.disconnect();
+      } else {
+        void trainer.connect();
+      }
+    },
   });
+
+  let prevTrainerStatus = trainer.telemetry.status;
+  hud.setTrainerStatus(trainer.telemetry, sim);
+  trainer.subscribe((t) => {
+    hud.setTrainerStatus(t, sim);
+    if (t.status !== prevTrainerStatus) {
+      if (t.status === 'connected') {
+        const modeText = t.hasControl ? 'FTMS ERG & SIM control active' : 'power sensor active';
+        sim.notice = { text: `Connected to ${t.deviceName ?? 'Smart Trainer'} (${modeText})`, timeSec: sim.simTimeSec };
+      } else if (prevTrainerStatus === 'connected' && t.status === 'disconnected') {
+        sim.notice = { text: 'Trainer disconnected — reverted to keyboard/slider controls.', timeSec: sim.simTimeSec };
+      } else if (t.error) {
+        sim.notice = { text: `Trainer error: ${t.error}`, timeSec: sim.simTimeSec };
+      }
+      prevTrainerStatus = t.status;
+    }
+  });
+  const trainerSample: RouteSample = { x: 0, z: 0, ele: 0, ground: 0, heading: 0, grade: 0, radius: 10000 };
 
   // Keyboard controls
   const keys = new Set<string>();
@@ -96,8 +124,22 @@ function boot(): void {
     const rawDt = Math.min(0.1, (now - lastTime) / 1000);
     lastTime = now;
 
+    // Live Wahoo KICKR CORE / FTMS trainer input
+    if (trainer.isConnected) {
+      const t = trainer.telemetry;
+      if (sim.ergMode) {
+        // In ERG mode, real cadence modulates pack position (spin >93 rpm to pull/surge, <87 rpm to ease)
+        if (t.cadenceRpm >= 25) {
+          sim.playerTargetCadenceRpm = Math.max(50, Math.min(120, Math.round(t.cadenceRpm)));
+        }
+      } else {
+        // In SIM (road-feel) mode, real trainer watts drive the player directly
+        sim.playerTargetPowerW = t.powerW;
+      }
+    }
+
     // Surge input (in ERG mode boosts cadence +12 rpm; in manual mode boosts +90 W)
-    const surge = keys.has('ShiftLeft') || keys.has('ShiftRight') || keys.has('Space');
+    const surge = !trainer.isConnected && (keys.has('ShiftLeft') || keys.has('ShiftRight') || keys.has('Space'));
     const savedPower = sim.playerTargetPowerW;
     const savedCadence = sim.playerTargetCadenceRpm;
     if (surge) {
@@ -117,6 +159,23 @@ function boot(): void {
     if (surge) {
       sim.playerTargetPowerW = savedPower;
       sim.playerTargetCadenceRpm = savedCadence;
+    }
+
+    // Send resistance / ERG commands back to Wahoo KICKR CORE and reflect real crank cadence on avatar
+    if (trainer.isConnected) {
+      const t = trainer.telemetry;
+      sim.player.cadenceRpm = t.cadenceRpm;
+      if (sim.ergMode) {
+        const ergW = sim.player.phase === 'assembly' || sim.player.phase === 'finished' ? 0 : sim.player.powerW;
+        trainer.setErgPower(ergW, now);
+      } else {
+        sampleRoute(route, sim.player.s, trainerSample);
+        const aw = computeApparentWind(sim.player.speed, trainerSample.heading, sim.wind);
+        const gradePct = sim.player.phase === 'assembly' ? 0 : trainerSample.grade * 100;
+        const cdaEff = DEFAULT_RIDER_AERO.baseCda * (1 - sim.player.draftReduction);
+        const cw = 0.5 * AIR_DENSITY * cdaEff;
+        trainer.setSimulationParams(aw.headwind, gradePct, DEFAULT_RIDER_AERO.crr, cw, now);
+      }
     }
 
     scene.render(sim, rawDt);

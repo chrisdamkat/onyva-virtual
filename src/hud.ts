@@ -29,9 +29,11 @@ import {
 } from './physics.ts';
 import { sampleRoute, type RouteSample } from './route.ts';
 import type { CameraMode } from './scene.ts';
+import type { TrainerTelemetry } from './trainer.ts';
 
 export interface HudCallbacks {
   onCycleCamera: () => CameraMode;
+  onToggleTrainer?: () => void;
 }
 
 export class ChaingangHud {
@@ -58,6 +60,8 @@ export class ChaingangHud {
   private readonly ergModeBtn: HTMLButtonElement;
   private readonly controlHintsEl: HTMLElement;
   private readonly camBtn: HTMLButtonElement;
+  private readonly trainerBtn: HTMLButtonElement;
+  private trainerConnected = false;
   private readonly startGroupSelect: HTMLSelectElement;
   private readonly groupSpeedSlider: HTMLInputElement;
   private readonly groupSpeedLabel: HTMLElement;
@@ -101,6 +105,7 @@ export class ChaingangHud {
               <button id="btn-skip-rollout">Rollout</button>
               <button id="btn-skip-start">Main Start</button>
               <button id="btn-cam">Cam: Chase</button>
+              <button id="btn-trainer" title="Connect Wahoo KICKR CORE or FTMS smart trainer via Bluetooth">Connect KICKR</button>
             </div>
           </div>
           <div class="panel minimap-panel" title="Click to toggle local map / route overview">
@@ -236,6 +241,7 @@ export class ChaingangHud {
     this.ergModeBtn = hud.querySelector('#btn-erg-mode')!;
     this.controlHintsEl = hud.querySelector('#hud-key-hints')!;
     this.camBtn = hud.querySelector('#btn-cam')!;
+    this.trainerBtn = hud.querySelector('#btn-trainer')!;
     this.startGroupSelect = hud.querySelector('#sel-group')!;
     this.groupSpeedSlider = hud.querySelector('#rng-group-speed')!;
     this.groupSpeedLabel = hud.querySelector('#lbl-group-speed')!;
@@ -273,6 +279,9 @@ export class ChaingangHud {
     this.camBtn.addEventListener('click', () => {
       const mode = callbacks.onCycleCamera();
       this.setCameraLabel(mode);
+    });
+    this.trainerBtn.addEventListener('click', () => {
+      callbacks.onToggleTrainer?.();
     });
 
     this.controlSlider.addEventListener('input', () => {
@@ -343,8 +352,42 @@ export class ChaingangHud {
     this.camBtn.textContent = names[mode];
   }
 
+  public setTrainerStatus(t: Readonly<TrainerTelemetry>, sim: PelotonSim): void {
+    const wasConnected = this.trainerConnected;
+    this.trainerConnected = t.status === 'connected';
+    this.trainerBtn.classList.remove('trainer-connected', 'trainer-connecting');
+
+    if (t.status === 'unsupported') {
+      this.trainerBtn.disabled = true;
+      this.trainerBtn.textContent = 'BLE N/A';
+      this.trainerBtn.title = 'Web Bluetooth requires Chrome or Edge over HTTPS / localhost';
+    } else if (t.status === 'connecting') {
+      this.trainerBtn.disabled = true;
+      this.trainerBtn.classList.add('trainer-connecting');
+      this.trainerBtn.textContent = 'Connecting…';
+    } else if (t.status === 'connected') {
+      this.trainerBtn.disabled = false;
+      this.trainerBtn.classList.add('trainer-connected');
+      const shortName = (t.deviceName ?? 'KICKR').slice(0, 14);
+      this.trainerBtn.textContent = `${shortName} · ${Math.round(t.powerW)}W`;
+      this.trainerBtn.title = `Connected to ${t.deviceName ?? 'Smart Trainer'}${t.hasControl ? ' (FTMS control active)' : ' (power only)'} — click to disconnect`;
+    } else {
+      this.trainerBtn.disabled = false;
+      this.trainerBtn.textContent = 'Connect KICKR';
+      this.trainerBtn.title = 'Connect Wahoo KICKR CORE or FTMS smart trainer via Bluetooth';
+    }
+
+    if (wasConnected !== this.trainerConnected) {
+      this.syncErgControls(sim);
+    }
+  }
+
   private syncErgControls(sim: PelotonSim): void {
-    this.ergModeBtn.textContent = sim.ergMode ? 'ERG: ON' : 'ERG: OFF';
+    this.ergModeBtn.textContent = sim.ergMode
+      ? 'ERG: ON'
+      : this.trainerConnected
+        ? 'SIM: ROAD'
+        : 'ERG: OFF';
     this.ergModeBtn.classList.toggle('active', sim.ergMode);
     if (sim.ergMode) {
       this.controlDownBtn.textContent = '-5 rpm';
@@ -353,8 +396,9 @@ export class ChaingangHud {
       this.controlSlider.max = '120';
       this.controlSlider.step = '1';
       this.controlSlider.value = String(sim.playerTargetCadenceRpm);
-      this.controlHintsEl.innerHTML =
-        '<kbd>W</kbd>/<kbd>S</kbd> Cadence &nbsp;·&nbsp; <kbd>R</kbd> 90 rpm &nbsp;·&nbsp; <kbd>Shift</kbd> Surge &nbsp;·&nbsp; <kbd>C</kbd> Camera';
+      this.controlHintsEl.innerHTML = this.trainerConnected
+        ? 'KICKR ERG: Trainer holds peloton wattage · Spin &gt;93 rpm to surge, &lt;87 rpm to ease · <kbd>C</kbd> Camera'
+        : '<kbd>W</kbd>/<kbd>S</kbd> Cadence &nbsp;·&nbsp; <kbd>R</kbd> 90 rpm &nbsp;·&nbsp; <kbd>Shift</kbd> Surge &nbsp;·&nbsp; <kbd>C</kbd> Camera';
     } else {
       this.controlDownBtn.textContent = '-20W';
       this.controlUpBtn.textContent = '+20W';
@@ -362,8 +406,9 @@ export class ChaingangHud {
       this.controlSlider.max = '650';
       this.controlSlider.step = '5';
       this.controlSlider.value = String(sim.playerTargetPowerW);
-      this.controlHintsEl.innerHTML =
-        '<kbd>W</kbd>/<kbd>S</kbd> Power &nbsp;·&nbsp; <kbd>Shift</kbd>/<kbd>Space</kbd> Surge &nbsp;·&nbsp; <kbd>C</kbd> Camera';
+      this.controlHintsEl.innerHTML = this.trainerConnected
+        ? 'KICKR SIM: Live road grade, headwind &amp; draft sent to trainer · Shift gears naturally · <kbd>C</kbd> Camera'
+        : '<kbd>W</kbd>/<kbd>S</kbd> Power &nbsp;·&nbsp; <kbd>Shift</kbd>/<kbd>Space</kbd> Surge &nbsp;·&nbsp; <kbd>C</kbd> Camera';
     }
   }
 
