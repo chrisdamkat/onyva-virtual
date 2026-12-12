@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { FOLIAGE_WIND_UNIFORM } from './environmentPolish.ts';
 import { ROAD_PROFILE, smoothRoadHalfWidthAt } from './roadProfile.ts';
 import type { RoadNetwork } from './roads.ts';
 import { routeToWorld, sampleRoute, type Route, type RouteSample } from './route.ts';
@@ -220,6 +221,18 @@ export function createOnyvaBannerGroup(
     map: createOnyvaSheetTexture(copy, seed),
     side: THREE.DoubleSide,
   });
+  sheetMat.customProgramCacheKey = () => 'onyva-banner-wind-v1';
+  sheetMat.onBeforeCompile = (shader) => {
+    shader.uniforms.uWindTime = FOLIAGE_WIND_UNIFORM;
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nuniform float uWindTime;')
+      .replace(
+        '#include <begin_vertex>',
+        `#include <begin_vertex>
+        float hang = clamp(0.5 - position.y / ${height.toFixed(2)}, 0.0, 1.0);
+        transformed.z += sin(uWindTime * 3.1 + position.x * 1.65 - position.y * 0.8) * 0.042 * hang;`,
+      );
+  };
   const sheet = new THREE.Mesh(sheetGeo, sheetMat);
   sheet.castShadow = true;
   sheet.receiveShadow = true;

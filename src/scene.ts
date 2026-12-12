@@ -3,6 +3,7 @@ import { AerialTerrainLayer } from './aerialTerrain.ts';
 import { ROUTE_ENV, biomeAt, type BiomeType } from './environment.ts';
 import { buildOnyvaRoadsideBanners } from './onyvaBanners.ts';
 import {
+  FOLIAGE_WIND_UNIFORM,
   buildMicroProps,
   createB1PrioritySignTexture,
   createDuikerbordTexture,
@@ -1117,6 +1118,7 @@ export class ChaingangScene {
   private readonly sunOffset = new THREE.Vector3(-62, 46, -42);
   private readonly skyDome: { mesh: THREE.Mesh; update: (cameraPos: THREE.Vector3, elapsedSec: number) => void };
   private readonly horizonTreeline: { mesh: THREE.Mesh; update: (px: number, groundY: number, pz: number) => void };
+  private readonly waterTextures: THREE.Texture[] = [];
   private readonly terrain: TerrainTile;
   private readonly aerialTerrain: AerialTerrainLayer;
   private skyElapsed = 0;
@@ -1186,12 +1188,12 @@ export class ChaingangScene {
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, isMobile ? 1.5 : 2));
     this.renderer.setSize(container.clientWidth, container.clientHeight);
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.08;
+    this.renderer.toneMappingExposure = 1.04;
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFShadowMap;
     container.appendChild(this.renderer.domElement);
 
-    // Warm 19:00 summer golden-hour Brabant sky dome + PMREM environment for PBR road/curb/lamp reflections
+    // Warm 19:00 summer golden-hour Brabant sky dome + PMREM environment for PBR road/curb/lamp/peloton reflections
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0xd2dde2);
     this.scene.fog = new THREE.FogExp2(0xd2dde2, isMobile ? 0.00205 : 0.00168);
@@ -1205,12 +1207,13 @@ export class ChaingangScene {
       1400,
     );
 
-    const hemi = new THREE.HemisphereLight(0xfff1d6, 0x456b3a, 0.9);
+    // Balanced golden-hour sky/ground bounce so directional sun casts crisp volumetric contrast
+    const hemi = new THREE.HemisphereLight(0xdceeff, 0x3d4d2f, 0.72);
     this.scene.add(hemi);
 
     // Low golden-hour WNW evening sun with player-following shadow frustum (1024px mobile / 2048px desktop)
     const shadowSize = isMobile ? 1024 : 2048;
-    this.sun = new THREE.DirectionalLight(0xffdfb0, 1.45);
+    this.sun = new THREE.DirectionalLight(0xffe0b5, 2.05);
     this.sun.position.copy(this.sunOffset);
     this.sun.castShadow = true;
     this.sun.shadow.mapSize.set(shadowSize, shadowSize);
@@ -1269,7 +1272,12 @@ export class ChaingangScene {
     );
     this.scene.add(buildWarmupBgtScenery(route, heightField, roadPalette));
     this.scene.add(buildStructureMeshes(route, ROUTE_STRUCTURES, minS, maxS));
-    this.scene.add(buildWaterMeshes(water, groundMaterial, groundColor, GRASS_UV_TILE_M));
+    const waterMeshes = buildWaterMeshes(water, groundMaterial, groundColor, GRASS_UV_TILE_M);
+    this.scene.add(waterMeshes);
+    const firstWater = waterMeshes.children[0] as THREE.Mesh | undefined;
+    const firstWaterMat = firstWater?.material as THREE.MeshPhongMaterial | undefined;
+    if (firstWaterMat?.map) this.waterTextures.push(firstWaterMat.map);
+    if (firstWaterMat?.normalMap) this.waterTextures.push(firstWaterMat.normalMap);
     this.scene.add(buildTexturedSideRoads(ROAD_NETWORK, heightField, route, Math.max(minS, WARMUP_BGT_MAX_S), maxS, roadPalette));
     this.scene.add(buildJunctions(ROAD_NETWORK, route, minS, maxS));
     this.scene.add(buildRoadFurniture(route, ROAD_PROFILE, minS, maxS));
@@ -1284,28 +1292,32 @@ export class ChaingangScene {
     this.scene.add(buildGantry(route, waypoints.startS, 'MAIN SEGMENT START', '#15803d', '#fef08a'));
     this.scene.add(buildGantry(route, waypoints.finishS, 'FINISH', '#111827', '#ffffff'));
 
-    // Instanced racing road bikes & articulated cyclists (white base materials so per-instance kit colors apply)
+    // Instanced racing road bikes & articulated cyclists with PBR materials for crisp golden-hour highlights
     const frameGeo = buildRoadBikeFrameGeometry();
-    const frameMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
+    const frameMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.28, metalness: 0.45 });
     this.frameInst = new THREE.InstancedMesh(frameGeo, frameMat, riderCount);
 
     // Hollow 700c deep-section road wheels (torus lying in YZ plane)
     const wheelGeo = new THREE.TorusGeometry(0.325, 0.030, 8, 20);
     wheelGeo.rotateY(Math.PI / 2);
-    const wheelMat = new THREE.MeshLambertMaterial({ color: 0x0f172a });
+    const wheelMat = new THREE.MeshStandardMaterial({ color: 0x111827, roughness: 0.42, metalness: 0.22 });
     this.wheelInst = new THREE.InstancedMesh(wheelGeo, wheelMat, riderCount * 2);
 
     // Bib shorts (pelvis/hips seated on saddle)
     const shortsGeo = new THREE.CapsuleGeometry(0.145, 0.16, 4, 8);
     shortsGeo.rotateZ(Math.PI / 2);
-    const shortsMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
+    const shortsMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.82, metalness: 0.02 });
     this.shortsInst = new THREE.InstancedMesh(shortsGeo, shortsMat, riderCount);
 
     // Aero-tucked jersey torso: one instanced mesh per pro-team kit with its own procedural 256x256 jersey texture
     const torsoGeo = new THREE.CapsuleGeometry(0.175, 0.44, 5, 12);
     torsoGeo.scale(1.12, 1.0, 0.82); // athletic shoulders, flatter back
     for (const kitDef of ALL_PRO_KITS) {
-      const mat = new THREE.MeshLambertMaterial({ map: createProJerseyTexture(kitDef) });
+      const mat = new THREE.MeshStandardMaterial({
+        map: createProJerseyTexture(kitDef),
+        roughness: 0.78,
+        metalness: 0.02,
+      });
       const inst = new THREE.InstancedMesh(torsoGeo, mat, riderCount);
       inst.count = 0;
       inst.frustumCulled = false;
@@ -1316,11 +1328,11 @@ export class ChaingangScene {
 
     // Jersey short sleeves (upper arms) + forearms (skin)
     const sleeveGeo = new THREE.CylinderGeometry(0.050, 0.044, 1.0, 7);
-    const sleeveMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
+    const sleeveMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.78, metalness: 0.02 });
     this.sleeveInst = new THREE.InstancedMesh(sleeveGeo, sleeveMat, riderCount * 2);
 
     const unitLimbGeo = new THREE.CylinderGeometry(0.041, 0.035, 1.0, 7);
-    const skinMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
+    const skinMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.68, metalness: 0.02 });
     this.armInst = new THREE.InstancedMesh(unitLimbGeo, skinMat, riderCount * 2);
 
     // Head + wrap-around cycling sunglasses
@@ -1328,18 +1340,18 @@ export class ChaingangScene {
     this.headInst = new THREE.InstancedMesh(headGeo, skinMat, riderCount);
 
     const visorGeo = new THREE.BoxGeometry(0.165, 0.045, 0.075);
-    const visorMat = new THREE.MeshLambertMaterial({ color: 0x0f172a });
+    const visorMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.14, metalness: 0.82 });
     this.visorInst = new THREE.InstancedMesh(visorGeo, visorMat, riderCount);
 
     // Sleek elongated aero road helmet
     const helmetGeo = new THREE.SphereGeometry(0.125, 12, 8, 0, Math.PI * 2, 0, Math.PI * 0.62);
     helmetGeo.scale(0.92, 0.86, 1.32);
-    const helmetMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
+    const helmetMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.24, metalness: 0.15 });
     this.helmetInst = new THREE.InstancedMesh(helmetGeo, helmetMat, riderCount);
 
     // Animated pedaling legs: bib thighs, skin upper calves, aero cycling socks, shoes
     const thighGeo = new THREE.CylinderGeometry(0.068, 0.052, 1.0, 8);
-    const thighMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
+    const thighMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.82, metalness: 0.02 });
     this.thighInst = new THREE.InstancedMesh(thighGeo, thighMat, riderCount * 2);
 
     const calfGeo = new THREE.CylinderGeometry(0.048, 0.038, 1.0, 8);
@@ -1795,7 +1807,19 @@ export class ChaingangScene {
       anchorZ + fz * this.camLookDist,
     );
 
+    // Subtle speed-linked FOV widening so 42+ km/h chaingang surges feel genuinely fast
+    const baseFov = cameraFovForAspect(this.camera.aspect);
+    const targetFov = baseFov + Math.max(0, Math.min(6.5, (p.speed - 5) * 0.65));
+    if (Math.abs(this.camera.fov - targetFov) > 0.05) {
+      this.camera.fov += (targetFov - this.camera.fov) * (1 - Math.exp(-3.5 * dt));
+      this.camera.updateProjectionMatrix();
+    }
+
     this.skyElapsed += dt;
+    FOLIAGE_WIND_UNIFORM.value = this.skyElapsed;
+    for (const wt of this.waterTextures) {
+      wt.offset.set(this.skyElapsed * 0.015, this.skyElapsed * 0.009);
+    }
     this.skyDome.update(this.camera.position, this.skyElapsed);
     this.horizonTreeline.update(anchorX, this.sample.ground, anchorZ);
 

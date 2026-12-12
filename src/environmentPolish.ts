@@ -166,9 +166,34 @@ function mergeTexturedGeometries(geos: THREE.BufferGeometry[]): THREE.BufferGeom
   return merged;
 }
 
-/** Procedural 256x256 alpha-cutout deciduous oak/beech leaf cluster texture (with sky-through gaps). */
+/** Shared GPU wind-time uniform updated once per frame in scene.ts (0 draw-call overhead). */
+export const FOLIAGE_WIND_UNIFORM = { value: 0 };
+
+/** Inject subtle wind-sway vertex displacement into a foliage MeshLambertMaterial. */
+function applyFoliageWindShader(mat: THREE.MeshLambertMaterial, amp: number, cacheKey: string): void {
+  mat.customProgramCacheKey = () => cacheKey;
+  mat.onBeforeCompile = (shader) => {
+    shader.uniforms.uWindTime = FOLIAGE_WIND_UNIFORM;
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nuniform float uWindTime;')
+      .replace(
+        '#include <begin_vertex>',
+        `#include <begin_vertex>
+        float windH = clamp(position.y / 6.5, 0.0, 1.0);
+        vec3 instOrigin = vec3(0.0);
+        #ifdef USE_INSTANCING
+          instOrigin = vec3(instanceMatrix[3][0], instanceMatrix[3][1], instanceMatrix[3][2]);
+        #endif
+        float phase = uWindTime * 1.45 + instOrigin.x * 0.17 + instOrigin.z * 0.13 + position.x * 0.4;
+        transformed.x += sin(phase) * ${amp.toFixed(3)} * windH * windH;
+        transformed.z += cos(phase * 0.83) * ${(amp * 0.65).toFixed(3)} * windH * windH;`,
+      );
+  };
+}
+
+/** Procedural 512x512 alpha-cutout deciduous oak/beech leaf cluster with volumetric interior AO & sunlit crown tips. */
 function createOakLeafClusterTexture(): THREE.CanvasTexture {
-  const size = 256;
+  const size = 512;
   const c = document.createElement('canvas');
   c.width = size;
   c.height = size;
@@ -177,48 +202,56 @@ function createOakLeafClusterTexture(): THREE.CanvasTexture {
 
   const rand = mulberry32(8123);
 
-  // Subtle interior twigs
-  ctx.strokeStyle = '#4a3b2a';
-  ctx.lineWidth = 4;
+  // Subtle dark interior branches/twigs
+  ctx.strokeStyle = '#3b2e20';
+  ctx.lineWidth = 7;
+  ctx.lineCap = 'round';
   ctx.beginPath();
-  ctx.moveTo(size * 0.5, size * 0.92);
-  ctx.lineTo(size * 0.5, size * 0.35);
-  ctx.moveTo(size * 0.5, size * 0.65);
-  ctx.lineTo(size * 0.24, size * 0.42);
+  ctx.moveTo(size * 0.5, size * 0.94);
+  ctx.lineTo(size * 0.5, size * 0.34);
+  ctx.moveTo(size * 0.5, size * 0.66);
+  ctx.lineTo(size * 0.22, size * 0.40);
   ctx.moveTo(size * 0.5, size * 0.58);
-  ctx.lineTo(size * 0.78, size * 0.38);
+  ctx.lineTo(size * 0.79, size * 0.36);
+  ctx.moveTo(size * 0.36, size * 0.52);
+  ctx.lineTo(size * 0.30, size * 0.24);
   ctx.stroke();
 
   // Layered leaf dabs clustered organically with natural perimeter & interior sky gaps
   const clusters: Array<[number, number, number]> = [
-    [0.5, 0.48, 0.32],
-    [0.32, 0.44, 0.23],
-    [0.68, 0.46, 0.23],
-    [0.44, 0.28, 0.21],
-    [0.58, 0.30, 0.20],
-    [0.36, 0.66, 0.19],
-    [0.64, 0.64, 0.19],
+    [0.5, 0.48, 0.31],
+    [0.30, 0.46, 0.23],
+    [0.70, 0.48, 0.23],
+    [0.42, 0.26, 0.21],
+    [0.60, 0.28, 0.20],
+    [0.34, 0.68, 0.18],
+    [0.66, 0.66, 0.18],
   ];
 
-  // Draw darker shaded interior leaves first, then bright sunlit top leaves (neutral-light so instanceColor tints cleanly)
-  for (let pass = 0; pass < 2; pass++) {
-    const count = pass === 0 ? 150 : 190;
+  // 3 depth passes: deep interior core shadow -> mid-tone volume -> warm golden-hour sunlit crown tips
+  for (let pass = 0; pass < 3; pass++) {
+    const count = pass === 0 ? 220 : pass === 1 ? 260 : 180;
     for (let i = 0; i < count; i++) {
       const [cx, cy, rad] = clusters[Math.floor(rand() * clusters.length)];
       const ang = rand() * Math.PI * 2;
-      const dist = Math.sqrt(rand()) * rad;
+      const dist = Math.sqrt(rand()) * rad * (pass === 0 ? 0.85 : 1.02);
       const lx = (cx + Math.cos(ang) * dist) * size;
       const ly = (cy + Math.sin(ang) * dist) * size;
-      const lw = 8 + rand() * 11;
-      const lh = 5 + rand() * 7;
+      const lw = (pass === 2 ? 11 : 15) + rand() * 16;
+      const lh = (pass === 2 ? 7 : 10) + rand() * 11;
       const rot = rand() * Math.PI;
 
-      // Vertical sunlit gradient: brighter toward top of cluster
-      const sunBoost = Math.max(0, 1 - ly / size) * 42;
-      const base = pass === 0 ? 132 + Math.floor(rand() * 34) : 178 + Math.floor(rand() * 45);
-      const r = Math.min(255, Math.floor(base * 0.92 + sunBoost * 0.8));
-      const g = Math.min(255, Math.floor(base * 1.04 + sunBoost));
-      const b = Math.min(255, Math.floor(base * 0.78 + sunBoost * 0.4));
+      // Vertical sunlit gradient + radial core AO
+      const sunBoost = Math.max(0, 1 - ly / size) * 52;
+      const base =
+        pass === 0
+          ? 74 + Math.floor(rand() * 28)
+          : pass === 1
+            ? 138 + Math.floor(rand() * 38)
+            : 186 + Math.floor(rand() * 44);
+      const r = Math.min(255, Math.floor(base * (pass === 2 ? 1.02 : 0.90) + sunBoost * 0.9));
+      const g = Math.min(255, Math.floor(base * 1.06 + sunBoost));
+      const b = Math.min(255, Math.floor(base * 0.74 + sunBoost * 0.35));
 
       ctx.save();
       ctx.translate(lx, ly);
@@ -237,9 +270,9 @@ function createOakLeafClusterTexture(): THREE.CanvasTexture {
   return tex;
 }
 
-/** Procedural 256x256 alpha-cutout Scots pine / conifer bough texture. */
+/** Procedural 512x512 alpha-cutout Scots pine / conifer bough texture with dark core & layered needle sprays. */
 function createPineBoughTexture(): THREE.CanvasTexture {
-  const size = 256;
+  const size = 512;
   const c = document.createElement('canvas');
   c.width = size;
   c.height = size;
@@ -247,21 +280,27 @@ function createPineBoughTexture(): THREE.CanvasTexture {
   ctx.clearRect(0, 0, size, size);
   const rand = mulberry32(9311);
 
-  // Triangular layered pine silhouette built from needle tufts
-  for (let i = 0; i < 360; i++) {
-    const t = rand(); // 0 = top, 1 = bottom
-    const spread = 0.06 + t * 0.42;
-    const x = (0.5 + (rand() * 2 - 1) * spread) * size;
-    const y = (0.06 + t * 0.86) * size;
-    const len = 10 + rand() * 14;
-    const ang = (x < size * 0.5 ? Math.PI * 0.75 : Math.PI * 0.25) + (rand() - 0.5) * 0.9;
-    const v = 135 + Math.floor((1 - t) * 55 + rand() * 45);
-    ctx.strokeStyle = `rgb(${Math.floor(v * 0.82)},${Math.min(255, Math.floor(v * 1.02))},${Math.floor(v * 0.84)})`;
-    ctx.lineWidth = 3 + rand() * 2.5;
-    ctx.beginPath();
-    ctx.moveTo(x, y);
-    ctx.lineTo(x + Math.cos(ang) * len, y + Math.sin(ang) * len);
-    ctx.stroke();
+  // 3 depth passes from dark inner shadow needles to sunlit outer sprays
+  for (let pass = 0; pass < 3; pass++) {
+    const count = pass === 0 ? 320 : pass === 1 ? 380 : 240;
+    for (let i = 0; i < count; i++) {
+      const t = rand(); // 0 = top, 1 = bottom
+      const tierWave = 0.82 + 0.18 * Math.sin(t * Math.PI * 7);
+      const spread = (0.05 + t * 0.41) * tierWave * (pass === 0 ? 0.78 : 1.0);
+      const x = (0.5 + (rand() * 2 - 1) * spread) * size;
+      const y = (0.05 + t * 0.88) * size;
+      const len = 18 + rand() * 26;
+      const ang = (x < size * 0.5 ? Math.PI * 0.72 : Math.PI * 0.28) + (rand() - 0.5) * 0.85;
+      const base = pass === 0 ? 68 : pass === 1 ? 128 : 172;
+      const v = base + Math.floor((1 - t) * 48 + rand() * 36);
+      ctx.strokeStyle = `rgb(${Math.floor(v * 0.80)},${Math.min(255, Math.floor(v * 1.04))},${Math.floor(v * 0.82)})`;
+      ctx.lineWidth = (pass === 0 ? 6 : 4.5) + rand() * 4;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(x, y);
+      ctx.lineTo(x + Math.cos(ang) * len, y + Math.sin(ang) * len);
+      ctx.stroke();
+    }
   }
 
   const tex = new THREE.CanvasTexture(c);
@@ -373,15 +412,28 @@ export function getFoliageResources(): FoliageResources {
     oakPlanes.push(p);
   }
   const oakCanopyGeo = mergeTexturedGeometries(oakPlanes);
+  // Bake vertical + radial canopy ambient occlusion (dark shaded underside -> warm sunlit crown top)
+  {
+    const pAttr = oakCanopyGeo.attributes.position;
+    const cols = new Float32Array(pAttr.count * 3);
+    for (let i = 0; i < pAttr.count; i++) {
+      const h = Math.max(0, Math.min(1, (pAttr.getY(i) - 3.2) / 5.4));
+      const ao = 0.54 + h * 0.58;
+      cols[i * 3] = ao * (0.96 + h * 0.08);
+      cols[i * 3 + 1] = ao;
+      cols[i * 3 + 2] = ao * 0.92;
+    }
+    oakCanopyGeo.setAttribute('color', new THREE.BufferAttribute(cols, 3));
+  }
 
-  // Pine trunk + 3 crossed alpha-tested bough planes
+  // Pine trunk + 4 crossed & tiered alpha-tested bough planes (richer volumetric silhouette)
   const pineTrunkGeo = new THREE.CylinderGeometry(0.11, 0.24, 4.4, 6);
   pineTrunkGeo.translate(0, 2.2, 0);
 
   const pinePlanes: THREE.BufferGeometry[] = [];
-  for (let k = 0; k < 3; k++) {
-    const p = new THREE.PlaneGeometry(4.6, 7.6);
-    p.rotateY((k * Math.PI) / 3);
+  for (let k = 0; k < 4; k++) {
+    const p = new THREE.PlaneGeometry(4.8, 7.8);
+    p.rotateY((k * Math.PI) / 4);
     p.translate(0, 5.6, 0);
     const nAttr = p.attributes.normal;
     for (let i = 0; i < nAttr.count; i++) {
@@ -390,6 +442,18 @@ export function getFoliageResources(): FoliageResources {
     pinePlanes.push(p);
   }
   const pineCanopyGeo = mergeTexturedGeometries(pinePlanes);
+  {
+    const pAttr = pineCanopyGeo.attributes.position;
+    const cols = new Float32Array(pAttr.count * 3);
+    for (let i = 0; i < pAttr.count; i++) {
+      const h = Math.max(0, Math.min(1, (pAttr.getY(i) - 1.8) / 7.6));
+      const ao = 0.52 + h * 0.60;
+      cols[i * 3] = ao;
+      cols[i * 3 + 1] = ao * 1.02;
+      cols[i * 3 + 2] = ao * 0.94;
+    }
+    pineCanopyGeo.setAttribute('color', new THREE.BufferAttribute(cols, 3));
+  }
 
   // Low roadside shrub / forest underbrush / hedge cluster (3 crossed alpha-tested planes, reuses oakLeafMat)
   const shrubPlanes: THREE.BufferGeometry[] = [];
@@ -404,22 +468,38 @@ export function getFoliageResources(): FoliageResources {
     shrubPlanes.push(p);
   }
   const shrubCanopyGeo = mergeTexturedGeometries(shrubPlanes);
+  {
+    const pAttr = shrubCanopyGeo.attributes.position;
+    const cols = new Float32Array(pAttr.count * 3);
+    for (let i = 0; i < pAttr.count; i++) {
+      const h = Math.max(0, Math.min(1, pAttr.getY(i) / 1.8));
+      const ao = 0.48 + h * 0.62;
+      cols[i * 3] = ao;
+      cols[i * 3 + 1] = ao;
+      cols[i * 3 + 2] = ao * 0.92;
+    }
+    shrubCanopyGeo.setAttribute('color', new THREE.BufferAttribute(cols, 3));
+  }
 
   // Soft ground-contact AO shadow disc under tree trunks
-  const treeShadowGeo = new THREE.PlaneGeometry(4.4, 4.4);
+  const treeShadowGeo = new THREE.PlaneGeometry(4.6, 4.6);
   treeShadowGeo.rotateX(-Math.PI / 2);
 
   const barkMat = new THREE.MeshLambertMaterial({ map: createBarkTexture() });
   const oakLeafMat = new THREE.MeshLambertMaterial({
     map: createOakLeafClusterTexture(),
+    vertexColors: true,
     alphaTest: 0.42,
     side: THREE.DoubleSide,
   });
+  applyFoliageWindShader(oakLeafMat, 0.16, 'oak-wind-v1');
   const pineLeafMat = new THREE.MeshLambertMaterial({
     map: createPineBoughTexture(),
+    vertexColors: true,
     alphaTest: 0.38,
     side: THREE.DoubleSide,
   });
+  applyFoliageWindShader(pineLeafMat, 0.12, 'pine-wind-v1');
   const treeShadowMat = new THREE.MeshBasicMaterial({
     map: createTreeShadowTexture(),
     transparent: true,
@@ -966,31 +1046,72 @@ export function createB1PrioritySignTexture(): THREE.CanvasTexture {
   return tex;
 }
 
-/** Tileable subtle ripple normal map for dark reflective Dutch canals and Beerze streams. */
+/** Smooth tileable deep Brabant canal water albedo texture with subtle wave troughs and sky-tinted ripples. */
+export function createWaterSurfaceTexture(): THREE.CanvasTexture {
+  const size = 256;
+  const c = document.createElement('canvas');
+  c.width = size;
+  c.height = size;
+  const ctx = c.getContext('2d')!;
+  ctx.fillStyle = '#2d586e';
+  ctx.fillRect(0, 0, size, size);
+
+  const rand = mulberry32(5521);
+  // Layered soft horizontal/diagonal wave bands and sky-blue ripple crests
+  for (let i = 0; i < 160; i++) {
+    const x = rand() * size;
+    const y = rand() * size;
+    const w = 24 + rand() * 56;
+    const h = 3 + rand() * 6;
+    const light = rand() > 0.44;
+    ctx.fillStyle = light ? 'rgba(116, 168, 198, 0.28)' : 'rgba(24, 52, 68, 0.28)';
+    for (const ox of [0, -size, size]) {
+      ctx.beginPath();
+      ctx.ellipse(x + ox, y, w * 0.5, h * 0.5, (rand() - 0.5) * 0.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
+  return tex;
+}
+
+/** Smooth tileable ripple normal map for dark reflective Dutch canals and Beerze streams. */
 export function createWaterNormalTexture(): THREE.DataTexture {
-  const size = 128;
+  const size = 256;
   const data = new Uint8Array(size * size * 4);
   for (let y = 0; y < size; y++) {
     for (let x = 0; x < size; x++) {
       const u = (x / size) * Math.PI * 2;
       const v = (y / size) * Math.PI * 2;
       const dx =
-        Math.cos(u * 3 + v * 2) * 0.25 +
-        Math.cos(u * 7 - v * 5) * 0.15 +
-        Math.sin(u * 11 + v * 4) * 0.08;
+        Math.cos(u * 2 + v * 1) * 0.14 +
+        Math.cos(u * 5 - v * 3) * 0.09 +
+        Math.sin(u * 9 + v * 6) * 0.05 +
+        Math.cos(u * 15 - v * 11) * 0.03;
       const dy =
-        Math.sin(v * 4 - u * 2) * 0.25 +
-        Math.cos(v * 9 + u * 3) * 0.14;
+        Math.sin(v * 3 - u * 1) * 0.14 +
+        Math.cos(v * 6 + u * 4) * 0.09 +
+        Math.sin(v * 11 - u * 7) * 0.05 +
+        Math.sin(v * 17 + u * 9) * 0.03;
       const idx = (y * size + x) * 4;
       data[idx] = Math.max(0, Math.min(255, Math.round((dx * 0.5 + 0.5) * 255)));
       data[idx + 1] = Math.max(0, Math.min(255, Math.round((dy * 0.5 + 0.5) * 255)));
-      data[idx + 2] = 240;
+      data[idx + 2] = 248;
       data[idx + 3] = 255;
     }
   }
   const tex = new THREE.DataTexture(data, size, size, THREE.RGBAFormat);
   tex.wrapS = THREE.RepeatWrapping;
   tex.wrapT = THREE.RepeatWrapping;
+  tex.magFilter = THREE.LinearFilter;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.generateMipmaps = true;
+  tex.anisotropy = 4;
   tex.needsUpdate = true;
   return tex;
 }
