@@ -102,6 +102,8 @@ export interface PelotonSim {
   playerTargetCadenceRpm: number;
   /** Latest computed ERG base wattage before cadence modulation. */
   playerErgBaseW: number;
+  /** Smoothed target power (W) required to hold position in the current pack (null during assembly/finish/solo). */
+  playerHoldPowerW: number | null;
   /** Manual power target when ergMode is false. */
   playerTargetPowerW: number;
   notice: SimEventNotice | null;
@@ -405,6 +407,7 @@ export function createPelotonSim(
     ergMode: true,
     playerTargetCadenceRpm: NEUTRAL_CADENCE_RPM,
     playerErgBaseW: 0,
+    playerHoldPowerW: null,
     playerTargetPowerW: 250,
     notice: { text: 'Assembling at Collection Point — Rollout at 19:00', timeSec: startTimeSec },
     playerRideSec: 0,
@@ -728,6 +731,7 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
     p.speed = 0;
     p.powerW = 0;
     p.cadenceRpm = 0;
+    sim.playerHoldPowerW = null;
   } else {
     sampleRoute(sim.route, p.s, _sample);
 
@@ -799,17 +803,46 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
         // ~1.6 s smoothing matches KICKR ERG mechanical response (2–3 s settle) without jagged spikes
         const alpha = Math.min(1, dt / 1.6);
         p.powerW += (physicalW - p.powerW) * alpha;
+        sim.playerHoldPowerW = p.powerW;
 
         const latErr = targetLat - p.lateral;
         p.lateral += Math.sign(latErr) * Math.min(Math.abs(latErr), 1.8 * dt);
       } else {
-        // Active cadence modulation (>93 rpm or <87 rpm) or manual power mode: full open-loop physics
+        // Active cadence modulation (>93 rpm or <87 rpm) or manual/power-meter mode: full open-loop physics
         const clampedAccel = Math.max(0, Math.min(0.35, currentGroup.accel));
         const accelFeedforwardW =
           clampedAccel > 0
             ? (DEFAULT_RIDER_AERO.massKg * 1.02 * clampedAccel * Math.max(1.8, p.speed)) /
               DRIVETRAIN_EFF
             : 0;
+
+        // Target power to hold position in the current group (accounts for speed, grade, wind, draft & corner braking)
+        let rawHoldW: number;
+        if (currentGroup.accel < -0.45 && p.speed > currentGroup.speed - 0.5) {
+          rawHoldW = 0;
+        } else {
+          const smoothGroupAccel = Math.max(-0.55, Math.min(0.55, currentGroup.accel));
+          rawHoldW = Math.max(
+            0,
+            Math.min(
+              850,
+              requiredPowerWithAccel(
+                currentGroup.speed,
+                smoothGroupAccel,
+                _sample.grade,
+                _sample.heading,
+                sim.wind,
+                p.draftReduction,
+                DEFAULT_RIDER_AERO,
+              ),
+            ),
+          );
+        }
+        const holdAlpha = Math.min(1, dt / 0.5);
+        sim.playerHoldPowerW =
+          sim.playerHoldPowerW === null
+            ? rawHoldW
+            : sim.playerHoldPowerW + (rawHoldW - sim.playerHoldPowerW) * holdAlpha;
 
         const dsBehind = Math.max(0, currentGroup.frontS - p.s);
         if (sim.playerLine === 'fast') {
@@ -875,6 +908,37 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
       }
     } else {
       // Solo riding (dropped or finished)
+      if (p.phase === 'finished') {
+        sim.playerHoldPowerW = null;
+      } else {
+        const approaching = findApproachingGroup(sim);
+        if (approaching && approaching.gapM < 150) {
+          const matchSpeed = approaching.group.launched
+            ? approaching.group.speed
+            : approaching.group.config.targetKmh / 3.6;
+          const rawHoldW = Math.max(
+            0,
+            Math.min(
+              850,
+              requiredPowerForSpeed(
+                matchSpeed,
+                _sample.grade,
+                _sample.heading,
+                sim.wind,
+                p.draftReduction,
+                DEFAULT_RIDER_AERO,
+              ),
+            ),
+          );
+          const holdAlpha = Math.min(1, dt / 0.5);
+          sim.playerHoldPowerW =
+            sim.playerHoldPowerW === null
+              ? rawHoldW
+              : sim.playerHoldPowerW + (rawHoldW - sim.playerHoldPowerW) * holdAlpha;
+        } else {
+          sim.playerHoldPowerW = null;
+        }
+      }
       if (sim.ergMode) {
         const soloCruiseMs = p.phase === 'finished' ? 0 : 33 / 3.6;
         const baseW = requiredPowerForSpeed(

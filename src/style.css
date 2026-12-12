@@ -290,6 +290,39 @@ button:disabled {
   font-variant-numeric: tabular-nums;
 }
 
+.power-target-row {
+  display: flex;
+  align-items: baseline;
+  gap: 3px;
+  margin-top: 2px;
+  font-size: 0.8rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.power-target-row[hidden] {
+  display: none;
+}
+
+.power-target-label {
+  color: #facc15;
+  font-size: 0.68rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.power-target-val {
+  color: #fef08a;
+  font-weight: 800;
+  font-size: 0.95rem;
+}
+
+.power-delta {
+  font-weight: 700;
+  font-size: 0.74rem;
+  margin-left: 2px;
+}
+
 .draft-box {
   display: flex;
   flex-direction: column;

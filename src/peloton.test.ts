@@ -283,4 +283,33 @@ describe('double paceline & multi-group simulation', () => {
     expect(doublePacelineSlot(6, 10, -1).isAdvancing).toBe(false);
     expect(doublePacelineSlot(6, 10, 1).isAdvancing).toBe(true);
   });
+
+  it('computes target hold power in non-ERG power-meter mode so matching it holds position in the pack', () => {
+    const route = makeStraightRoute(15);
+    const wp = { collectionS: 500, startS: 900, finishS: 12000 };
+    const sim = createPelotonSim(route, wp, {
+      startGroupId: 1,
+      startTimeSec: -5,
+      wind: { speedMs: 0, fromDeg: 0 },
+    });
+    sim.ergMode = false;
+
+    // During assembly before rollout, target hold power is null
+    stepPelotonSim(sim, 0.1);
+    expect(sim.playerHoldPowerW).toBeNull();
+
+    // Advance past rollout into chaingang while matching the reported target hold power
+    for (let i = 0; i < 1000; i++) {
+      if (sim.playerHoldPowerW !== null) {
+        sim.playerTargetPowerW = sim.playerHoldPowerW;
+      }
+      stepPelotonSim(sim, 0.1);
+    }
+
+    expect(sim.groups[0].phase).toBe('chaingang');
+    expect(sim.player.groupId).toBe(1);
+    expect(sim.playerHoldPowerW).not.toBeNull();
+    expect(sim.playerHoldPowerW!).toBeGreaterThan(150);
+    expect(sim.playerHoldPowerW!).toBeLessThan(500);
+  });
 });

@@ -62,6 +62,36 @@ describe('Wahoo KICKR CORE / FTMS BLE protocol', () => {
     expect(r2.rpm).toBeCloseTo(90, 1);
   });
 
+  it('parses 4iiii-style CPS packets with pedal balance + crank revolutions and avoids low-cadence 0-rpm flicker at 4 Hz', () => {
+    // Flags: bit 0 (pedal power balance, 1B) + bit 5 (crank revs, 4B) = 0x0021
+    const buf = new ArrayBuffer(9);
+    const dv = new DataView(buf);
+    dv.setUint16(0, 0x0021, true);
+    dv.setInt16(2, 275, true); // 275 W
+    dv.setUint8(4, 100); // 50% balance
+    dv.setUint16(5, 42, true); // crank revs
+    dv.setUint16(7, 2048, true); // last crank event time
+
+    const parsed = parseCyclingPowerMeasurement(dv)!;
+    expect(parsed.powerW).toBe(275);
+    expect(parsed.crankRevs).toBe(42);
+    expect(parsed.lastCrankEventTime).toBe(2048);
+
+    // At 60 rpm (1 rev / 1.0 s) with 4 Hz notifications (250 ms apart), 3 identical packets arrive before next rev
+    let state = computeCrankCadenceRpm(null, 42, 2048, 1000).next;
+    for (const t of [1250, 1500, 1750]) {
+      const stale = computeCrankCadenceRpm(state, 42, 2048, t);
+      expect(stale.rpm).toBeNull(); // must not flicker to 0 rpm between pedal strokes
+      state = stale.next;
+    }
+    const nextRev = computeCrankCadenceRpm(state, 43, 3072, 2000);
+    expect(nextRev.rpm).toBeCloseTo(60, 1);
+
+    // After 2.5 s with no new crank revolutions, cadence drops cleanly to 0 rpm
+    const stopped = computeCrankCadenceRpm(nextRev.next, 43, 3072, 4600);
+    expect(stopped.rpm).toBe(0);
+  });
+
   it('encodes FTMS Control Point commands (Request Control, Start, ERG Target Power, SIM Params)', () => {
     expect(Array.from(encodeRequestControl())).toEqual([0x00]);
     expect(Array.from(encodeStartOrResume())).toEqual([0x07]);
