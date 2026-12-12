@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { buildRoute, type GpxPoint } from './route.ts';
+import { computeViaductBannerPlacement, createDrapedBannerGeometry } from './onyvaBanners.ts';
+import { buildRoute, sampleRoute, type GpxPoint } from './route.ts';
 import { isOnDeck } from './structureMeshes.ts';
-import { applyStructures, rampLength, type RouteStructure } from './structures.ts';
+import { VIADUCT_CLEARANCE_M, applyStructures, rampLength, type RouteStructure } from './structures.ts';
 import { RouteHeightField, VERGE_INNER_M, VERGE_OUTER_M, vergeHeight } from './terrain.ts';
 
 function straightRoute(lengthKm: number, ele: (km: number) => number) {
@@ -61,5 +62,56 @@ describe('bridge and underpass elevation profiles', () => {
     const deck = Math.round(1505 / route.step);
     expect(field.sideSurfaceAt(route.x[deck] + 6, route.z[deck], deck, 0)).toBeCloseTo(route.groundEle[deck], 2);
     expect(vergeHeight(22, 17, VERGE_OUTER_M + 10)).toBe(17);
+  });
+
+  it('places underpass banners facing approaching riders above viaduct clearance for both straight and skewed decks', () => {
+    const route = straightRoute(2, () => 20);
+    const sample = { x: 0, z: 0, ele: 0, heading: 0, grade: 0, radius: 10000, ground: 0 };
+    sampleRoute(route, 1000, sample);
+
+    // Route heads due north (0, -1); test both orientations of a skewed viaduct crossing
+    for (const [dirX, dirZ] of [
+      [1, 0],
+      [-1, 0],
+      [Math.SQRT1_2, Math.SQRT1_2],
+    ] as const) {
+      const st: RouteStructure = {
+        type: 'underpass',
+        s0: 980,
+        s1: 1020,
+        rise: -2.5,
+        crossX: sample.x,
+        crossZ: sample.z,
+        dirX,
+        dirZ,
+      };
+      const p = computeViaductBannerPlacement(route, st);
+      const routeDirX = Math.sin(sample.heading);
+      const routeDirZ = -Math.cos(sample.heading);
+
+      // Outward normal must face back toward approaching cyclists
+      expect(p.normalX * routeDirX + p.normalZ * routeDirZ).toBeLessThan(-0.3);
+      // Banner must sit on the approaching side of the crossing (z > crossZ when heading north)
+      expect(p.z).toBeGreaterThan(sample.z);
+      // Bottom of banner must stay at or above the viaduct clearance height above the dipped road
+      const roadLow = sample.ground + st.rise;
+      expect(p.y - p.height / 2).toBeCloseTo(roadLow + VIADUCT_CLEARANCE_M, 2);
+      // rotY aligns local +Z with (normalX, normalZ)
+      expect(Math.sin(p.rotY)).toBeCloseTo(p.normalX, 5);
+      expect(Math.cos(p.rotY)).toBeCloseTo(p.normalZ, 5);
+    }
+  });
+
+  it('creates a rippled cloth banner geometry with non-zero Z displacement', () => {
+    const geo = createDrapedBannerGeometry(5.2, 2.2, 1);
+    const pos = geo.getAttribute('position');
+    let minZ = Infinity;
+    let maxZ = -Infinity;
+    for (let i = 0; i < pos.count; i++) {
+      minZ = Math.min(minZ, pos.getZ(i));
+      maxZ = Math.max(maxZ, pos.getZ(i));
+    }
+    expect(maxZ - minZ).toBeGreaterThan(0.03);
+    expect(geo.getAttribute('normal').count).toBe(pos.count);
   });
 });

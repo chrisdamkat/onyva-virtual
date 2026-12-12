@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { AerialTerrainLayer } from './aerialTerrain.ts';
 import { ROUTE_ENV, biomeAt, type BiomeType } from './environment.ts';
+import { buildOnyvaRoadsideBanners } from './onyvaBanners.ts';
 import { buildMicroProps, createSkyDome, getFoliageResources } from './environmentPolish.ts';
 import { ALL_PRO_KITS, createProJerseyTexture, type JerseyPattern } from './kits.ts';
 import { ROAD_PROFILE, roadSegmentAt, smoothRoadHalfWidthAt } from './roadProfile.ts';
@@ -882,6 +883,9 @@ export class ChaingangScene {
     this.scene.add(buildRoadFurniture(route, ROAD_PROFILE, minS, maxS));
     this.scene.add(buildMicroProps(route, waypoints.collectionS, WARMUP_BGT_MAX_S, maxS, heightField, water));
     this.scene.add(buildBrabantScenery(route, minS, maxS, ROAD_NETWORK, water));
+    this.scene.add(
+      buildOnyvaRoadsideBanners(route, waypoints.collectionS, waypoints.startS, minS, maxS, ROAD_NETWORK, water),
+    );
 
     // Event gantries
     this.scene.add(buildGantry(route, waypoints.collectionS, 'ONYVA 19:00 COLLECTION', '#1d4ed8', '#ffffff'));
