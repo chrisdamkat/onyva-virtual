@@ -34,6 +34,7 @@ import type { TrainerTelemetry } from './trainer.ts';
 export interface HudCallbacks {
   onCycleCamera: () => CameraMode;
   onToggleTrainer?: () => void;
+  onExportActivity?: () => void;
 }
 
 export class ChaingangHud {
@@ -61,6 +62,7 @@ export class ChaingangHud {
   private readonly controlHintsEl: HTMLElement;
   private readonly camBtn: HTMLButtonElement;
   private readonly trainerBtn: HTMLButtonElement;
+  private readonly exportBtn: HTMLButtonElement;
   private trainerConnected = false;
   private readonly startGroupSelect: HTMLSelectElement;
   private readonly groupSpeedSlider: HTMLInputElement;
@@ -106,6 +108,7 @@ export class ChaingangHud {
               <button id="btn-skip-start">Main Start</button>
               <button id="btn-cam">Cam: Chase</button>
               <button id="btn-trainer" title="Connect Wahoo KICKR CORE or FTMS smart trainer via Bluetooth">Connect KICKR</button>
+              <button id="btn-export" disabled title="Export recorded ride as .tcx for Strava / Garmin Connect">Export TCX</button>
             </div>
           </div>
           <div class="panel minimap-panel" title="Click to toggle local map / route overview">
@@ -242,6 +245,7 @@ export class ChaingangHud {
     this.controlHintsEl = hud.querySelector('#hud-key-hints')!;
     this.camBtn = hud.querySelector('#btn-cam')!;
     this.trainerBtn = hud.querySelector('#btn-trainer')!;
+    this.exportBtn = hud.querySelector('#btn-export')!;
     this.startGroupSelect = hud.querySelector('#sel-group')!;
     this.groupSpeedSlider = hud.querySelector('#rng-group-speed')!;
     this.groupSpeedLabel = hud.querySelector('#lbl-group-speed')!;
@@ -282,6 +286,9 @@ export class ChaingangHud {
     });
     this.trainerBtn.addEventListener('click', () => {
       callbacks.onToggleTrainer?.();
+    });
+    this.exportBtn.addEventListener('click', () => {
+      callbacks.onExportActivity?.();
     });
 
     this.controlSlider.addEventListener('input', () => {
@@ -352,6 +359,10 @@ export class ChaingangHud {
     this.camBtn.textContent = names[mode];
   }
 
+  public setExportEnabled(enabled: boolean): void {
+    this.exportBtn.disabled = !enabled;
+  }
+
   public setTrainerStatus(t: Readonly<TrainerTelemetry>, sim: PelotonSim): void {
     const wasConnected = this.trainerConnected;
     this.trainerConnected = t.status === 'connected';
@@ -397,7 +408,7 @@ export class ChaingangHud {
       this.controlSlider.step = '1';
       this.controlSlider.value = String(sim.playerTargetCadenceRpm);
       this.controlHintsEl.innerHTML = this.trainerConnected
-        ? 'KICKR ERG: Trainer holds peloton wattage · Spin &gt;93 rpm to surge, &lt;87 rpm to ease · <kbd>C</kbd> Camera'
+        ? 'KICKR ERG: Locked in peloton slot · Required wattage sent to trainer · Toggle SIM: ROAD for free riding · <kbd>C</kbd> Camera'
         : '<kbd>W</kbd>/<kbd>S</kbd> Cadence &nbsp;·&nbsp; <kbd>R</kbd> 90 rpm &nbsp;·&nbsp; <kbd>Shift</kbd> Surge &nbsp;·&nbsp; <kbd>C</kbd> Camera';
     } else {
       this.controlDownBtn.textContent = '-20W';

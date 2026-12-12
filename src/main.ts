@@ -1,7 +1,8 @@
 import './style.css';
 import gpxRaw from '../ONYVA27.gpx?raw';
+import { ActivityRecorder, downloadTcxFile } from './activityExport.ts';
 import { ROUTE_ENV } from './environment.ts';
-import { createPelotonSim, stepPelotonSim } from './peloton.ts';
+import { NEUTRAL_CADENCE_RPM, createPelotonSim, stepPelotonSim } from './peloton.ts';
 import { AIR_DENSITY, DEFAULT_RIDER_AERO, computeApparentWind } from './physics.ts';
 import { ROAD_PROFILE } from './roadProfile.ts';
 import { ROAD_NETWORK } from './roads.ts';
@@ -50,6 +51,7 @@ function boot(): void {
   const viewport = document.querySelector<HTMLDivElement>('#viewport')!;
   const scene = new ChaingangScene(viewport, route, waypoints, sim.riders.length);
   const trainer = new SmartTrainer();
+  const recorder = new ActivityRecorder();
   const hud = new ChaingangHud(app, sim, {
     onCycleCamera: () => scene.cycleCamera(),
     onToggleTrainer: () => {
@@ -59,6 +61,18 @@ function boot(): void {
         void trainer.connect();
       }
     },
+    onExportActivity: () => {
+      if (!recorder.hasData) return;
+      const xml = recorder.toTcxXml({
+        name: `Onyva Virtual — Group ${sim.playerStartGroupId}`,
+      });
+      const filename = downloadTcxFile(xml);
+      const km = (sim.playerDistM / 1000).toFixed(2);
+      sim.notice = {
+        text: `Exported ${filename} (${recorder.pointCount} pts · ${km} km)`,
+        timeSec: sim.simTimeSec,
+      };
+    },
   });
 
   let prevTrainerStatus = trainer.telemetry.status;
@@ -67,6 +81,8 @@ function boot(): void {
     hud.setTrainerStatus(t, sim);
     if (t.status !== prevTrainerStatus) {
       if (t.status === 'connected') {
+        // Ensure neutral slot-lock in ERG mode so any natural pedaling cadence stays cleanly in the pack
+        sim.playerTargetCadenceRpm = NEUTRAL_CADENCE_RPM;
         const modeText = t.hasControl ? 'FTMS ERG & SIM control active' : 'power sensor active';
         sim.notice = { text: `Connected to ${t.deviceName ?? 'Smart Trainer'} (${modeText})`, timeSec: sim.simTimeSec };
       } else if (prevTrainerStatus === 'connected' && t.status === 'disconnected') {
@@ -128,10 +144,8 @@ function boot(): void {
     if (trainer.isConnected) {
       const t = trainer.telemetry;
       if (sim.ergMode) {
-        // In ERG mode, real cadence modulates pack position (spin >93 rpm to pull/surge, <87 rpm to ease)
-        if (t.cadenceRpm >= 25) {
-          sim.playerTargetCadenceRpm = Math.max(50, Math.min(120, Math.round(t.cadenceRpm)));
-        }
+        // ERG mode always stays locked in the rotating peloton slot at any cadence and sends required watts to KICKR
+        sim.playerTargetCadenceRpm = NEUTRAL_CADENCE_RPM;
       } else {
         // In SIM (road-feel) mode, real trainer watts drive the player directly
         sim.playerTargetPowerW = t.powerW;
@@ -178,10 +192,14 @@ function boot(): void {
       }
     }
 
+    // Record 1 Hz GPS + power + cadence activity telemetry
+    recorder.record(sim);
+
     scene.render(sim, rawDt);
 
     hudTimer += rawDt;
     if (hudTimer >= 0.05) {
+      hud.setExportEnabled(recorder.hasData);
       hud.update(sim);
       hudTimer = 0;
     }
