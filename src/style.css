@@ -114,6 +114,23 @@ button.active {
   border-color: #38bdf8;
 }
 
+button.trainer-connected {
+  background: #15803d;
+  border-color: #4ade80;
+  color: #f0fdf4;
+}
+
+button.trainer-connecting {
+  background: #92400e;
+  border-color: #fbbf24;
+  color: #fef3c7;
+}
+
+button:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
 /* Notice toast */
 .notice-wrap {
   position: fixed;
