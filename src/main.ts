@@ -139,6 +139,26 @@ function boot(): void {
   window.addEventListener('orientationchange', handleResize);
   window.visualViewport?.addEventListener('resize', handleResize);
 
+  // Keep mobile screens awake while riding (Screen Wake Lock API)
+  let wakeLock: WakeLockSentinel | null = null;
+  const acquireWakeLock = async (): Promise<void> => {
+    if (!('wakeLock' in navigator) || document.visibilityState !== 'visible' || wakeLock) return;
+    try {
+      const sentinel = await navigator.wakeLock.request('screen');
+      wakeLock = sentinel;
+      sentinel.addEventListener('release', () => {
+        if (wakeLock === sentinel) wakeLock = null;
+      });
+    } catch {
+      // Ignore if denied or unsupported in current context
+    }
+  };
+  window.addEventListener('pointerdown', () => void acquireWakeLock(), { once: true });
+  window.addEventListener('keydown', () => void acquireWakeLock(), { once: true });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') void acquireWakeLock();
+  });
+
   document.querySelector('#loading')?.remove();
 
   // Fixed 60 Hz physics loop decoupled from rendering
