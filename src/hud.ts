@@ -114,6 +114,7 @@ export class ChaingangHud {
                 <button id="btn-cam-mobile" type="button" title="Cycle camera">Cam</button>
                 <button id="btn-toggle-map" type="button" aria-pressed="false" title="Toggle minimap">Map</button>
                 <button id="btn-toggle-radar" type="button" aria-pressed="false" title="Toggle paceline radar">Radar</button>
+                <button id="btn-fullscreen-mobile" type="button" aria-pressed="false" aria-label="Toggle fullscreen" title="Toggle fullscreen">⛶</button>
                 <button id="btn-toggle-menu" type="button" aria-expanded="false" title="Ride controls &amp; settings">Menu</button>
               </div>
             </div>
@@ -122,6 +123,7 @@ export class ChaingangHud {
               <button id="btn-skip-rollout">Rollout</button>
               <button id="btn-skip-start">Main Start</button>
               <button id="btn-cam">Cam: Chase</button>
+              <button id="btn-fullscreen" type="button" aria-pressed="false" title="Toggle fullscreen">Fullscreen</button>
               <button id="btn-trainer" title="Connect Wahoo KICKR CORE or FTMS smart trainer via Bluetooth">Connect KICKR</button>
               <button id="btn-export" disabled title="Export recorded ride as .tcx for Strava / Garmin Connect">Export TCX</button>
             </div>
@@ -327,6 +329,34 @@ export class ChaingangHud {
       this.mobileMenuBtn.classList.toggle('active', open);
       this.mobileMenuBtn.setAttribute('aria-expanded', String(open));
     });
+
+    const fullscreenBtns = [
+      hud.querySelector<HTMLButtonElement>('#btn-fullscreen')!,
+      hud.querySelector<HTMLButtonElement>('#btn-fullscreen-mobile')!,
+    ];
+    const canFullscreen = Boolean(document.fullscreenEnabled && document.documentElement.requestFullscreen);
+    if (!canFullscreen) {
+      for (const btn of fullscreenBtns) btn.hidden = true;
+    } else {
+      const syncFullscreen = () => {
+        const active = Boolean(document.fullscreenElement);
+        for (const btn of fullscreenBtns) {
+          btn.classList.toggle('active', active);
+          btn.setAttribute('aria-pressed', String(active));
+        }
+        fullscreenBtns[0].textContent = active ? 'Exit Full' : 'Fullscreen';
+      };
+      const toggleFullscreen = () => {
+        if (document.fullscreenElement) {
+          void document.exitFullscreen().catch(() => {});
+        } else {
+          void document.documentElement.requestFullscreen({ navigationUI: 'hide' }).catch(() => {});
+        }
+      };
+      for (const btn of fullscreenBtns) btn.addEventListener('click', toggleFullscreen);
+      document.addEventListener('fullscreenchange', syncFullscreen);
+      syncFullscreen();
+    }
 
     this.trainerBtn.addEventListener('click', () => {
       callbacks.onToggleTrainer?.();
