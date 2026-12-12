@@ -299,12 +299,32 @@ export interface FoliageResources {
   oakCanopyGeo: THREE.BufferGeometry;
   pineTrunkGeo: THREE.BufferGeometry;
   pineCanopyGeo: THREE.BufferGeometry;
+  shrubCanopyGeo: THREE.BufferGeometry;
+  treeShadowGeo: THREE.BufferGeometry;
   barkMat: THREE.MeshLambertMaterial;
   oakLeafMat: THREE.MeshLambertMaterial;
   pineLeafMat: THREE.MeshLambertMaterial;
+  treeShadowMat: THREE.MeshBasicMaterial;
 }
 
 let cachedFoliage: FoliageResources | null = null;
+
+/** Soft radial ground-contact ambient-occlusion disc for tree trunks. */
+function createTreeShadowTexture(): THREE.CanvasTexture {
+  const c = document.createElement('canvas');
+  c.width = 64;
+  c.height = 64;
+  const ctx = c.getContext('2d')!;
+  const grad = ctx.createRadialGradient(32, 32, 2, 32, 32, 31);
+  grad.addColorStop(0, 'rgba(18, 22, 16, 0.44)');
+  grad.addColorStop(0.55, 'rgba(18, 22, 16, 0.22)');
+  grad.addColorStop(1, 'rgba(18, 22, 16, 0)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, 64, 64);
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
 
 /**
  * Shared alpha-tested crossed-card foliage geometries & materials (0 KB asset weight,
@@ -313,27 +333,27 @@ let cachedFoliage: FoliageResources | null = null;
 export function getFoliageResources(): FoliageResources {
   if (cachedFoliage) return cachedFoliage;
 
-  // Oak trunk with subtle Y-fork branches near the crown
-  const mainStem = new THREE.CylinderGeometry(0.14, 0.27, 4.4, 7);
-  mainStem.translate(0, 2.2, 0);
-  const b1 = new THREE.CylinderGeometry(0.07, 0.13, 2.2, 5);
+  // Oak trunk with subtle root flare and Y-fork branches near the crown
+  const mainStem = new THREE.CylinderGeometry(0.15, 0.30, 4.8, 7);
+  mainStem.translate(0, 2.4, 0);
+  const b1 = new THREE.CylinderGeometry(0.07, 0.14, 2.4, 5);
   b1.rotateZ(0.45);
-  b1.translate(-0.45, 4.5, 0.12);
-  const b2 = new THREE.CylinderGeometry(0.07, 0.13, 2.1, 5);
+  b1.translate(-0.5, 4.9, 0.12);
+  const b2 = new THREE.CylinderGeometry(0.07, 0.14, 2.3, 5);
   b2.rotateZ(-0.42);
   b2.rotateY(0.9);
-  b2.translate(0.42, 4.45, -0.18);
+  b2.translate(0.46, 4.85, -0.18);
   const oakTrunkGeo = mergeTexturedGeometries([mainStem, b1, b2]);
 
-  // Multi-card organic oak crown (5 intersecting tilted foliage planes -> lush 3D volume from all angles)
+  // Multi-card organic oak crown (5 intersecting tilted foliage planes -> lush overarching 3D volume)
   const oakPlanes: THREE.BufferGeometry[] = [];
   const cardSpecs: Array<[number, number, number, number, number, number, number]> = [
     // [w, h, x, y, z, rotY, tiltX]
-    [5.4, 4.8, 0, 5.7, 0, 0, 0.08],
-    [5.4, 4.8, 0, 5.7, 0, Math.PI / 3, -0.08],
-    [5.4, 4.8, 0, 5.7, 0, (Math.PI * 2) / 3, 0.06],
-    [4.4, 3.8, 0.65, 4.85, 0.45, 0.5, 0.28],
-    [4.4, 3.8, -0.65, 5.1, -0.45, 2.1, -0.25],
+    [6.4, 5.4, 0, 6.2, 0, 0, 0.08],
+    [6.4, 5.4, 0, 6.2, 0, Math.PI / 3, -0.08],
+    [6.4, 5.4, 0, 6.2, 0, (Math.PI * 2) / 3, 0.06],
+    [5.2, 4.2, 0.78, 5.2, 0.52, 0.5, 0.28],
+    [5.2, 4.2, -0.78, 5.45, -0.52, 2.1, -0.25],
   ];
   for (const [w, h, x, y, z, ry, rx] of cardSpecs) {
     const p = new THREE.PlaneGeometry(w, h);
@@ -344,7 +364,7 @@ export function getFoliageResources(): FoliageResources {
     const nAttr = p.attributes.normal;
     for (let i = 0; i < nAttr.count; i++) {
       const py = p.attributes.position.getY(i);
-      const ny = py > 5.5 ? 0.85 : 0.35;
+      const ny = py > 6.0 ? 0.85 : 0.35;
       const nx = p.attributes.position.getX(i) * 0.2;
       const nz = p.attributes.position.getZ(i) * 0.2;
       const inv = 1 / Math.hypot(nx, ny, nz);
@@ -355,14 +375,14 @@ export function getFoliageResources(): FoliageResources {
   const oakCanopyGeo = mergeTexturedGeometries(oakPlanes);
 
   // Pine trunk + 3 crossed alpha-tested bough planes
-  const pineTrunkGeo = new THREE.CylinderGeometry(0.11, 0.22, 4.2, 6);
-  pineTrunkGeo.translate(0, 2.1, 0);
+  const pineTrunkGeo = new THREE.CylinderGeometry(0.11, 0.24, 4.4, 6);
+  pineTrunkGeo.translate(0, 2.2, 0);
 
   const pinePlanes: THREE.BufferGeometry[] = [];
   for (let k = 0; k < 3; k++) {
-    const p = new THREE.PlaneGeometry(4.4, 7.2);
+    const p = new THREE.PlaneGeometry(4.6, 7.6);
     p.rotateY((k * Math.PI) / 3);
-    p.translate(0, 5.4, 0);
+    p.translate(0, 5.6, 0);
     const nAttr = p.attributes.normal;
     for (let i = 0; i < nAttr.count; i++) {
       nAttr.setXYZ(i, 0, 0.8, 0.6);
@@ -370,6 +390,24 @@ export function getFoliageResources(): FoliageResources {
     pinePlanes.push(p);
   }
   const pineCanopyGeo = mergeTexturedGeometries(pinePlanes);
+
+  // Low roadside shrub / forest underbrush / hedge cluster (3 crossed alpha-tested planes, reuses oakLeafMat)
+  const shrubPlanes: THREE.BufferGeometry[] = [];
+  for (let k = 0; k < 3; k++) {
+    const p = new THREE.PlaneGeometry(2.6, 1.85);
+    p.rotateY((k * Math.PI) / 3 + 0.25);
+    p.translate(0, 0.82, 0);
+    const nAttr = p.attributes.normal;
+    for (let i = 0; i < nAttr.count; i++) {
+      nAttr.setXYZ(i, 0, 0.85, 0.52);
+    }
+    shrubPlanes.push(p);
+  }
+  const shrubCanopyGeo = mergeTexturedGeometries(shrubPlanes);
+
+  // Soft ground-contact AO shadow disc under tree trunks
+  const treeShadowGeo = new THREE.PlaneGeometry(4.4, 4.4);
+  treeShadowGeo.rotateX(-Math.PI / 2);
 
   const barkMat = new THREE.MeshLambertMaterial({ map: createBarkTexture() });
   const oakLeafMat = new THREE.MeshLambertMaterial({
@@ -382,15 +420,26 @@ export function getFoliageResources(): FoliageResources {
     alphaTest: 0.38,
     side: THREE.DoubleSide,
   });
+  const treeShadowMat = new THREE.MeshBasicMaterial({
+    map: createTreeShadowTexture(),
+    transparent: true,
+    depthWrite: false,
+    polygonOffset: true,
+    polygonOffsetFactor: -1,
+    polygonOffsetUnits: -1,
+  });
 
   cachedFoliage = {
     oakTrunkGeo,
     oakCanopyGeo,
     pineTrunkGeo,
     pineCanopyGeo,
+    shrubCanopyGeo,
+    treeShadowGeo,
     barkMat,
     oakLeafMat,
     pineLeafMat,
+    treeShadowMat,
   };
   return cachedFoliage;
 }
@@ -739,3 +788,166 @@ export function buildMicroProps(
 
   return group;
 }
+
+/**
+ * Lightweight 1-draw-call distant Brabant treeline silhouette ring (oak/pine houtwallen) that
+ * follows the camera so flat polder and airport horizons dissolve naturally into the evening haze.
+ */
+export function createHorizonTreeline(): {
+  mesh: THREE.Mesh;
+  update: (px: number, groundY: number, pz: number) => void;
+} {
+  const w = 1024;
+  const h = 128;
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  const ctx = c.getContext('2d')!;
+  ctx.clearRect(0, 0, w, h);
+
+  const rand = mulberry32(2027);
+  // Subtle lower haze base band so treeline sits solidly on the terrain horizon
+  ctx.fillStyle = '#4c6348';
+  ctx.fillRect(0, h - 20, w, 20);
+
+  // Overlapping rolling tree-crown clusters across the 360-degree horizon
+  for (let i = 0; i < 190; i++) {
+    const cx = rand() * w;
+    const crownH = 14 + rand() * 52;
+    const crownW = 14 + rand() * 34;
+    const shade = Math.floor(rand() * 24);
+    ctx.fillStyle = `rgb(${68 + shade}, ${92 + shade}, ${66 + Math.floor(shade * 0.8)})`;
+    // Wrap seamlessly at x=0 / x=w
+    for (const ox of [0, -w, w]) {
+      ctx.beginPath();
+      ctx.ellipse(cx + ox, h - 14 - crownH * 0.35, crownW, crownH * 0.65, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.repeat.set(3, 1);
+  tex.colorSpace = THREE.SRGBColorSpace;
+
+  const radius = 580;
+  const height = 44;
+  const geo = new THREE.CylinderGeometry(radius, radius, height, 48, 1, true);
+  const mat = new THREE.MeshBasicMaterial({
+    map: tex,
+    alphaTest: 0.35,
+    side: THREE.BackSide,
+    fog: true,
+    depthWrite: true,
+  });
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.frustumCulled = false;
+
+  return {
+    mesh,
+    update(px: number, groundY: number, pz: number) {
+      mesh.position.set(px, groundY + height * 0.36, pz);
+    },
+  };
+}
+
+let cachedConcreteTex: THREE.CanvasTexture | null = null;
+
+/** Shared procedural weathered concrete texture (formwork seams + subtle rain streaks) for bridges & viaducts. */
+export function createWeatheredConcreteTexture(): THREE.CanvasTexture {
+  if (cachedConcreteTex) return cachedConcreteTex;
+  const c = document.createElement('canvas');
+  c.width = 256;
+  c.height = 256;
+  const ctx = c.getContext('2d')!;
+  ctx.fillStyle = '#adb2b8';
+  ctx.fillRect(0, 0, 256, 256);
+
+  const rand = mulberry32(7331);
+  // Subtle aggregate speckle
+  for (let i = 0; i < 1800; i++) {
+    const v = 148 + Math.floor(rand() * 44);
+    ctx.fillStyle = `rgba(${v},${v},${v - 2},0.35)`;
+    ctx.fillRect(rand() * 256, rand() * 256, 2 + rand() * 2, 2);
+  }
+  // Vertical formwork panel joints + soft rain weathering streaks
+  ctx.strokeStyle = 'rgba(65, 70, 76, 0.28)';
+  ctx.lineWidth = 2;
+  for (let x = 0; x < 256; x += 64) {
+    ctx.beginPath();
+    ctx.moveTo(x, 0);
+    ctx.lineTo(x, 256);
+    ctx.stroke();
+  }
+  for (let i = 0; i < 28; i++) {
+    const sx = rand() * 256;
+    const len = 60 + rand() * 160;
+    const grad = ctx.createLinearGradient(sx, 0, sx, len);
+    grad.addColorStop(0, 'rgba(55, 60, 66, 0.18)');
+    grad.addColorStop(1, 'rgba(55, 60, 66, 0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(sx, 0, 3 + rand() * 5, len);
+  }
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(3, 1);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
+  cachedConcreteTex = tex;
+  return tex;
+}
+
+/** Procedural Dutch red-and-white roadside culvert marker (duikerbord) texture. */
+export function createDuikerbordTexture(): THREE.CanvasTexture {
+  const c = document.createElement('canvas');
+  c.width = 64;
+  c.height = 32;
+  const ctx = c.getContext('2d')!;
+  ctx.fillStyle = '#f8fafc';
+  ctx.fillRect(0, 0, 64, 32);
+  ctx.fillStyle = '#dc2626';
+  for (let x = -16; x < 80; x += 24) {
+    ctx.beginPath();
+    ctx.moveTo(x, 32);
+    ctx.lineTo(x + 12, 32);
+    ctx.lineTo(x + 22, 0);
+    ctx.lineTo(x + 10, 0);
+    ctx.closePath();
+    ctx.fill();
+  }
+  ctx.strokeStyle = '#1e293b';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(1, 1, 62, 30);
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+/** Procedural Dutch yellow-diamond B1 priority road sign texture. */
+export function createB1PrioritySignTexture(): THREE.CanvasTexture {
+  const c = document.createElement('canvas');
+  c.width = 96;
+  c.height = 96;
+  const ctx = c.getContext('2d')!;
+  ctx.clearRect(0, 0, 96, 96);
+  ctx.save();
+  ctx.translate(48, 48);
+  ctx.rotate(Math.PI / 4);
+  ctx.fillStyle = '#f8fafc';
+  ctx.fillRect(-31, -31, 62, 62);
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = 3;
+  ctx.strokeRect(-31, -31, 62, 62);
+  ctx.fillStyle = '#facc15';
+  ctx.fillRect(-20, -20, 40, 40);
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(-20, -20, 40, 40);
+  ctx.restore();
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+

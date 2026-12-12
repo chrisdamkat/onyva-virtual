@@ -5,7 +5,7 @@ import type { RouteHeightField } from './terrain.ts';
 
 const WMTS_BASE = 'https://service.pdok.nl/hwh/luchtfotorgb/wmts/v1_0/Actueel_orthoHR/EPSG:3857';
 const ZOOM = 17; // ~190 m x 190 m per tile in Eindhoven (~0.74 m/px)
-const GRID_RADIUS = 2; // 5x5 tiles = ~950 m x 950 m around rider
+const DEFAULT_GRID_RADIUS = 2; // 5x5 tiles = ~950 m x 950 m around rider (1 = 3x3 on mobile)
 const TILE_SEGMENTS = 14;
 const MAX_CACHED_TILES = 64;
 
@@ -50,6 +50,7 @@ export class AerialTerrainLayer {
   private readonly water: WaterIndex;
   private readonly loader: THREE.TextureLoader;
   private readonly maxAniso: number;
+  private readonly gridRadius: number;
   private readonly cache = new Map<string, CachedTile>();
   private lastCenterKey = '';
   private tick = 0;
@@ -59,11 +60,13 @@ export class AerialTerrainLayer {
     heightField: RouteHeightField,
     water: WaterIndex,
     maxAnisotropy: number,
+    gridRadius = DEFAULT_GRID_RADIUS,
   ) {
     this.route = route;
     this.heightField = heightField;
     this.water = water;
     this.maxAniso = Math.min(8, Math.max(2, maxAnisotropy));
+    this.gridRadius = Math.max(1, gridRadius);
     this.loader = new THREE.TextureLoader();
     this.loader.setCrossOrigin('anonymous');
   }
@@ -78,8 +81,8 @@ export class AerialTerrainLayer {
     this.tick++;
 
     const needed = new Set<string>();
-    for (let dx = -GRID_RADIUS; dx <= GRID_RADIUS; dx++) {
-      for (let dy = -GRID_RADIUS; dy <= GRID_RADIUS; dy++) {
+    for (let dx = -this.gridRadius; dx <= this.gridRadius; dx++) {
+      for (let dy = -this.gridRadius; dy <= this.gridRadius; dy++) {
         const cx = tx + dx;
         const cy = ty + dy;
         const key = `${ZOOM}/${cx}/${cy}`;
