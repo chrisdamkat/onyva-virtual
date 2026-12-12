@@ -285,7 +285,13 @@ function buildJunctions(network: RoadNetwork, route: Route, startS: number, endS
       dummy.updateMatrix();
       poleInst.setMatrixAt(i, dummy.matrix);
 
-      dummy.position.set(b.x, b.y + 2.08, b.z);
+      // Mount sign face cleanly in front of the pole (local +Z -> facing approaching riders)
+      const frontOffset = 0.055;
+      dummy.position.set(
+        b.x + Math.sin(b.rot) * frontOffset,
+        b.y + 2.08,
+        b.z + Math.cos(b.rot) * frontOffset,
+      );
       dummy.updateMatrix();
       boardInst.setMatrixAt(i, dummy.matrix);
     }
@@ -361,8 +367,12 @@ function createRoadsideSign(
   g.position.set(world.x, baseY, world.z);
   g.rotation.y = -sample.heading;
 
-  const poleH = small ? 2.4 : 2.7;
-  const poleGeo = new THREE.CylinderGeometry(small ? 0.04 : 0.055, small ? 0.04 : 0.055, poleH, 6);
+  const poleR = small ? 0.04 : 0.055;
+  const boardH = small ? 0.26 : 0.72;
+  const boardD = small ? 0.04 : 0.07;
+  const boardY = small ? 2.3 : 2.45;
+  const poleH = boardY + boardH * 0.3;
+  const poleGeo = new THREE.CylinderGeometry(poleR, poleR, poleH, 6);
   const poleMat = new THREE.MeshLambertMaterial({ color: 0xcbd5e1 });
   const pole = new THREE.Mesh(poleGeo, poleMat);
   pole.position.set(0, poleH / 2, 0);
@@ -370,12 +380,13 @@ function createRoadsideSign(
   const boardW = small
     ? Math.min(1.9, Math.max(0.9, label.length * 0.085 + 0.3))
     : Math.min(3.4, Math.max(2.0, label.length * 0.145 + 0.6));
-  const boardGeo = new THREE.BoxGeometry(boardW, small ? 0.26 : 0.72, small ? 0.04 : 0.07);
+  const boardGeo = new THREE.BoxGeometry(boardW, boardH, boardD);
   const boardMat = new THREE.MeshLambertMaterial({
     map: createBannerTexture(label, bgColor, fgColor, small),
   });
   const board = new THREE.Mesh(boardGeo, boardMat);
-  board.position.set(0, small ? poleH - 0.1 : 2.45, 0);
+  // Mount board in front of the pole (+Z faces approaching riders) so the pole never pokes through
+  board.position.set(0, boardY, poleR + boardD / 2 + 0.01);
 
   g.add(pole, board);
   return g;

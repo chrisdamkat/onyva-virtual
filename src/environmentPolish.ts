@@ -719,8 +719,13 @@ export function buildMicroProps(
       dummy.updateMatrix();
       poleInst.setMatrixAt(i, dummy.matrix);
 
-      // Face approaching cyclists (+Z in rider frame = toward rear/camera)
-      dummy.position.set(world.x, y + 2.2, world.z);
+      // Mount G11 disc cleanly in front of the pole (+Z in rider frame = toward approaching cyclists)
+      const frontOffset = 0.055;
+      dummy.position.set(
+        world.x - Math.sin(sample.heading) * frontOffset,
+        y + 2.2,
+        world.z + Math.cos(sample.heading) * frontOffset,
+      );
       dummy.rotation.set(0, -sample.heading, 0);
       dummy.updateMatrix();
       discInst.setMatrixAt(i, dummy.matrix);
