@@ -44,6 +44,9 @@ export class ChaingangHud {
   private readonly groupBadgeEl: HTMLElement;
   private readonly noticeEl: HTMLElement;
   private readonly powerValEl: HTMLElement;
+  private readonly targetPowerRowEl: HTMLElement;
+  private readonly targetPowerValEl: HTMLElement;
+  private readonly powerDeltaEl: HTMLElement;
   private readonly wkgValEl: HTMLElement;
   private readonly speedValEl: HTMLElement;
   private readonly cadenceValEl: HTMLElement;
@@ -71,6 +74,7 @@ export class ChaingangHud {
   private readonly minimapPanelEl: HTMLElement;
   private readonly radarPanelEl: HTMLElement;
   private trainerConnected = false;
+  private trainerHasControl = false;
   private readonly startGroupSelect: HTMLSelectElement;
   private readonly groupSpeedSlider: HTMLInputElement;
   private readonly groupSpeedLabel: HTMLElement;
@@ -84,7 +88,7 @@ export class ChaingangHud {
   private readonly powerGraphCanvas: HTMLCanvasElement;
   private readonly powerGraphCtx: CanvasRenderingContext2D;
   private readonly powerAvgEl: HTMLElement;
-  private readonly powerHistory: Array<{ t: number; w: number }> = [];
+  private readonly powerHistory: Array<{ t: number; w: number; targetW: number | null }> = [];
   private lastPowerSampleT = -Infinity;
   private readonly minimapCanvas: HTMLCanvasElement;
   private readonly minimapCtx: CanvasRenderingContext2D;
@@ -124,7 +128,7 @@ export class ChaingangHud {
               <button id="btn-skip-start">Main Start</button>
               <button id="btn-cam">Cam: Chase</button>
               <button id="btn-fullscreen" type="button" aria-pressed="false" title="Toggle fullscreen">Fullscreen</button>
-              <button id="btn-trainer" title="Connect Wahoo KICKR CORE or FTMS smart trainer via Bluetooth">Connect KICKR</button>
+              <button id="btn-trainer" title="Connect smart trainer (KICKR / FTMS) or power meter (4iiii / BLE) via Bluetooth">Connect BLE</button>
               <button id="btn-export" disabled title="Export recorded ride as .tcx for Strava / Garmin Connect">Export TCX</button>
             </div>
           </div>
@@ -169,6 +173,11 @@ export class ChaingangHud {
           <div class="primary-metrics">
             <div>
               <div class="metric-val"><span id="hud-power">0</span><span class="metric-unit">W</span></div>
+              <div class="power-target-row" id="hud-target-power-row" hidden>
+                <span class="power-target-label">Target</span>
+                <span class="power-target-val" id="hud-target-power">0</span><span class="metric-unit">W</span>
+                <span class="power-delta" id="hud-power-delta"></span>
+              </div>
               <div class="metric-sub" id="hud-wkg">0.0 W/kg</div>
             </div>
             <div>
@@ -245,6 +254,9 @@ export class ChaingangHud {
     this.groupBadgeEl = hud.querySelector('#hud-group')!;
     this.noticeEl = hud.querySelector('#hud-notice')!;
     this.powerValEl = hud.querySelector('#hud-power')!;
+    this.targetPowerRowEl = hud.querySelector('#hud-target-power-row')!;
+    this.targetPowerValEl = hud.querySelector('#hud-target-power')!;
+    this.powerDeltaEl = hud.querySelector('#hud-power-delta')!;
     this.wkgValEl = hud.querySelector('#hud-wkg')!;
     this.speedValEl = hud.querySelector('#hud-speed')!;
     this.cadenceValEl = hud.querySelector('#hud-cadence')!;
@@ -412,6 +424,7 @@ export class ChaingangHud {
     this.surgeBtn.addEventListener('lostpointercapture', endSurge);
     this.surgeBtn.addEventListener('contextmenu', (e) => e.preventDefault());
     this.ergModeBtn.addEventListener('click', () => {
+      if (this.trainerConnected && !this.trainerHasControl) return;
       sim.ergMode = !sim.ergMode;
       this.syncErgControls(sim);
     });
@@ -466,7 +479,9 @@ export class ChaingangHud {
 
   public setTrainerStatus(t: Readonly<TrainerTelemetry>, sim: PelotonSim): void {
     const wasConnected = this.trainerConnected;
+    const hadControl = this.trainerHasControl;
     this.trainerConnected = t.status === 'connected';
+    this.trainerHasControl = t.status === 'connected' && t.hasControl;
     this.trainerBtn.classList.remove('trainer-connected', 'trainer-connecting');
     this.mobileMenuBtn.classList.toggle('trainer-connected', this.trainerConnected);
 
@@ -481,30 +496,40 @@ export class ChaingangHud {
     } else if (t.status === 'connected') {
       this.trainerBtn.disabled = false;
       this.trainerBtn.classList.add('trainer-connected');
-      const shortName = (t.deviceName ?? 'KICKR').slice(0, 14);
+      const shortName = (t.deviceName ?? (t.hasControl ? 'KICKR' : 'PM')).slice(0, 14);
       this.trainerBtn.textContent = `${shortName} · ${Math.round(t.powerW)}W`;
-      this.trainerBtn.title = `Connected to ${t.deviceName ?? 'Smart Trainer'}${t.hasControl ? ' (FTMS control active)' : ' (power only)'} — click to disconnect`;
+      this.trainerBtn.title = `Connected to ${t.deviceName ?? 'Power Sensor'}${t.hasControl ? ' (FTMS control active)' : ' (Power meter — no ERG)'} — click to disconnect`;
     } else {
       this.trainerBtn.disabled = false;
-      this.trainerBtn.textContent = 'Connect KICKR';
-      this.trainerBtn.title = 'Connect Wahoo KICKR CORE or FTMS smart trainer via Bluetooth';
+      this.trainerBtn.textContent = 'Connect BLE';
+      this.trainerBtn.title = 'Connect smart trainer (KICKR / FTMS) or power meter (4iiii / BLE) via Bluetooth';
     }
 
-    if (wasConnected !== this.trainerConnected) {
+    if (wasConnected !== this.trainerConnected || hadControl !== this.trainerHasControl) {
       this.syncErgControls(sim);
     }
   }
 
   private syncErgControls(sim: PelotonSim): void {
-    this.ergModeBtn.textContent = sim.ergMode
-      ? 'ERG: ON'
-      : this.trainerConnected
-        ? 'SIM: ROAD'
-        : 'ERG: OFF';
-    this.ergModeBtn.classList.toggle('active', sim.ergMode);
+    const isPowerMeterOnly = this.trainerConnected && !this.trainerHasControl;
+    this.ergModeBtn.disabled = isPowerMeterOnly;
+    this.ergModeBtn.textContent = isPowerMeterOnly
+      ? 'PM: NO ERG'
+      : sim.ergMode
+        ? 'ERG: ON'
+        : this.trainerConnected
+          ? 'SIM: ROAD'
+          : 'ERG: OFF';
+    this.ergModeBtn.title = isPowerMeterOnly
+      ? 'Power meter only — match target wattage manually to stay in position'
+      : 'Toggle ERG mode';
+    this.ergModeBtn.classList.toggle('active', !isPowerMeterOnly && sim.ergMode);
     this.controlResetBtn.hidden = !sim.ergMode || this.trainerConnected;
     this.surgeBtn.hidden = this.trainerConnected;
-    if (sim.ergMode) {
+    this.controlSlider.disabled = this.trainerConnected;
+    this.controlDownBtn.disabled = this.trainerConnected;
+    this.controlUpBtn.disabled = this.trainerConnected;
+    if (sim.ergMode && !isPowerMeterOnly) {
       this.controlDownBtn.textContent = '-5 rpm';
       this.controlUpBtn.textContent = '+5 rpm';
       this.controlSlider.min = '50';
@@ -521,9 +546,11 @@ export class ChaingangHud {
       this.controlSlider.max = '650';
       this.controlSlider.step = '5';
       this.controlSlider.value = String(sim.playerTargetPowerW);
-      this.controlHintsEl.innerHTML = this.trainerConnected
-        ? 'KICKR SIM: Live road grade, headwind &amp; draft sent to trainer · Shift gears naturally · <kbd>C</kbd> Camera'
-        : '<kbd>W</kbd>/<kbd>S</kbd> Power &nbsp;·&nbsp; <kbd>Shift</kbd>/<kbd>Space</kbd> Surge &nbsp;·&nbsp; <kbd>C</kbd> Camera';
+      this.controlHintsEl.innerHTML = isPowerMeterOnly
+        ? 'Power Meter (no ERG): Match target wattage to hold your position in the pack · <kbd>C</kbd> Camera'
+        : this.trainerConnected
+          ? 'KICKR SIM: Live road grade, headwind &amp; draft sent to trainer · Shift gears naturally · <kbd>C</kbd> Camera'
+          : '<kbd>W</kbd>/<kbd>S</kbd> Power &nbsp;·&nbsp; <kbd>Shift</kbd>/<kbd>Space</kbd> Surge &nbsp;·&nbsp; <kbd>C</kbd> Camera';
     }
   }
 
@@ -583,13 +610,34 @@ export class ChaingangHud {
 
     // Telemetry
     const riderKg = DEFAULT_RIDER_AERO.massKg - 8;
-    this.powerValEl.textContent = String(Math.round(p.powerW));
-    if (sim.ergMode && p.phase !== 'assembly') {
-      const cadDiff = sim.playerTargetCadenceRpm - NEUTRAL_CADENCE_RPM;
-      const cadSign = cadDiff >= 0 ? '+' : '';
-      this.wkgValEl.textContent = `${(p.powerW / riderKg).toFixed(2)} W/kg · ERG ${Math.round(sim.playerErgBaseW)}W (${cadSign}${cadDiff} rpm)`;
-    } else {
+    const inputW = Math.round(p.powerW);
+    this.powerValEl.textContent = String(inputW);
+    if (!sim.ergMode && sim.playerHoldPowerW !== null && p.phase !== 'assembly' && p.phase !== 'finished') {
+      const targetW = Math.round(sim.playerHoldPowerW);
+      const deltaW = inputW - targetW;
+      this.targetPowerRowEl.hidden = false;
+      this.targetPowerValEl.textContent = String(targetW);
+      const sign = deltaW >= 0 ? '+' : '';
+      this.powerDeltaEl.textContent = `${sign}${deltaW}W`;
+      if (Math.abs(deltaW) <= 12) {
+        this.powerDeltaEl.style.color = '#4ade80';
+      } else if (deltaW < -35) {
+        this.powerDeltaEl.style.color = '#f87171';
+      } else if (deltaW < -12) {
+        this.powerDeltaEl.style.color = '#fbbf24';
+      } else {
+        this.powerDeltaEl.style.color = '#38bdf8';
+      }
       this.wkgValEl.textContent = `${(p.powerW / riderKg).toFixed(2)} W/kg`;
+    } else {
+      this.targetPowerRowEl.hidden = true;
+      if (sim.ergMode && p.phase !== 'assembly') {
+        const cadDiff = sim.playerTargetCadenceRpm - NEUTRAL_CADENCE_RPM;
+        const cadSign = cadDiff >= 0 ? '+' : '';
+        this.wkgValEl.textContent = `${(p.powerW / riderKg).toFixed(2)} W/kg · ERG ${Math.round(sim.playerErgBaseW)}W (${cadSign}${cadDiff} rpm)`;
+      } else {
+        this.wkgValEl.textContent = `${(p.powerW / riderKg).toFixed(2)} W/kg`;
+      }
     }
     this.speedValEl.textContent = (p.speed * 3.6).toFixed(1);
     const avgKmh = sim.playerRideSec > 3 ? (sim.playerDistM / sim.playerRideSec) * 3.6 : 0;
@@ -1006,7 +1054,11 @@ export class ChaingangHud {
       this.lastPowerSampleT = -Infinity;
     }
     if (now - this.lastPowerSampleT >= 0.5) {
-      this.powerHistory.push({ t: now, w: sim.player.powerW });
+      this.powerHistory.push({
+        t: now,
+        w: sim.player.powerW,
+        targetW: !sim.ergMode ? sim.playerHoldPowerW : null,
+      });
       this.lastPowerSampleT = now;
       const cutoff = now - windowSec;
       while (this.powerHistory.length > 0 && this.powerHistory[0].t < cutoff) {
@@ -1015,7 +1067,11 @@ export class ChaingangHud {
     }
 
     const avgW = sim.playerRideSec > 1 ? sim.playerEnergyJ / sim.playerRideSec : 0;
-    this.powerAvgEl.textContent = `Avg ${Math.round(avgW)} W`;
+    if (!sim.ergMode && sim.playerHoldPowerW !== null) {
+      this.powerAvgEl.textContent = `Target ${Math.round(sim.playerHoldPowerW)} W · Avg ${Math.round(avgW)} W`;
+    } else {
+      this.powerAvgEl.textContent = `Avg ${Math.round(avgW)} W`;
+    }
 
     const ctx = this.powerGraphCtx;
     const w = this.powerGraphCanvas.width;
@@ -1029,7 +1085,9 @@ export class ChaingangHud {
     // Dynamic ceiling: at least 500 W, expands smoothly for big sprints
     let maxW = 500;
     for (let i = 0; i < this.powerHistory.length; i++) {
-      if (this.powerHistory[i].w > maxW) maxW = Math.ceil(this.powerHistory[i].w / 100) * 100;
+      const pt = this.powerHistory[i];
+      const peak = pt.targetW !== null ? Math.max(pt.w, pt.targetW) : pt.w;
+      if (peak > maxW) maxW = Math.ceil(peak / 100) * 100;
     }
 
     // Horizontal reference grid lines (150 W, 300 W, 450 W)
@@ -1073,6 +1131,32 @@ export class ChaingangHud {
       ctx.stroke();
       ctx.setLineDash([]);
     }
+
+    // Target hold-power curve overlaid when riding without ERG (e.g. 4iiii power meter / SIM / manual)
+    ctx.strokeStyle = '#facc15';
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    let drawingTarget = false;
+    for (let i = 0; i < this.powerHistory.length; i++) {
+      const pt = this.powerHistory[i];
+      if (pt.targetW === null) {
+        drawingTarget = false;
+        continue;
+      }
+      const x = ((pt.t - startT) / windowSec) * w;
+      if (x < -barW || x > w) {
+        drawingTarget = false;
+        continue;
+      }
+      const y = h - Math.min(1, pt.targetW / maxW) * (h - 6) - 2;
+      if (!drawingTarget) {
+        ctx.moveTo(x, y);
+        drawingTarget = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
+    }
+    ctx.stroke();
   }
 }
 

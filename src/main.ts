@@ -82,20 +82,32 @@ function boot(): void {
   let prevTrainerStatus = trainer.telemetry.status;
   hud.setTrainerStatus(trainer.telemetry, sim);
   trainer.subscribe((t) => {
-    hud.setTrainerStatus(t, sim);
     if (t.status !== prevTrainerStatus) {
       if (t.status === 'connected') {
-        // Ensure neutral slot-lock in ERG mode so any natural pedaling cadence stays cleanly in the pack
-        sim.playerTargetCadenceRpm = NEUTRAL_CADENCE_RPM;
-        const modeText = t.hasControl ? 'FTMS ERG & SIM control active' : 'power sensor active';
-        sim.notice = { text: `Connected to ${t.deviceName ?? 'Smart Trainer'} (${modeText})`, timeSec: sim.simTimeSec };
+        if (t.hasControl) {
+          // Ensure neutral slot-lock in ERG mode so any natural pedaling cadence stays cleanly in the pack
+          sim.playerTargetCadenceRpm = NEUTRAL_CADENCE_RPM;
+          sim.notice = {
+            text: `Connected to ${t.deviceName ?? 'Smart Trainer'} (FTMS ERG & SIM control active)`,
+            timeSec: sim.simTimeSec,
+          };
+        } else {
+          // Power-only meter (e.g. 4iiii): no ERG resistance control — rider must match target power
+          sim.ergMode = false;
+          sim.playerTargetPowerW = t.powerW;
+          sim.notice = {
+            text: `Connected to ${t.deviceName ?? 'Power Meter'} (power meter — no ERG; match target W to stay in position)`,
+            timeSec: sim.simTimeSec,
+          };
+        }
       } else if (prevTrainerStatus === 'connected' && t.status === 'disconnected') {
-        sim.notice = { text: 'Trainer disconnected — reverted to keyboard/slider controls.', timeSec: sim.simTimeSec };
+        sim.notice = { text: 'Trainer / power meter disconnected — reverted to keyboard/slider controls.', timeSec: sim.simTimeSec };
       } else if (t.error) {
-        sim.notice = { text: `Trainer error: ${t.error}`, timeSec: sim.simTimeSec };
+        sim.notice = { text: `Sensor error: ${t.error}`, timeSec: sim.simTimeSec };
       }
       prevTrainerStatus = t.status;
     }
+    hud.setTrainerStatus(t, sim);
   });
   const trainerSample: RouteSample = { x: 0, z: 0, ele: 0, ground: 0, heading: 0, grade: 0, radius: 10000 };
 
@@ -171,11 +183,15 @@ function boot(): void {
     const rawDt = Math.min(0.1, (now - lastTime) / 1000);
     lastTime = now;
 
-    // Live Wahoo KICKR CORE / FTMS trainer input
+    // Live smart trainer (KICKR / FTMS) or power meter (4iiii / BLE CPS) input
     if (trainer.isConnected) {
       const t = trainer.telemetry;
-      if (sim.ergMode) {
-        // ERG mode always stays locked in the rotating peloton slot at any cadence and sends required watts to KICKR
+      if (!t.hasControl) {
+        // Power-only meters (e.g. 4iiii) have no ERG control: live power drives rider physics directly
+        sim.ergMode = false;
+        sim.playerTargetPowerW = t.powerW;
+      } else if (sim.ergMode) {
+        // ERG mode always stays locked in the rotating peloton slot at any cadence and sends required watts to trainer
         sim.playerTargetCadenceRpm = NEUTRAL_CADENCE_RPM;
       } else {
         // In SIM (road-feel) mode, real trainer watts drive the player directly
@@ -206,20 +222,24 @@ function boot(): void {
       sim.playerTargetCadenceRpm = savedCadence;
     }
 
-    // Send resistance / ERG commands back to Wahoo KICKR CORE and reflect real crank cadence on avatar
+    // Send resistance / ERG commands back to controllable FTMS trainers and reflect real crank cadence on avatar
     if (trainer.isConnected) {
       const t = trainer.telemetry;
-      sim.player.cadenceRpm = t.cadenceRpm;
-      if (sim.ergMode) {
-        const ergW = sim.player.phase === 'assembly' || sim.player.phase === 'finished' ? 0 : sim.player.powerW;
-        trainer.setErgPower(ergW, now);
-      } else {
-        sampleRoute(route, sim.player.s, trainerSample);
-        const aw = computeApparentWind(sim.player.speed, trainerSample.heading, sim.wind);
-        const gradePct = sim.player.phase === 'assembly' ? 0 : trainerSample.grade * 100;
-        const cdaEff = DEFAULT_RIDER_AERO.baseCda * (1 - sim.player.draftReduction);
-        const cw = 0.5 * AIR_DENSITY * cdaEff;
-        trainer.setSimulationParams(aw.headwind, gradePct, DEFAULT_RIDER_AERO.crr, cw, now);
+      if (t.hasCadence) {
+        sim.player.cadenceRpm = t.cadenceRpm;
+      }
+      if (t.hasControl) {
+        if (sim.ergMode) {
+          const ergW = sim.player.phase === 'assembly' || sim.player.phase === 'finished' ? 0 : sim.player.powerW;
+          trainer.setErgPower(ergW, now);
+        } else {
+          sampleRoute(route, sim.player.s, trainerSample);
+          const aw = computeApparentWind(sim.player.speed, trainerSample.heading, sim.wind);
+          const gradePct = sim.player.phase === 'assembly' ? 0 : trainerSample.grade * 100;
+          const cdaEff = DEFAULT_RIDER_AERO.baseCda * (1 - sim.player.draftReduction);
+          const cw = 0.5 * AIR_DENSITY * cdaEff;
+          trainer.setSimulationParams(aw.headwind, gradePct, DEFAULT_RIDER_AERO.crr, cw, now);
+        }
       }
     }
 

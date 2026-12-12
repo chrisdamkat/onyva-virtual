@@ -1,12 +1,14 @@
 /**
- * Web Bluetooth FTMS (0x1826) + Cycling Power (0x1818) client for Wahoo KICKR CORE
- * and other standard Bluetooth Smart trainers.
+ * Web Bluetooth FTMS (0x1826) + Cycling Power (0x1818) client for smart trainers
+ * (e.g. Wahoo KICKR CORE) and BLE power meters (e.g. 4iiii PRECISION).
  *
  * Supports:
  * - Live power (W) & cadence (rpm) telemetry via FTMS Indoor Bike Data (0x2AD2)
  *   with automatic fallback/supplement from Cycling Power Measurement (0x2A63).
- * - ERG mode: FTMS Control Point Set Target Power (0x05).
- * - SIM (road-feel) mode: FTMS Control Point Set Indoor Bike Simulation Parameters (0x11)
+ * - Power-only meters (4iiii, etc.) via Cycling Power Service (0x1818) with
+ *   `hasControl = false` (no ERG/SIM resistance control; rider matches target W).
+ * - ERG mode (FTMS trainers): Control Point Set Target Power (0x05).
+ * - SIM (road-feel) mode (FTMS trainers): Control Point Set Indoor Bike Simulation Parameters (0x11)
  *   sending live road grade, apparent headwind, Crr, and drafted aerodynamic drag (Cw).
  */
 
@@ -26,6 +28,7 @@ export interface TrainerTelemetry {
   cadenceRpm: number;
   speedKmh: number;
   hasControl: boolean;
+  hasCadence: boolean;
   lastDataAtMs: number;
   error: string | null;
 }
@@ -46,6 +49,7 @@ export interface CrankState {
   revs: number;
   eventTime: number;
   staleTicks: number;
+  lastChangeMs?: number;
 }
 
 // Minimal Web Bluetooth type subset so tsconfig works cleanly without extra @types packages
@@ -157,22 +161,29 @@ export function computeCrankCadenceRpm(
   prev: CrankState | null,
   crankRevs: number,
   eventTime: number,
+  nowMs?: number,
 ): { rpm: number | null; next: CrankState } {
   if (!prev) {
-    return { rpm: null, next: { revs: crankRevs, eventTime, staleTicks: 0 } };
+    return { rpm: null, next: { revs: crankRevs, eventTime, staleTicks: 0, lastChangeMs: nowMs } };
   }
   const dRevs = (crankRevs - prev.revs + 0x10000) & 0xffff;
   const dTime = (eventTime - prev.eventTime + 0x10000) & 0xffff;
   if (dRevs === 0 || dTime === 0) {
     const stale = prev.staleTicks + 1;
+    // High-rate power meters (e.g. 4iiii at 4 Hz) emit several identical crank packets
+    // between low-cadence revolutions; when timestamps are available, wait 2.5 s before zeroing.
+    const isStopped =
+      nowMs !== undefined && prev.lastChangeMs !== undefined
+        ? nowMs - prev.lastChangeMs >= 2500
+        : stale >= 3;
     return {
-      rpm: stale >= 3 ? 0 : null,
-      next: { revs: crankRevs, eventTime, staleTicks: stale },
+      rpm: isStopped ? 0 : null,
+      next: { revs: crankRevs, eventTime, staleTicks: stale, lastChangeMs: prev.lastChangeMs },
     };
   }
   const dtSec = dTime / 1024;
   const rpm = Math.max(0, Math.min(200, (dRevs / dtSec) * 60));
-  return { rpm, next: { revs: crankRevs, eventTime, staleTicks: 0 } };
+  return { rpm, next: { revs: crankRevs, eventTime, staleTicks: 0, lastChangeMs: nowMs } };
 }
 
 /** FTMS Control Point (0x2AD9) OpCode 0x00: Request Control. */
@@ -231,6 +242,7 @@ export class SmartTrainer {
     cadenceRpm: 0,
     speedKmh: 0,
     hasControl: false,
+    hasCadence: false,
     lastDataAtMs: 0,
     error: null,
   };
@@ -289,12 +301,15 @@ export class SmartTrainer {
           { services: [CYCLING_POWER_SERVICE_UUID] },
           { namePrefix: 'KICKR' },
           { namePrefix: 'Wahoo' },
+          { namePrefix: '4iiii' },
         ],
         optionalServices: [FTMS_SERVICE_UUID, CYCLING_POWER_SERVICE_UUID],
       });
 
       this.device = device;
-      this.state.deviceName = device.name || 'Smart Trainer';
+      this.state.deviceName = device.name || 'Power Sensor';
+      this.state.hasControl = false;
+      this.state.hasCadence = false;
       device.addEventListener('gattserverdisconnected', this.onDisconnected);
 
       const server = await device.gatt!.connect();
@@ -326,7 +341,7 @@ export class SmartTrainer {
           this.state.hasControl = false;
         }
       } catch {
-        // Fallback to Cycling Power Service only
+        // Fallback to Cycling Power Service only (e.g. 4iiii power meter)
       }
 
       // 2. Also subscribe to Cycling Power Service (0x1818) if FTMS bike data wasn't available
@@ -340,6 +355,11 @@ export class SmartTrainer {
         } catch {
           // Neither telemetry characteristic available
         }
+      }
+
+      if (!this.indoorBikeChar && !this.cyclingPowerChar) {
+        if (server.connected) server.disconnect();
+        throw new Error('Device does not expose Cycling Power or FTMS telemetry.');
       }
 
       this.state.status = 'connected';
@@ -372,6 +392,7 @@ export class SmartTrainer {
     this.state.status = isWebBluetoothSupported() ? 'disconnected' : 'unsupported';
     this.state.deviceName = null;
     this.state.hasControl = false;
+    this.state.hasCadence = false;
     this.state.powerW = 0;
     this.state.cadenceRpm = 0;
     this.state.speedKmh = 0;
@@ -444,6 +465,7 @@ export class SmartTrainer {
     if (parsed.cadenceRpm !== undefined) {
       this.state.cadenceRpm = parsed.cadenceRpm;
       this.hasFtmsCadence = true;
+      this.state.hasCadence = true;
     }
     if (parsed.speedKmh !== undefined) this.state.speedKmh = parsed.speedKmh;
     this.state.lastDataAtMs = performance.now();
@@ -455,13 +477,15 @@ export class SmartTrainer {
     if (!ch?.value) return;
     const parsed = parseCyclingPowerMeasurement(ch.value);
     if (!parsed) return;
+    const nowMs = performance.now();
     this.state.powerW = parsed.powerW;
     if (!this.hasFtmsCadence && parsed.crankRevs !== undefined && parsed.lastCrankEventTime !== undefined) {
-      const res = computeCrankCadenceRpm(this.crankState, parsed.crankRevs, parsed.lastCrankEventTime);
+      this.state.hasCadence = true;
+      const res = computeCrankCadenceRpm(this.crankState, parsed.crankRevs, parsed.lastCrankEventTime, nowMs);
       this.crankState = res.next;
       if (res.rpm !== null) this.state.cadenceRpm = res.rpm;
     }
-    this.state.lastDataAtMs = performance.now();
+    this.state.lastDataAtMs = nowMs;
     this.emit();
   };
 
@@ -469,6 +493,7 @@ export class SmartTrainer {
     this.cleanupRefs();
     this.state.status = 'disconnected';
     this.state.hasControl = false;
+    this.state.hasCadence = false;
     this.state.powerW = 0;
     this.state.cadenceRpm = 0;
     this.state.speedKmh = 0;
