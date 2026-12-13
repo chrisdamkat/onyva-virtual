@@ -1,3 +1,4 @@
+import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
 import { computeViaductBannerPlacement, createDrapedBannerGeometry } from './onyvaBanners.ts';
 import { buildRoute, sampleRoute, type GpxPoint } from './route.ts';
@@ -113,5 +114,27 @@ describe('bridge and underpass elevation profiles', () => {
     }
     expect(maxZ - minZ).toBeGreaterThan(0.03);
     expect(geo.getAttribute('normal').count).toBe(pos.count);
+  });
+
+  it('winds triangulated water polygons upward (+Y) so canal surfaces never invert normals', () => {
+    const contour = [
+      new THREE.Vector2(0, 0),
+      new THREE.Vector2(20, 0),
+      new THREE.Vector2(20, 10),
+      new THREE.Vector2(0, 10),
+    ];
+    const tris = THREE.ShapeUtils.triangulateShape(contour, []);
+    const pos: number[] = [];
+    for (const c of contour) pos.push(c.x, 15, c.y);
+    const idx: number[] = [];
+    for (const t of tris) idx.push(t[0], t[2], t[1]);
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    geo.setIndex(idx);
+    geo.computeVertexNormals();
+    const norm = geo.getAttribute('normal');
+    for (let i = 0; i < norm.count; i++) {
+      expect(norm.getY(i)).toBeGreaterThan(0.99);
+    }
   });
 });
