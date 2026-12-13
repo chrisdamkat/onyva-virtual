@@ -129,7 +129,7 @@ export class ChaingangHud {
               <button id="btn-cam">Cam: Chase</button>
               <button id="btn-fullscreen" type="button" aria-pressed="false" title="Toggle fullscreen">Fullscreen</button>
               <button id="btn-trainer" title="Connect smart trainer (KICKR / FTMS) or power meter (4iiii / BLE) via Bluetooth">Connect BLE</button>
-              <button id="btn-export" disabled title="Export recorded ride as .tcx for Strava / Garmin Connect">Export TCX</button>
+              <button id="btn-export" disabled title="Export recorded ride as .fit Virtual Ride for Strava / Garmin Connect">Export FIT</button>
             </div>
           </div>
           <div class="panel minimap-panel" title="Click to toggle local map / route overview">
