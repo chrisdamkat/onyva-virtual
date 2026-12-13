@@ -19,6 +19,7 @@ import {
   VIADUCT_DECK_M,
   distToRing,
   pointInRing,
+  rampLength,
   type RouteStructure,
   type WaterBody,
 } from './structures.ts';
@@ -366,6 +367,34 @@ export function buildStructureMeshes(
         girderIdx.push(a + 1, a + 2, b + 1, a + 2, b + 2, b + 1);
         const r = rBase + k * 2;
         railIdx.push(r, r + 1, r + 2, r + 1, r + 3, r + 2);
+      }
+    }
+
+    // Galvanized steel W-beam guardrails (vangrails) along approach & exit ramps of major bridges/overpasses
+    if (st.rise >= 3.5) {
+      const ramp = rampLength(st);
+      const segments: Array<[number, number]> = [
+        [Math.max(startS, st.s0 - ramp * 0.78), st.s0 - 0.8],
+        [st.s1 + 0.8, Math.min(endS, st.s1 + ramp * 0.78)],
+      ];
+      for (const [r0, r1] of segments) {
+        if (r1 - r0 < 6) continue;
+        const rSteps = Math.max(2, Math.ceil((r1 - r0) / 3));
+        for (const side of [-1, 1]) {
+          const rBase = railPos.length / 3;
+          for (let k = 0; k <= rSteps; k++) {
+            const s = r0 + ((r1 - r0) * k) / rSteps;
+            sampleRoute(route, s, sample);
+            routeToWorld(sample, side * (halfW - 0.15), world);
+            const y = sample.ele + 0.04;
+            railPos.push(world.x, y + 0.48, world.z, world.x, y + 0.78, world.z);
+            posts.push({ x: world.x, y, z: world.z, rot: -sample.heading, white: false });
+          }
+          for (let k = 0; k < rSteps; k++) {
+            const r = rBase + k * 2;
+            railIdx.push(r, r + 1, r + 2, r + 1, r + 3, r + 2);
+          }
+        }
       }
     }
 

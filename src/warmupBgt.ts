@@ -402,5 +402,49 @@ export function buildWarmupBgtScenery(
     group.add(pTrunks, pCanopies);
   }
 
+  // Ground-contact AO shadow discs under all BGT warmup trees + woodland underbrush around outer trunks
+  const allBgtTrees = [...deciduous, ...pines];
+  if (allBgtTrees.length > 0) {
+    const shadowInst = new THREE.InstancedMesh(foliage.treeShadowGeo, foliage.treeShadowMat, allBgtTrees.length);
+    const shrubCoords: Array<[number, number, number, number]> = [];
+    for (let i = 0; i < allBgtTrees.length; i++) {
+      const [x, z, scale] = allBgtTrees[i];
+      const y = heightField.heightAt(x, z, fallbackEle);
+      dummy.position.set(x, y + 0.06, z);
+      dummy.rotation.set(0, 0, 0);
+      dummy.scale.set(scale * 1.15, 1, scale * 1.15);
+      dummy.updateMatrix();
+      shadowInst.setMatrixAt(i, dummy.matrix);
+
+      // Cluster lush woodland shrubs around trees away from the road edge
+      const ni = heightField.nearestIndex(x, z);
+      const dRoad = ni >= 0 ? Math.hypot(x - route.x[ni], z - route.z[ni]) : 99;
+      if (dRoad > 6.2 && rand() > 0.35) {
+        shrubCoords.push([x + (rand() - 0.5) * 2.4, y, z + (rand() - 0.5) * 2.4, 0.85 + rand() * 0.85]);
+      }
+    }
+    shadowInst.instanceMatrix.needsUpdate = true;
+    shadowInst.frustumCulled = false;
+    group.add(shadowInst);
+
+    if (shrubCoords.length > 0) {
+      const shrubInst = new THREE.InstancedMesh(foliage.shrubCanopyGeo, foliage.oakLeafMat, shrubCoords.length);
+      for (let i = 0; i < shrubCoords.length; i++) {
+        const [sx, sy, sz, sc] = shrubCoords[i];
+        dummy.position.set(sx, sy, sz);
+        dummy.rotation.set(0, rand() * Math.PI * 2, 0);
+        dummy.scale.set(sc * 1.15, sc * 0.85, sc * 1.15);
+        dummy.updateMatrix();
+        shrubInst.setMatrixAt(i, dummy.matrix);
+        tmpCol.setHSL(0.24 + rand() * 0.07, 0.34, 0.28 + rand() * 0.12);
+        shrubInst.setColorAt(i, tmpCol);
+      }
+      shrubInst.instanceMatrix.needsUpdate = true;
+      if (shrubInst.instanceColor) shrubInst.instanceColor.needsUpdate = true;
+      shrubInst.frustumCulled = false;
+      group.add(shrubInst);
+    }
+  }
+
   return group;
 }
