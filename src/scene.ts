@@ -1225,7 +1225,7 @@ export class ChaingangScene {
 
     // Low golden-hour WNW evening sun with player-following shadow frustum (1024px mobile / 2048px desktop)
     const shadowSize = isMobile ? 1024 : 2048;
-    this.sun = new THREE.DirectionalLight(0xffe0b5, 2.05);
+    this.sun = new THREE.DirectionalLight(0xffe0b5, 1.80);
     this.sun.position.copy(this.sunOffset);
     this.sun.castShadow = true;
     this.sun.shadow.mapSize.set(shadowSize, shadowSize);
@@ -1358,7 +1358,7 @@ export class ChaingangScene {
     // Sleek elongated aero road helmet
     const helmetGeo = new THREE.SphereGeometry(0.125, 12, 8, 0, Math.PI * 2, 0, Math.PI * 0.62);
     helmetGeo.scale(0.92, 0.86, 1.32);
-    const helmetMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.24, metalness: 0.15 });
+    const helmetMat = new THREE.MeshStandardMaterial({ color: 0xf0f2f5, roughness: 0.28, metalness: 0.12 });
     this.helmetInst = new THREE.InstancedMesh(helmetGeo, helmetMat, riderCount);
 
     // Animated pedaling legs: bib thighs, skin upper calves, aero cycling socks, shoes

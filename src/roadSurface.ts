@@ -596,6 +596,12 @@ export function buildRealisticRoadAndVerge(
   const curbPos: number[] = [];
   const curbIdx: number[] = [];
 
+  // Alpha-feathered grassy roadside shoulder (berm) along flat non-curbed stretches (blends road into aerial tiles)
+  const bermPos: number[] = [];
+  const bermUv: number[] = [];
+  const bermIdx: number[] = [];
+  const BERM_WIDTH_M = 3.4;
+
   const uvTileM = 12;
 
   for (let i = 0; i < count; i++) {
@@ -663,6 +669,35 @@ export function buildRealisticRoadAndVerge(
         const vn = (i + 1) * 4;
         for (let q = 0; q < 3; q++) {
           vergeIdx.push(vb + q, vb + q + 1, vn + q, vb + q + 1, vn + q + 1, vn + q);
+        }
+      } else if (!onDeck && !st.curbs && !next.curbs && !inOpenSquare) {
+        // Soft alpha-feathered grassy berm shoulder on flat rural/woodland stretches
+        const cosN = Math.cos(next.heading);
+        const sinN = Math.sin(next.heading);
+        const v0 = st.s / 8;
+        const v1 = next.s / 8;
+        for (const side of [-1, 1]) {
+          const bBase = bermPos.length / 3;
+          const i0 = side * (st.halfW - 0.04);
+          const o0 = side * (st.halfW + BERM_WIDTH_M);
+          const i1 = side * (next.halfW - 0.04);
+          const o1 = side * (next.halfW + BERM_WIDTH_M);
+          const yIn0 = st.ele - 0.025;
+          const yOut0 = st.ground + TERRAIN_OFFSET_M + 0.055;
+          const yIn1 = next.ele - 0.025;
+          const yOut1 = next.ground + TERRAIN_OFFSET_M + 0.055;
+          bermPos.push(
+            st.x + cosH * i0, yIn0, st.z + sinH * i0,
+            st.x + cosH * o0, yOut0, st.z + sinH * o0,
+            next.x + cosN * i1, yIn1, next.z + sinN * i1,
+            next.x + cosN * o1, yOut1, next.z + sinN * o1,
+          );
+          bermUv.push(0, v0, 1, v0, 0, v1, 1, v1);
+          if (side === 1) {
+            bermIdx.push(bBase, bBase + 1, bBase + 2, bBase + 1, bBase + 3, bBase + 2);
+          } else {
+            bermIdx.push(bBase, bBase + 2, bBase + 1, bBase + 1, bBase + 2, bBase + 3);
+          }
         }
       }
 
@@ -740,6 +775,58 @@ export function buildRealisticRoadAndVerge(
   vergeMesh.receiveShadow = true;
 
   container.add(vergeMesh, roadMesh);
+
+  if (bermIdx.length > 0) {
+    const bc = document.createElement('canvas');
+    bc.width = 128;
+    bc.height = 128;
+    const bctx = bc.getContext('2d')!;
+    const rand = mulberry32(4411);
+    // Horizontal alpha gradient: opaque natural Brabant grass + sandy/gravel road lip at u=0 -> transparent at u=1
+    for (let x = 0; x < 128; x++) {
+      const u = x / 127;
+      const alpha = u < 0.25 ? 0.92 : Math.max(0, 0.92 * Math.pow(1 - (u - 0.25) / 0.75, 1.45));
+      const sandy = u < 0.12 ? (1 - u / 0.12) : 0;
+      const r = Math.round(78 * (1 - sandy) + 124 * sandy);
+      const g = Math.round(104 * (1 - sandy) + 114 * sandy);
+      const b = Math.round(54 * (1 - sandy) + 92 * sandy);
+      bctx.fillStyle = `rgba(${r},${g},${b},${alpha.toFixed(3)})`;
+      bctx.fillRect(x, 0, 1, 128);
+    }
+    // Organic grass blades & soil speckle
+    for (let k = 0; k < 1400; k++) {
+      const x = rand() * 116;
+      const y = rand() * 128;
+      const u = x / 127;
+      const a = Math.max(0, 0.35 * (1 - u));
+      bctx.fillStyle = rand() > 0.45 ? `rgba(116,142,74,${a.toFixed(3)})` : `rgba(48,66,34,${a.toFixed(3)})`;
+      bctx.fillRect(x, y, 2 + rand() * 3, 2 + rand() * 5);
+    }
+    const bermTex = new THREE.CanvasTexture(bc);
+    bermTex.wrapS = THREE.ClampToEdgeWrapping;
+    bermTex.wrapT = THREE.RepeatWrapping;
+    bermTex.colorSpace = THREE.SRGBColorSpace;
+    bermTex.anisotropy = 4;
+
+    const bermGeo = new THREE.BufferGeometry();
+    bermGeo.setAttribute('position', new THREE.Float32BufferAttribute(bermPos, 3));
+    bermGeo.setAttribute('uv', new THREE.Float32BufferAttribute(bermUv, 2));
+    bermGeo.setIndex(bermIdx);
+    bermGeo.computeVertexNormals();
+    const bermMat = new THREE.MeshLambertMaterial({
+      map: bermTex,
+      transparent: true,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
+    });
+    const bermMesh = new THREE.Mesh(bermGeo, bermMat);
+    bermMesh.frustumCulled = false;
+    bermMesh.receiveShadow = true;
+    container.add(bermMesh);
+  }
 
   if (curbPos.length > 0) {
     const curbGeo = new THREE.BufferGeometry();
