@@ -526,6 +526,11 @@ function buildAdaptiveStations(route: Route, startS: number, endS: number): Arra
     const cx = catmull(route.x, f);
     const cz = catmull(route.z, f);
     const seg = roadSegmentAt(ROAD_PROFILE, s);
+    let matKey = roadMaterialKey(seg);
+    // Scherpenering & Oirschotsedijk Airport approach (54.5+ km) feature red fietssuggestiestroken on both sides
+    if ((biomeAt(ROUTE_ENV, s) === 'airport' || s >= 54500) && matKey === 'asphalt_rural60') {
+      matKey = 'asphalt_cyclelane';
+    }
     stations.push({
       s,
       x: cx,
@@ -534,7 +539,7 @@ function buildAdaptiveStations(route: Route, startS: number, endS: number): Arra
       ground: sample.ground,
       heading: sample.heading,
       halfW: smoothRoadHalfWidthAt(ROAD_PROFILE, s),
-      matKey: roadMaterialKey(seg),
+      matKey,
       curbs: seg.curbs,
     });
     // Finer sampling in corners, near structures, or at surface transitions
@@ -670,22 +675,24 @@ export function buildRealisticRoadAndVerge(
         for (let q = 0; q < 3; q++) {
           vergeIdx.push(vb + q, vb + q + 1, vn + q, vb + q + 1, vn + q + 1, vn + q);
         }
-      } else if (!onDeck && !st.curbs && !next.curbs && !inOpenSquare) {
-        // Soft alpha-feathered grassy berm shoulder on flat rural/woodland stretches
+      } else if (!onDeck && !inOpenSquare) {
+        // Soft alpha-feathered grassy berm shoulder on flat stretches (starts outside curb on curbed urban segments)
         const cosN = Math.cos(next.heading);
         const sinN = Math.sin(next.heading);
         const v0 = st.s / 8;
         const v1 = next.s / 8;
+        const inset0 = st.curbs ? 0.22 : -0.04;
+        const inset1 = next.curbs ? 0.22 : -0.04;
         for (const side of [-1, 1]) {
           const bBase = bermPos.length / 3;
-          const i0 = side * (st.halfW - 0.04);
-          const o0 = side * (st.halfW + BERM_WIDTH_M);
-          const i1 = side * (next.halfW - 0.04);
-          const o1 = side * (next.halfW + BERM_WIDTH_M);
-          const yIn0 = st.ele - 0.025;
-          const yOut0 = st.ground + TERRAIN_OFFSET_M + 0.055;
-          const yIn1 = next.ele - 0.025;
-          const yOut1 = next.ground + TERRAIN_OFFSET_M + 0.055;
+          const i0 = side * (st.halfW + inset0);
+          const o0 = side * (st.halfW + inset0 + BERM_WIDTH_M);
+          const i1 = side * (next.halfW + inset1);
+          const o1 = side * (next.halfW + inset1 + BERM_WIDTH_M);
+          const yIn0 = st.ele - 0.045;
+          const yOut0 = st.ground + TERRAIN_OFFSET_M + 0.012;
+          const yIn1 = next.ele - 0.045;
+          const yOut1 = next.ground + TERRAIN_OFFSET_M + 0.012;
           bermPos.push(
             st.x + cosH * i0, yIn0, st.z + sinH * i0,
             st.x + cosH * o0, yOut0, st.z + sinH * o0,
@@ -793,7 +800,13 @@ export function buildRealisticRoadAndVerge(
       bctx.fillStyle = `rgba(${r},${g},${b},${alpha.toFixed(3)})`;
       bctx.fillRect(x, 0, 1, 128);
     }
-    // Organic grass blades & soil speckle
+    // Organic grass blades, soil speckle & subtle Dutch grasbeton concrete-grid verge edge at u=0.02..0.11
+    for (let y = 0; y < 128; y += 10) {
+      bctx.fillStyle = 'rgba(148, 146, 138, 0.34)';
+      bctx.fillRect(2, y, 12, 6);
+      bctx.fillStyle = 'rgba(72, 98, 48, 0.45)';
+      bctx.fillRect(5, y + 1, 5, 4);
+    }
     for (let k = 0; k < 1400; k++) {
       const x = rand() * 116;
       const y = rand() * 128;
@@ -819,10 +832,11 @@ export function buildRealisticRoadAndVerge(
       depthWrite: false,
       side: THREE.DoubleSide,
       polygonOffset: true,
-      polygonOffsetFactor: -1,
-      polygonOffsetUnits: -1,
+      polygonOffsetFactor: 1,
+      polygonOffsetUnits: 1,
     });
     const bermMesh = new THREE.Mesh(bermGeo, bermMat);
+    bermMesh.renderOrder = -1;
     bermMesh.frustumCulled = false;
     bermMesh.receiveShadow = true;
     container.add(bermMesh);
@@ -1001,61 +1015,144 @@ export function buildRoadFurniture(
     const headMat = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.5, metalness: 0.4 });
     const glowMat = new THREE.MeshBasicMaterial({ color: 0xffe4a3 });
 
-    const poleInst = new THREE.InstancedMesh(poleGeo, steelMat, lamps.length);
-    const armInst = new THREE.InstancedMesh(armGeo, steelMat, lamps.length);
-    const headInst = new THREE.InstancedMesh(headGeo, headMat, lamps.length);
-    const glowInst = new THREE.InstancedMesh(glowGeo, glowMat, lamps.length);
+    // Soft additive warm-amber evening glow halo under each streetlamp (fades in smoothly toward 20:30)
+    const hc = document.createElement('canvas');
+    hc.width = 64;
+    hc.height = 64;
+    const hctx = hc.getContext('2d')!;
+    const hgrad = hctx.createRadialGradient(32, 32, 2, 32, 32, 31);
+    hgrad.addColorStop(0, 'rgba(255, 224, 150, 0.95)');
+    hgrad.addColorStop(0.35, 'rgba(255, 190, 95, 0.42)');
+    hgrad.addColorStop(1, 'rgba(255, 165, 60, 0)');
+    hctx.fillStyle = hgrad;
+    hctx.fillRect(0, 0, 64, 64);
+    const haloTex = new THREE.CanvasTexture(hc);
+    haloTex.colorSpace = THREE.SRGBColorSpace;
+    const haloGeo = new THREE.PlaneGeometry(2.6, 2.6);
+    const poolGeo = new THREE.PlaneGeometry(6.8, 6.8);
+    poolGeo.rotateX(-Math.PI / 2);
+    const haloMat = new THREE.MeshBasicMaterial({
+      map: haloTex,
+      transparent: true,
+      opacity: 0,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    const poolMat = new THREE.MeshBasicMaterial({
+      map: haloTex,
+      transparent: true,
+      opacity: 0,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -4,
+    });
+    group.userData.lampHaloMat = haloMat;
+    group.userData.lampPoolMat = poolMat;
 
-    for (let i = 0; i < lamps.length; i++) {
-      const l = lamps[i];
-      sampleRoute(route, l.s, sample);
-      const halfW = smoothRoadHalfWidthAt(profile, l.s);
-      const side = l.lateral >= 0 ? 1 : -1;
-      const safeLat = side * Math.max(halfW + 0.65, Math.abs(l.lateral));
-      routeToWorld(sample, safeLat, world);
-      const baseY = isOnDeck(ROUTE_STRUCTURES, l.s, 0)
-        ? sample.ele
-        : vergeHeight(sample.ele, sample.ground, safeLat);
-
-      const yaw = -sample.heading;
-      const cosH = Math.cos(sample.heading);
-      const sinH = Math.sin(sample.heading);
-
-      // Vertical pole
-      dummy.position.set(world.x, baseY + poleH * 0.5, world.z);
-      dummy.rotation.set(0, yaw, 0);
-      dummy.scale.set(1, 1, 1);
-      dummy.updateMatrix();
-      poleInst.setMatrixAt(i, dummy.matrix);
-
-      // Bracket arm reaching inward toward the road
-      const inward = -side;
-      const armMidLat = safeLat + inward * (armLen * 0.48);
-      routeToWorld(sample, armMidLat, world);
-      dummy.position.set(world.x, baseY + poleH - 0.12, world.z);
-      dummy.rotation.set(0, yaw, inward * 0.16);
-      dummy.updateMatrix();
-      armInst.setMatrixAt(i, dummy.matrix);
-
-      // Luminaire head + warm glow
-      const headLat = safeLat + inward * armLen;
-      const hx = sample.x + cosH * headLat;
-      const hz = sample.z + sinH * headLat;
-      dummy.position.set(hx, baseY + poleH + 0.02, hz);
-      dummy.rotation.set(0, yaw, 0);
-      dummy.updateMatrix();
-      headInst.setMatrixAt(i, dummy.matrix);
-
-      dummy.position.set(hx, baseY + poleH - 0.05, hz);
-      dummy.updateMatrix();
-      glowInst.setMatrixAt(i, dummy.matrix);
+    // Spatially chunk streetlamps into ~5 km buckets with tight bounding spheres for mobile frustum culling
+    const LAMP_CHUNK_M = 5000;
+    const lampBuckets = new Map<number, typeof lamps>();
+    for (const l of lamps) {
+      const key = Math.floor(l.s / LAMP_CHUNK_M);
+      let bucket = lampBuckets.get(key);
+      if (!bucket) {
+        bucket = [];
+        lampBuckets.set(key, bucket);
+      }
+      bucket.push(l);
     }
 
-    for (const inst of [poleInst, armInst, headInst, glowInst]) {
-      inst.instanceMatrix.needsUpdate = true;
-      inst.frustumCulled = false;
-      if (inst !== glowInst) inst.castShadow = true;
-      group.add(inst);
+    for (const bucket of lampBuckets.values()) {
+      const n = bucket.length;
+      const poleInst = new THREE.InstancedMesh(poleGeo, steelMat, n);
+      const armInst = new THREE.InstancedMesh(armGeo, steelMat, n);
+      const headInst = new THREE.InstancedMesh(headGeo, headMat, n);
+      const glowInst = new THREE.InstancedMesh(glowGeo, glowMat, n);
+      const haloInst = new THREE.InstancedMesh(haloGeo, haloMat, n);
+      const poolInst = new THREE.InstancedMesh(poolGeo, poolMat, n);
+
+      let minX = Infinity;
+      let minY = Infinity;
+      let minZ = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+      let maxZ = -Infinity;
+
+      for (let i = 0; i < n; i++) {
+        const l = bucket[i];
+        sampleRoute(route, l.s, sample);
+        const halfW = smoothRoadHalfWidthAt(profile, l.s);
+        const side = l.lateral >= 0 ? 1 : -1;
+        const safeLat = side * Math.max(halfW + 0.65, Math.abs(l.lateral));
+        routeToWorld(sample, safeLat, world);
+        const baseY = isOnDeck(ROUTE_STRUCTURES, l.s, 0)
+          ? sample.ele
+          : vergeHeight(sample.ele, sample.ground, safeLat);
+
+        if (world.x < minX) minX = world.x;
+        if (baseY < minY) minY = baseY;
+        if (world.z < minZ) minZ = world.z;
+        if (world.x > maxX) maxX = world.x;
+        if (baseY + poleH > maxY) maxY = baseY + poleH;
+        if (world.z > maxZ) maxZ = world.z;
+
+        const yaw = -sample.heading;
+        const cosH = Math.cos(sample.heading);
+        const sinH = Math.sin(sample.heading);
+
+        dummy.position.set(world.x, baseY + poleH * 0.5, world.z);
+        dummy.rotation.set(0, yaw, 0);
+        dummy.scale.set(1, 1, 1);
+        dummy.updateMatrix();
+        poleInst.setMatrixAt(i, dummy.matrix);
+
+        const inward = -side;
+        const armMidLat = safeLat + inward * (armLen * 0.48);
+        routeToWorld(sample, armMidLat, world);
+        dummy.position.set(world.x, baseY + poleH - 0.12, world.z);
+        dummy.rotation.set(0, yaw, inward * 0.16);
+        dummy.updateMatrix();
+        armInst.setMatrixAt(i, dummy.matrix);
+
+        const headLat = safeLat + inward * armLen;
+        const hx = sample.x + cosH * headLat;
+        const hz = sample.z + sinH * headLat;
+        dummy.position.set(hx, baseY + poleH + 0.02, hz);
+        dummy.rotation.set(0, yaw, 0);
+        dummy.updateMatrix();
+        headInst.setMatrixAt(i, dummy.matrix);
+
+        dummy.position.set(hx, baseY + poleH - 0.05, hz);
+        dummy.updateMatrix();
+        glowInst.setMatrixAt(i, dummy.matrix);
+
+        dummy.position.set(hx, baseY + poleH - 0.06, hz);
+        dummy.rotation.set(0, yaw, 0);
+        dummy.updateMatrix();
+        haloInst.setMatrixAt(i, dummy.matrix);
+
+        dummy.position.set(hx, sample.ele + 0.04, hz);
+        dummy.rotation.set(0, yaw, 0);
+        dummy.updateMatrix();
+        poolInst.setMatrixAt(i, dummy.matrix);
+      }
+
+      const cx = (minX + maxX) * 0.5;
+      const cy = (minY + maxY) * 0.5;
+      const cz = (minZ + maxZ) * 0.5;
+      const rad = Math.hypot(maxX - cx, maxY - cy, maxZ - cz) + 12;
+      const sphere = new THREE.Sphere(new THREE.Vector3(cx, cy, cz), rad);
+
+      for (const inst of [poleInst, armInst, headInst, glowInst, haloInst, poolInst]) {
+        inst.instanceMatrix.needsUpdate = true;
+        inst.boundingSphere = sphere.clone();
+        inst.frustumCulled = true;
+        if (inst !== glowInst && inst !== haloInst && inst !== poolInst) inst.castShadow = true;
+        group.add(inst);
+      }
     }
   }
 

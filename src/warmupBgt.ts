@@ -336,6 +336,21 @@ export function buildWarmupBgtScenery(
   const pines = data.trees.filter((t) => t[3] === 1);
   const dummy = new THREE.Object3D();
   const foliage = getFoliageResources();
+  const computeSphere = (coords: ReadonlyArray<readonly number[]>, pad = 16): THREE.Sphere => {
+    let minX = Infinity;
+    let minZ = Infinity;
+    let maxX = -Infinity;
+    let maxZ = -Infinity;
+    for (const [x, z] of coords) {
+      if (x < minX) minX = x;
+      if (z < minZ) minZ = z;
+      if (x > maxX) maxX = x;
+      if (z > maxZ) maxZ = z;
+    }
+    const cx = (minX + maxX) * 0.5;
+    const cz = (minZ + maxZ) * 0.5;
+    return new THREE.Sphere(new THREE.Vector3(cx, fallbackEle + 4, cz), Math.hypot(maxX - cx, maxZ - cz) + pad);
+  };
 
   if (deciduous.length > 0) {
     const trunks = new THREE.InstancedMesh(foliage.oakTrunkGeo, foliage.barkMat, deciduous.length);
@@ -366,8 +381,11 @@ export function buildWarmupBgtScenery(
     trunks.instanceMatrix.needsUpdate = true;
     canopies.instanceMatrix.needsUpdate = true;
     if (canopies.instanceColor) canopies.instanceColor.needsUpdate = true;
-    trunks.frustumCulled = false;
-    canopies.frustumCulled = false;
+    const decSphere = computeSphere(deciduous);
+    trunks.boundingSphere = decSphere.clone();
+    canopies.boundingSphere = decSphere.clone();
+    trunks.frustumCulled = true;
+    canopies.frustumCulled = true;
     group.add(trunks, canopies);
   }
 
@@ -397,8 +415,11 @@ export function buildWarmupBgtScenery(
     pTrunks.instanceMatrix.needsUpdate = true;
     pCanopies.instanceMatrix.needsUpdate = true;
     if (pCanopies.instanceColor) pCanopies.instanceColor.needsUpdate = true;
-    pTrunks.frustumCulled = false;
-    pCanopies.frustumCulled = false;
+    const pineSphere = computeSphere(pines);
+    pTrunks.boundingSphere = pineSphere.clone();
+    pCanopies.boundingSphere = pineSphere.clone();
+    pTrunks.frustumCulled = true;
+    pCanopies.frustumCulled = true;
     group.add(pTrunks, pCanopies);
   }
 
@@ -423,8 +444,10 @@ export function buildWarmupBgtScenery(
         shrubCoords.push([x + (rand() - 0.5) * 2.4, y, z + (rand() - 0.5) * 2.4, 0.85 + rand() * 0.85]);
       }
     }
+    const allSphere = computeSphere(allBgtTrees);
     shadowInst.instanceMatrix.needsUpdate = true;
-    shadowInst.frustumCulled = false;
+    shadowInst.boundingSphere = allSphere.clone();
+    shadowInst.frustumCulled = true;
     group.add(shadowInst);
 
     if (shrubCoords.length > 0) {
@@ -441,7 +464,8 @@ export function buildWarmupBgtScenery(
       }
       shrubInst.instanceMatrix.needsUpdate = true;
       if (shrubInst.instanceColor) shrubInst.instanceColor.needsUpdate = true;
-      shrubInst.frustumCulled = false;
+      shrubInst.boundingSphere = allSphere.clone();
+      shrubInst.frustumCulled = true;
       group.add(shrubInst);
     }
   }

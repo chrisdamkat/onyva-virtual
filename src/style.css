@@ -672,7 +672,7 @@ button:disabled {
   }
 
   .notice-wrap {
-    top: calc(84px + env(safe-area-inset-top));
+    top: calc(114px + env(safe-area-inset-top));
   }
 
   .bottom-row {

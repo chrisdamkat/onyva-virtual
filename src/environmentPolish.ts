@@ -22,12 +22,13 @@ function mulberry32(seed: number): () => number {
  */
 export function createSkyDome(sunDirection: THREE.Vector3): {
   mesh: THREE.Mesh;
-  update: (cameraPos: THREE.Vector3, elapsedSec: number) => void;
+  update: (cameraPos: THREE.Vector3, elapsedSec: number, sunDir?: THREE.Vector3, evening?: number) => void;
 } {
   const geo = new THREE.SphereGeometry(1150, 32, 20);
   const uniforms = {
     uSunDir: { value: sunDirection.clone().normalize() },
     uTime: { value: 0 },
+    uEvening: { value: 0 },
   };
   const mat = new THREE.ShaderMaterial({
     side: THREE.BackSide,
@@ -44,6 +45,7 @@ export function createSkyDome(sunDirection: THREE.Vector3): {
     fragmentShader: `
       uniform vec3 uSunDir;
       uniform float uTime;
+      uniform float uEvening;
       varying vec3 vDir;
 
       float hash(vec2 p) {
@@ -73,34 +75,36 @@ export function createSkyDome(sunDirection: THREE.Vector3): {
       void main() {
         vec3 d = normalize(vDir);
         float h = clamp(d.y, 0.0, 1.0);
+        float ev = clamp(uEvening, 0.0, 1.0);
 
-        // Deep Dutch summer blue zenith -> bright airy horizon -> warm golden-hour haze
-        vec3 zenith = vec3(0.18, 0.44, 0.78);
-        vec3 midSky = vec3(0.45, 0.69, 0.91);
-        vec3 horizon = vec3(0.84, 0.89, 0.93);
+        // Smooth 19:00 summer blue -> 20:30 warm Dutch golden-hour sunset progression
+        vec3 zenith = mix(vec3(0.18, 0.44, 0.78), vec3(0.12, 0.25, 0.52), ev);
+        vec3 midSky = mix(vec3(0.45, 0.69, 0.91), vec3(0.46, 0.54, 0.74), ev);
+        vec3 horizon = mix(vec3(0.83, 0.88, 0.91), vec3(0.94, 0.76, 0.60), ev);
         vec3 col = mix(horizon, midSky, pow(h, 0.42));
         col = mix(col, zenith, pow(h, 1.15));
 
         // Warm golden Mie glow + crisp sun disc
         float sunDot = max(0.0, dot(d, uSunDir));
-        col += vec3(1.0, 0.78, 0.52) * pow(sunDot, 5.0) * 0.32;
-        col += vec3(1.0, 0.94, 0.80) * pow(sunDot, 64.0) * 0.55;
-        col += vec3(1.0, 0.98, 0.92) * smoothstep(0.9985, 0.9996, sunDot) * 1.4;
+        col += mix(vec3(1.0, 0.78, 0.52), vec3(1.0, 0.56, 0.28), ev) * pow(sunDot, 4.5) * (0.30 + 0.26 * ev);
+        col += vec3(1.0, 0.92, 0.74) * pow(sunDot, 56.0) * (0.55 + 0.25 * ev);
+        col += vec3(1.0, 0.97, 0.90) * smoothstep(0.9985, 0.9996, sunDot) * 1.45;
 
-        // Soft drifting cumulus/cirrus cloud deck above the horizon
+        // Soft drifting cumulus/cirrus cloud deck with golden-hour rim lighting
         if (d.y > 0.025) {
           vec2 uv = d.xz / (d.y + 0.16) * 0.65 + vec2(uTime * 0.004, uTime * 0.0015);
           float n = fbm(uv * 1.6) * 0.72 + fbm(uv * 3.8 + vec2(4.2, -1.7)) * 0.28;
           float cloudMask = smoothstep(0.47, 0.74, n) * smoothstep(0.025, 0.16, d.y) * smoothstep(0.95, 0.35, d.y);
-          vec3 cloudBright = mix(vec3(0.97, 0.98, 1.0), vec3(1.0, 0.93, 0.82), pow(sunDot, 2.0));
-          vec3 cloudShade = vec3(0.70, 0.77, 0.85);
+          vec3 cloudSun = mix(vec3(1.0, 0.93, 0.82), vec3(1.0, 0.72, 0.48), ev);
+          vec3 cloudBright = mix(mix(vec3(0.97, 0.98, 1.0), vec3(0.98, 0.88, 0.78), ev * 0.6), cloudSun, pow(sunDot, 1.8));
+          vec3 cloudShade = mix(vec3(0.70, 0.77, 0.85), vec3(0.56, 0.55, 0.68), ev);
           vec3 cloudCol = mix(cloudShade, cloudBright, smoothstep(0.45, 0.78, n));
-          col = mix(col, cloudCol, cloudMask * 0.82);
+          col = mix(col, cloudCol, cloudMask * 0.84);
         }
 
         // Below horizon blends smoothly into fog color
         if (d.y < 0.0) {
-          col = mix(horizon, vec3(0.48, 0.56, 0.46), clamp(-d.y * 4.0, 0.0, 1.0));
+          col = mix(horizon, vec3(0.48, 0.54, 0.44), clamp(-d.y * 4.0, 0.0, 1.0));
         }
 
         gl_FragColor = vec4(col, 1.0);
@@ -114,9 +118,11 @@ export function createSkyDome(sunDirection: THREE.Vector3): {
 
   return {
     mesh,
-    update(cameraPos: THREE.Vector3, elapsedSec: number) {
+    update(cameraPos: THREE.Vector3, elapsedSec: number, sunDir?: THREE.Vector3, evening = 0) {
       mesh.position.copy(cameraPos);
       uniforms.uTime.value = elapsedSec;
+      uniforms.uEvening.value = evening;
+      if (sunDir) uniforms.uSunDir.value.copy(sunDir).normalize();
     },
   };
 }
@@ -202,19 +208,17 @@ function createOakLeafClusterTexture(): THREE.CanvasTexture {
 
   const rand = mulberry32(8123);
 
-  // Subtle dark interior branches/twigs
+  // Subtle dark interior branches/twigs (kept strictly inside the leaf crown so no stick hangs below)
   ctx.strokeStyle = '#3b2e20';
-  ctx.lineWidth = 7;
+  ctx.lineWidth = 6;
   ctx.lineCap = 'round';
   ctx.beginPath();
-  ctx.moveTo(size * 0.5, size * 0.94);
+  ctx.moveTo(size * 0.5, size * 0.72);
   ctx.lineTo(size * 0.5, size * 0.34);
-  ctx.moveTo(size * 0.5, size * 0.66);
-  ctx.lineTo(size * 0.22, size * 0.40);
-  ctx.moveTo(size * 0.5, size * 0.58);
-  ctx.lineTo(size * 0.79, size * 0.36);
-  ctx.moveTo(size * 0.36, size * 0.52);
-  ctx.lineTo(size * 0.30, size * 0.24);
+  ctx.moveTo(size * 0.5, size * 0.62);
+  ctx.lineTo(size * 0.28, size * 0.44);
+  ctx.moveTo(size * 0.5, size * 0.56);
+  ctx.lineTo(size * 0.73, size * 0.40);
   ctx.stroke();
 
   // Layered leaf dabs clustered organically with natural perimeter & interior sky gaps
@@ -228,27 +232,28 @@ function createOakLeafClusterTexture(): THREE.CanvasTexture {
     [0.66, 0.66, 0.18],
   ];
 
-  // 3 depth passes: deep interior core shadow -> mid-tone volume -> warm golden-hour sunlit crown tips
+  // 3 depth passes: deep interior core shadow -> mid-tone volume -> warm sunlit fine oak-leaf sprigs
   for (let pass = 0; pass < 3; pass++) {
-    const count = pass === 0 ? 220 : pass === 1 ? 260 : 180;
+    const count = pass === 0 ? 320 : pass === 1 ? 420 : 300;
     for (let i = 0; i < count; i++) {
       const [cx, cy, rad] = clusters[Math.floor(rand() * clusters.length)];
       const ang = rand() * Math.PI * 2;
-      const dist = Math.sqrt(rand()) * rad * (pass === 0 ? 0.85 : 1.02);
+      const dist = Math.sqrt(rand()) * rad * (pass === 0 ? 0.82 : 1.03);
       const lx = (cx + Math.cos(ang) * dist) * size;
       const ly = (cy + Math.sin(ang) * dist) * size;
-      const lw = (pass === 2 ? 11 : 15) + rand() * 16;
-      const lh = (pass === 2 ? 7 : 10) + rand() * 11;
+      // Smaller, scalloped multi-lobe leaf sprigs instead of large uniform ovals
+      const lw = (pass === 2 ? 7 : 10) + rand() * 11;
+      const lh = (pass === 2 ? 4.5 : 6.5) + rand() * 7;
       const rot = rand() * Math.PI;
 
       // Vertical sunlit gradient + radial core AO
       const sunBoost = Math.max(0, 1 - ly / size) * 52;
       const base =
         pass === 0
-          ? 74 + Math.floor(rand() * 28)
+          ? 70 + Math.floor(rand() * 28)
           : pass === 1
-            ? 138 + Math.floor(rand() * 38)
-            : 186 + Math.floor(rand() * 44);
+            ? 136 + Math.floor(rand() * 38)
+            : 184 + Math.floor(rand() * 44);
       const r = Math.min(255, Math.floor(base * (pass === 2 ? 1.02 : 0.90) + sunBoost * 0.9));
       const g = Math.min(255, Math.floor(base * 1.06 + sunBoost));
       const b = Math.min(255, Math.floor(base * 0.74 + sunBoost * 0.35));
@@ -259,6 +264,7 @@ function createOakLeafClusterTexture(): THREE.CanvasTexture {
       ctx.fillStyle = `rgb(${r},${g},${b})`;
       ctx.beginPath();
       ctx.ellipse(0, 0, lw, lh, 0, 0, Math.PI * 2);
+      ctx.ellipse(lw * 0.45, lh * 0.3, lw * 0.65, lh * 0.6, 0.4, 0, Math.PI * 2);
       ctx.fill();
       ctx.restore();
     }
@@ -309,23 +315,67 @@ function createPineBoughTexture(): THREE.CanvasTexture {
   return tex;
 }
 
-/** Procedural furrowed tree bark texture. */
+/** Procedural 256x512 furrowed Dutch oak bark texture with organic ridges and subtle moss/lichen. */
 function createBarkTexture(): THREE.CanvasTexture {
+  const w = 256;
+  const h = 512;
   const c = document.createElement('canvas');
-  c.width = 128;
-  c.height = 256;
+  c.width = w;
+  c.height = h;
   const ctx = c.getContext('2d')!;
-  ctx.fillStyle = '#5a4636';
-  ctx.fillRect(0, 0, 128, 256);
+  ctx.fillStyle = '#504032';
+  ctx.fillRect(0, 0, w, h);
   const rand = mulberry32(4049);
-  for (let i = 0; i < 420; i++) {
-    const x = rand() * 128;
-    const y = rand() * 256;
-    const h = 14 + rand() * 38;
+  for (let i = 0; i < 1400; i++) {
+    const x = rand() * w;
+    const y = rand() * h;
+    const len = 18 + rand() * 58;
     const dark = rand() > 0.42;
-    ctx.fillStyle = dark ? 'rgba(38,28,20,0.45)' : 'rgba(130,115,96,0.28)';
-    ctx.fillRect(x, y, 2 + rand() * 3, h);
+    ctx.fillStyle = dark ? 'rgba(30,22,15,0.48)' : 'rgba(126,112,94,0.26)';
+    ctx.fillRect(x, y, 2 + rand() * 3.5, len);
   }
+  // Subtle olive-grey Brabant bark moss/lichen patches
+  for (let i = 0; i < 45; i++) {
+    ctx.fillStyle = 'rgba(104, 118, 86, 0.20)';
+    ctx.beginPath();
+    ctx.ellipse(rand() * w, rand() * h, 6 + rand() * 14, 10 + rand() * 22, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
+  return tex;
+}
+
+/** Procedural white-and-charcoal speckled Dutch silver birch (berk) bark texture. */
+function createBirchBarkTexture(): THREE.CanvasTexture {
+  const w = 128;
+  const h = 256;
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  const ctx = c.getContext('2d')!;
+  ctx.fillStyle = '#e6e4de';
+  ctx.fillRect(0, 0, w, h);
+  const rand = mulberry32(8821);
+  // Subtle papery horizontal lenticel dashes & dark knots
+  for (let i = 0; i < 240; i++) {
+    const x = rand() * w;
+    const y = rand() * h;
+    const len = 8 + rand() * 26;
+    const dark = rand() > 0.32;
+    ctx.fillStyle = dark ? 'rgba(42, 40, 38, 0.72)' : 'rgba(155, 148, 138, 0.45)';
+    ctx.fillRect(x, y, len, 1.5 + rand() * 2.5);
+  }
+  // Darker furrowed lower trunk base
+  const baseGrad = ctx.createLinearGradient(0, h * 0.72, 0, h);
+  baseGrad.addColorStop(0, 'rgba(55, 50, 44, 0)');
+  baseGrad.addColorStop(1, 'rgba(55, 50, 44, 0.65)');
+  ctx.fillStyle = baseGrad;
+  ctx.fillRect(0, h * 0.72, w, h * 0.28);
+
   const tex = new THREE.CanvasTexture(c);
   tex.wrapS = THREE.RepeatWrapping;
   tex.wrapT = THREE.RepeatWrapping;
@@ -336,11 +386,14 @@ function createBarkTexture(): THREE.CanvasTexture {
 export interface FoliageResources {
   oakTrunkGeo: THREE.BufferGeometry;
   oakCanopyGeo: THREE.BufferGeometry;
+  birchTrunkGeo: THREE.BufferGeometry;
+  birchCanopyGeo: THREE.BufferGeometry;
   pineTrunkGeo: THREE.BufferGeometry;
   pineCanopyGeo: THREE.BufferGeometry;
   shrubCanopyGeo: THREE.BufferGeometry;
   treeShadowGeo: THREE.BufferGeometry;
   barkMat: THREE.MeshLambertMaterial;
+  birchBarkMat: THREE.MeshLambertMaterial;
   oakLeafMat: THREE.MeshLambertMaterial;
   pineLeafMat: THREE.MeshLambertMaterial;
   treeShadowMat: THREE.MeshBasicMaterial;
@@ -384,30 +437,31 @@ export function getFoliageResources(): FoliageResources {
   b2.translate(0.46, 4.85, -0.18);
   const oakTrunkGeo = mergeTexturedGeometries([mainStem, b1, b2]);
 
-  // Multi-card organic oak crown (5 intersecting tilted foliage planes -> lush overarching 3D volume)
+  // Multi-card organic oak crown (7 asymmetric tilted + dome foliage planes -> lush non-geometric volume)
   const oakPlanes: THREE.BufferGeometry[] = [];
   const cardSpecs: Array<[number, number, number, number, number, number, number]> = [
     // [w, h, x, y, z, rotY, tiltX]
-    [6.4, 5.4, 0, 6.2, 0, 0, 0.08],
-    [6.4, 5.4, 0, 6.2, 0, Math.PI / 3, -0.08],
-    [6.4, 5.4, 0, 6.2, 0, (Math.PI * 2) / 3, 0.06],
-    [5.2, 4.2, 0.78, 5.2, 0.52, 0.5, 0.28],
-    [5.2, 4.2, -0.78, 5.45, -0.52, 2.1, -0.25],
+    [6.6, 5.5, 0.1, 6.2, -0.05, 0.1, 0.14],
+    [6.3, 5.2, -0.15, 6.0, 0.12, Math.PI / 3 + 0.15, -0.14],
+    [6.1, 5.4, 0.08, 6.3, 0.08, (Math.PI * 2) / 3 - 0.12, 0.11],
+    [5.2, 4.3, 0.92, 5.15, 0.55, 0.52, 0.34],
+    [5.1, 4.1, -0.88, 5.35, -0.58, 2.15, -0.30],
+    [5.5, 4.4, 0.25, 7.25, -0.22, 0.95, 0.62],
+    [5.2, 4.2, -0.35, 5.05, 0.45, 2.75, -0.52],
   ];
   for (const [w, h, x, y, z, ry, rx] of cardSpecs) {
     const p = new THREE.PlaneGeometry(w, h);
     p.rotateX(rx);
     p.rotateY(ry);
     p.translate(x, y, z);
-    // Point vertex normals softly upward/outward for warm golden-hour crown shading
+    // Spherical radial normals from crown center (0, 5.6, 0) eliminate flat edge-on plane seams
     const nAttr = p.attributes.normal;
     for (let i = 0; i < nAttr.count; i++) {
-      const py = p.attributes.position.getY(i);
-      const ny = py > 6.0 ? 0.85 : 0.35;
-      const nx = p.attributes.position.getX(i) * 0.2;
-      const nz = p.attributes.position.getZ(i) * 0.2;
-      const inv = 1 / Math.hypot(nx, ny, nz);
-      nAttr.setXYZ(i, nx * inv, ny * inv, nz * inv);
+      const nx = p.attributes.position.getX(i);
+      const ny = p.attributes.position.getY(i) - 5.2;
+      const nz = p.attributes.position.getZ(i);
+      const inv = 1 / (Math.hypot(nx, ny, nz) || 1);
+      nAttr.setXYZ(i, nx * inv, Math.max(0.25, ny * inv), nz * inv);
     }
     oakPlanes.push(p);
   }
@@ -485,7 +539,51 @@ export function getFoliageResources(): FoliageResources {
   const treeShadowGeo = new THREE.PlaneGeometry(4.6, 4.6);
   treeShadowGeo.rotateX(-Math.PI / 2);
 
+  // Silver birch (berk): slender pale trunk + airy tall multi-card crown
+  const bStem = new THREE.CylinderGeometry(0.08, 0.17, 5.4, 6);
+  bStem.translate(0, 2.7, 0);
+  const bb1 = new THREE.CylinderGeometry(0.04, 0.08, 2.1, 5);
+  bb1.rotateZ(0.32);
+  bb1.translate(-0.32, 5.3, 0.08);
+  const birchTrunkGeo = mergeTexturedGeometries([bStem, bb1]);
+
+  const birchPlanes: THREE.BufferGeometry[] = [];
+  for (const [w, h, x, y, z, ry, rx] of [
+    [4.4, 5.8, 0, 6.4, 0, 0.2, 0.12],
+    [4.4, 5.8, 0.1, 6.5, -0.08, Math.PI / 3 + 0.2, -0.12],
+    [4.2, 5.5, -0.1, 6.2, 0.1, (Math.PI * 2) / 3 + 0.1, 0.1],
+    [3.8, 3.8, 0.2, 7.6, 0.1, 1.1, 0.55],
+  ] as const) {
+    const p = new THREE.PlaneGeometry(w, h);
+    p.rotateX(rx);
+    p.rotateY(ry);
+    p.translate(x, y, z);
+    const nAttr = p.attributes.normal;
+    for (let i = 0; i < nAttr.count; i++) {
+      const nx = p.attributes.position.getX(i);
+      const ny = p.attributes.position.getY(i) - 5.6;
+      const nz = p.attributes.position.getZ(i);
+      const inv = 1 / (Math.hypot(nx, ny, nz) || 1);
+      nAttr.setXYZ(i, nx * inv, Math.max(0.3, ny * inv), nz * inv);
+    }
+    birchPlanes.push(p);
+  }
+  const birchCanopyGeo = mergeTexturedGeometries(birchPlanes);
+  {
+    const pAttr = birchCanopyGeo.attributes.position;
+    const cols = new Float32Array(pAttr.count * 3);
+    for (let i = 0; i < pAttr.count; i++) {
+      const h = Math.max(0, Math.min(1, (pAttr.getY(i) - 3.6) / 5.8));
+      const ao = 0.62 + h * 0.50;
+      cols[i * 3] = ao * 1.02;
+      cols[i * 3 + 1] = ao * 1.04;
+      cols[i * 3 + 2] = ao * 0.92;
+    }
+    birchCanopyGeo.setAttribute('color', new THREE.BufferAttribute(cols, 3));
+  }
+
   const barkMat = new THREE.MeshLambertMaterial({ map: createBarkTexture() });
+  const birchBarkMat = new THREE.MeshLambertMaterial({ map: createBirchBarkTexture() });
   const oakLeafMat = new THREE.MeshLambertMaterial({
     map: createOakLeafClusterTexture(),
     vertexColors: true,
@@ -512,11 +610,14 @@ export function getFoliageResources(): FoliageResources {
   cachedFoliage = {
     oakTrunkGeo,
     oakCanopyGeo,
+    birchTrunkGeo,
+    birchCanopyGeo,
     pineTrunkGeo,
     pineCanopyGeo,
     shrubCanopyGeo,
     treeShadowGeo,
     barkMat,
+    birchBarkMat,
     oakLeafMat,
     pineLeafMat,
     treeShadowMat,
@@ -764,7 +865,25 @@ export function buildMicroProps(
       inst.setMatrixAt(i, dummy.matrix);
     }
     inst.instanceMatrix.needsUpdate = true;
-    inst.frustumCulled = false;
+    let bMinX = Infinity;
+    let bMinY = Infinity;
+    let bMinZ = Infinity;
+    let bMaxX = -Infinity;
+    let bMaxY = -Infinity;
+    let bMaxZ = -Infinity;
+    for (const b of bollards) {
+      if (b.x < bMinX) bMinX = b.x;
+      if (b.y < bMinY) bMinY = b.y;
+      if (b.z < bMinZ) bMinZ = b.z;
+      if (b.x > bMaxX) bMaxX = b.x;
+      if (b.y > bMaxY) bMaxY = b.y;
+      if (b.z > bMaxZ) bMaxZ = b.z;
+    }
+    const bcx = (bMinX + bMaxX) * 0.5;
+    const bcy = (bMinY + bMaxY) * 0.5;
+    const bcz = (bMinZ + bMaxZ) * 0.5;
+    inst.boundingSphere = new THREE.Sphere(new THREE.Vector3(bcx, bcy, bcz), Math.hypot(bMaxX - bcx, bMaxY - bcy, bMaxZ - bcz) + 3);
+    inst.frustumCulled = true;
     group.add(inst);
   }
 
@@ -877,7 +996,25 @@ export function buildMicroProps(
     }
     inst.instanceMatrix.needsUpdate = true;
     if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
-    inst.frustumCulled = false;
+    let minX = Infinity;
+    let minY = Infinity;
+    let minZ = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    let maxZ = -Infinity;
+    for (const t of tufts) {
+      if (t.x < minX) minX = t.x;
+      if (t.y < minY) minY = t.y;
+      if (t.z < minZ) minZ = t.z;
+      if (t.x > maxX) maxX = t.x;
+      if (t.y > maxY) maxY = t.y;
+      if (t.z > maxZ) maxZ = t.z;
+    }
+    const cx = (minX + maxX) * 0.5;
+    const cy = (minY + maxY) * 0.5;
+    const cz = (minZ + maxZ) * 0.5;
+    inst.boundingSphere = new THREE.Sphere(new THREE.Vector3(cx, cy, cz), Math.hypot(maxX - cx, maxY - cy, maxZ - cz) + 4);
+    inst.frustumCulled = true;
     group.add(inst);
   }
 
@@ -1134,6 +1271,93 @@ export function createBridgeHazardTexture(): THREE.CanvasTexture {
     ctx.closePath();
     ctx.fill();
   }
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+/** Procedural green diamond wire-mesh texture for the Eindhoven Airport perimeter fence (Scherpenering). */
+export function createAirportFenceTexture(): THREE.CanvasTexture {
+  const size = 128;
+  const c = document.createElement('canvas');
+  c.width = size;
+  c.height = size;
+  const ctx = c.getContext('2d')!;
+  ctx.clearRect(0, 0, size, size);
+
+  ctx.strokeStyle = 'rgba(38, 72, 48, 0.85)';
+  ctx.lineWidth = 2;
+  for (let i = -size; i < size * 2; i += 16) {
+    ctx.beginPath();
+    ctx.moveTo(i, 0);
+    ctx.lineTo(i + size, size);
+    ctx.moveTo(i + size, 0);
+    ctx.lineTo(i, size);
+    ctx.stroke();
+  }
+  ctx.fillStyle = '#1e3a28';
+  ctx.fillRect(0, 0, size, 5);
+  ctx.fillRect(0, size - 4, size, 4);
+  ctx.fillRect(0, 0, 7, size);
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.repeat.set(8, 1);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+/** Procedural dense trimmed Dutch garden/roadside hedge (beukenhaag / ligusterhaag) texture. */
+export function createHedgeTexture(): THREE.CanvasTexture {
+  const size = 128;
+  const c = document.createElement('canvas');
+  c.width = size;
+  c.height = size;
+  const ctx = c.getContext('2d')!;
+  ctx.fillStyle = '#2d4724';
+  ctx.fillRect(0, 0, size, size);
+  const rand = mulberry32(3197);
+  for (let i = 0; i < 650; i++) {
+    const x = rand() * size;
+    const y = rand() * size;
+    const g = 54 + Math.floor(rand() * 54);
+    const r = Math.floor(g * 0.72);
+    const b = Math.floor(g * 0.45);
+    ctx.fillStyle = `rgb(${r},${g},${b})`;
+    ctx.beginPath();
+    ctx.ellipse(x, y, 3 + rand() * 4, 2 + rand() * 3, rand() * Math.PI, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(3, 1);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+/** Procedural green-and-white Brabant fietsknooppunt (cycling network node) signpost texture. */
+export function createKnooppuntSignTexture(): THREE.CanvasTexture {
+  const c = document.createElement('canvas');
+  c.width = 96;
+  c.height = 96;
+  const ctx = c.getContext('2d')!;
+  ctx.fillStyle = '#f8fafc';
+  ctx.fillRect(0, 0, 96, 96);
+  ctx.strokeStyle = '#15803d';
+  ctx.lineWidth = 6;
+  ctx.strokeRect(4, 4, 88, 88);
+  // Green node circle + number "27" (for ONYVA 27!)
+  ctx.fillStyle = '#15803d';
+  ctx.beginPath();
+  ctx.arc(48, 52, 28, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 30px system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('27', 48, 54);
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
   return tex;
