@@ -381,6 +381,29 @@ export function buildStructureMeshes(
       group.add(abut);
     }
 
+    // Intermediate concrete support pier bents under long motorway overpasses so 70-80 m decks feel grounded
+    if (st.type === 'overroad' && st.s1 - st.s0 > 30) {
+      const span = st.s1 - st.s0;
+      const pierCount = Math.max(2, Math.floor(span / 24));
+      for (let pIdx = 1; pIdx < pierCount; pIdx++) {
+        const s = st.s0 + (span * pIdx) / pierCount;
+        sampleRoute(route, s, sample);
+        const bottom = sample.ground - 0.8;
+        const height = sample.ele - depth - bottom;
+        if (height <= 0.5) continue;
+        for (const side of [-1, 1]) {
+          routeToWorld(sample, side * (halfW - 1.1), world);
+          const col = new THREE.Mesh(new THREE.CylinderGeometry(0.45, 0.52, height, 8), darkConcrete);
+          col.position.set(world.x, bottom + height / 2, world.z);
+          group.add(col);
+        }
+        const cap = new THREE.Mesh(new THREE.BoxGeometry(halfW * 2 - 0.8, 0.75, 1.1), darkConcrete);
+        cap.position.set(sample.x, sample.ele - depth - 0.35, sample.z);
+        cap.rotation.y = -sample.heading;
+        group.add(cap);
+      }
+    }
+
     // Red-and-white vertical bridge-end hazard markers (matching Dutch Beerze & canal bridges)
     if (st.type === 'stream' || st.type === 'canal' || st.type === 'minor') {
       const markerGeo = new THREE.BoxGeometry(0.14, 0.78, 0.08);
@@ -397,42 +420,49 @@ export function buildStructureMeshes(
     }
 
     // Iconic sage-green steel pony-truss sides on the Wilhelminakanaal fixed bridge (De Rijt, 11.1 km)
+    // Sampled bay-by-bay along the route curve so the truss always hugs the bridge edge cleanly
     if (st.type === 'canal' && st.name === 'Wilhelminakanaal') {
       const spanLen = st.s1 - st.s0;
-      const midS = (st.s0 + st.s1) / 2;
-      sampleRoute(route, midS, sample);
       const trussH = 2.15;
       const bays = Math.max(4, Math.round(spanLen / 3.2));
-      const bayLen = spanLen / bays;
+      const pA = new THREE.Vector3();
+      const pB = new THREE.Vector3();
+      const mid = new THREE.Vector3();
+      const dir = new THREE.Vector3();
+      const up = new THREE.Vector3(0, 1, 0);
+      const addStrut = (a: THREE.Vector3, b: THREE.Vector3, thick: number): void => {
+        dir.subVectors(b, a);
+        const len = dir.length();
+        if (len < 0.05) return;
+        const m = new THREE.Mesh(new THREE.BoxGeometry(thick, len, thick), trussGreen);
+        mid.addVectors(a, b).multiplyScalar(0.5);
+        m.position.copy(mid);
+        m.quaternion.setFromUnitVectors(up, dir.normalize());
+        group.add(m);
+      };
+
       for (const side of [-1, 1]) {
-        const trussGroup = new THREE.Group();
-        routeToWorld(sample, side * (halfW + 0.12), world);
-        trussGroup.position.set(world.x, sample.ele + 0.06, world.z);
-        trussGroup.rotation.y = -sample.heading;
-
-        // Top & bottom chords
-        const topChord = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.22, spanLen), trussGreen);
-        topChord.position.set(0, trussH, 0);
-        const botChord = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.2, spanLen), trussGreen);
-        botChord.position.set(0, 0.12, 0);
-        trussGroup.add(topChord, botChord);
-
-        // Vertical posts + Warren diagonals
-        const diagLen = Math.hypot(bayLen, trussH);
-        const diagAng = Math.atan2(bayLen, trussH);
+        const pts: THREE.Vector3[] = [];
         for (let b = 0; b <= bays; b++) {
-          const z = -spanLen / 2 + b * bayLen;
-          const post = new THREE.Mesh(new THREE.BoxGeometry(0.18, trussH, 0.18), trussGreen);
-          post.position.set(0, trussH / 2, z);
-          trussGroup.add(post);
+          const s = st.s0 + (spanLen * b) / bays;
+          sampleRoute(route, s, sample);
+          routeToWorld(sample, side * (halfW + 0.12), world);
+          pts.push(new THREE.Vector3(world.x, sample.ele + 0.08, world.z));
+        }
+        for (let b = 0; b <= bays; b++) {
+          const bot = pts[b];
+          const top = pA.set(bot.x, bot.y + trussH, bot.z);
+          addStrut(bot, top, 0.18);
           if (b < bays) {
-            const diag = new THREE.Mesh(new THREE.BoxGeometry(0.14, diagLen, 0.14), trussGreen);
-            diag.position.set(0, trussH / 2, z + bayLen / 2);
-            diag.rotation.x = b % 2 === 0 ? diagAng : -diagAng;
-            trussGroup.add(diag);
+            const nextBot = pts[b + 1];
+            const nextTop = pB.set(nextBot.x, nextBot.y + trussH, nextBot.z);
+            addStrut(bot, nextBot, 0.22);
+            addStrut(top, nextTop, 0.24);
+            // Alternating Warren diagonal
+            if (b % 2 === 0) addStrut(bot, nextTop, 0.14);
+            else addStrut(top, nextBot, 0.14);
           }
         }
-        group.add(trussGroup);
       }
     }
 

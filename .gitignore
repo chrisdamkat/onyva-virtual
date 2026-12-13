@@ -15,6 +15,7 @@ dist-ssr
 
 # Tooling artifacts
 .playwright-mcp/
+reference-library/
 
 # Editor & OS files
 .vscode/*

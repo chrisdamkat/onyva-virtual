@@ -224,6 +224,9 @@ function buildJunctions(network: RoadNetwork, route: Route, startS: number, endS
   const b1Signs: Array<{ x: number; y: number; z: number; rot: number }> = [];
   for (const j of network.junctions) {
     if (j.s < startS || j.s > endS || j.kind === RoadKind.Foot || isOnDeck(ROUTE_STRUCTURES, j.s, 2)) continue;
+    sampleRoute(route, j.s, sample);
+    // Never paint give-way shark teeth or mount junction signs on elevated bridge ramps or underpass cuttings
+    if (Math.abs(sample.ele - sample.ground) > 0.45) continue;
     const sides: Array<-1 | 1> = j.side === 0 ? [-1, 1] : [j.side];
     const span = j.kind === RoadKind.Major ? 3.2 : j.kind === RoadKind.Cycle ? 1.3 : 1.9;
     for (const side of sides) {
@@ -716,6 +719,7 @@ function buildBrabantScenery(
     if (isOnDeck(ROUTE_STRUCTURES, s, 4)) continue;
     if (roadSegmentAt(ROAD_PROFILE, s).curbs) continue;
     sampleRoute(route, s, sample);
+    if (Math.abs(sample.ele - sample.ground) > 0.55) continue;
     const halfW = smoothRoadHalfWidthAt(ROAD_PROFILE, s);
     for (const side of [-1, 1]) {
       if (rand() < 0.25) continue;
@@ -891,7 +895,7 @@ function buildBrabantScenery(
   );
 
   // 3. Chunked biome-driven Brabant buildings (outside the 1:500 BGT warmup corridor, which uses real pand footprints)
-  const houses: Array<{ s: number; x: number; y: number; z: number; rot: number; scale: number }> = [];
+  const houses: Array<{ s: number; x: number; y: number; z: number; rot: number; scale: number; wallTint: number; roofTint: number }> = [];
   for (let s = Math.max(startS, WARMUP_BGT_MAX_S); s <= endS; s += 38) {
     const biome = biomeAt(ROUTE_ENV, s);
     if (biome === 'forest' || biome === 'airport') continue;
@@ -909,15 +913,19 @@ function buildBrabantScenery(
         x: world.x,
         y: sample.ground,
         z: world.z,
-        rot: -sample.heading + (biome === 'urban' ? 0 : rand() > 0.5 ? 0 : Math.PI / 2),
+        rot: -sample.heading + (biome === 'urban' ? (rand() - 0.5) * 0.14 : rand() > 0.5 ? 0 : Math.PI / 2),
         scale: biome === 'urban' ? 0.72 + rand() * 0.35 : 0.9 + rand() * 0.45,
+        wallTint: rand(),
+        roofTint: rand(),
       });
     }
   }
   if (houses.length > 0) {
     const bldgMats = createDutchBuildingMaterials();
-    const wallMat = new THREE.MeshLambertMaterial({ color: 0xb67a64, map: bldgMats.wallMat.map });
-    const roofMat = new THREE.MeshLambertMaterial({ color: 0x733b2e, map: bldgMats.roofMat.map });
+    const wallMat = new THREE.MeshLambertMaterial({ color: 0xffffff, map: bldgMats.wallMat.map });
+    const roofMat = new THREE.MeshLambertMaterial({ color: 0xffffff, map: bldgMats.roofMat.map });
+    const wallPalette = [0xb67a64, 0xa8644f, 0xc8a484, 0x8f5646, 0xbfa58e];
+    const roofPalette = [0x6e3528, 0x3b4048, 0x52362d, 0x7c3e2c, 0x2f353d];
     const wallGeo = new THREE.BoxGeometry(11.5, 4.0, 6.6);
     // Authentic pitched Dutch gable roof (triangular prism with slight eaves overhang) instead of a pyramid cone
     const gableShape = new THREE.Shape();
@@ -935,6 +943,8 @@ function buildBrabantScenery(
       d.scale.set(h.scale, h.scale, h.scale);
       d.updateMatrix();
       inst.setMatrixAt(i, d.matrix);
+      color.setHex(wallPalette[Math.floor(h.wallTint * wallPalette.length)]);
+      inst.setColorAt(i, color);
     });
     addChunkedInstanced(group, houses, roofGeo, roofMat, 12, false, (h, i, inst, d) => {
       d.position.set(h.x, h.y + 3.98 * h.scale, h.z);
@@ -942,6 +952,8 @@ function buildBrabantScenery(
       d.scale.set(h.scale, h.scale, h.scale);
       d.updateMatrix();
       inst.setMatrixAt(i, d.matrix);
+      color.setHex(roofPalette[Math.floor(h.roofTint * roofPalette.length)]);
+      inst.setColorAt(i, color);
     });
   }
 
