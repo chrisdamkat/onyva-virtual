@@ -1,6 +1,6 @@
 import './style.css';
 import gpxRaw from '../ONYVA27.gpx?raw';
-import { ActivityRecorder, downloadTcxFile } from './activityExport.ts';
+import { ActivityRecorder, downloadFitFile } from './activityExport.ts';
 import { ROUTE_ENV } from './environment.ts';
 import { NEUTRAL_CADENCE_RPM, createPelotonSim, stepPelotonSim } from './peloton.ts';
 import { AIR_DENSITY, DEFAULT_RIDER_AERO, computeApparentWind } from './physics.ts';
@@ -67,10 +67,10 @@ function boot(): void {
     },
     onExportActivity: () => {
       if (!recorder.hasData) return;
-      const xml = recorder.toTcxXml({
+      const bytes = recorder.toFitBytes({
         name: `Onyva Virtual — Group ${sim.playerStartGroupId}`,
       });
-      const filename = downloadTcxFile(xml);
+      const filename = downloadFitFile(bytes);
       const km = (sim.playerDistM / 1000).toFixed(2);
       sim.notice = {
         text: `Exported ${filename} (${recorder.pointCount} pts · ${km} km)`,
