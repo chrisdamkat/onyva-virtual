@@ -14,6 +14,7 @@ import { ROUTE_STRUCTURES, overpassLift } from './structures.ts';
 import { isOnDeck } from './structureMeshes.ts';
 import {
   TERRAIN_OFFSET_M,
+  VERGE_INNER_M,
   VERGE_OUTER_M,
   vergeHeight,
   type RouteHeightField,
@@ -776,7 +777,7 @@ export function buildTexturedSideRoads(
   const sMin = startS - 400;
   const sMax = endS + 400;
   const maxPieceM = 20;
-  const reliefPieceM = 3;
+  const reliefPieceM = 1.5;
 
   const nearRelief = (x: number, z: number): boolean => {
     const ni = heightField.nearestIndex(x, z);
@@ -813,15 +814,26 @@ export function buildTexturedSideRoads(
 
     const bucket = buckets.get(road.kind)!;
     const half = road.width / 2;
-    const lift = road.level > 0 ? 5.5 : -0.04;
     const fallback = route.groundEle[Math.max(0, midIdx)];
     const heightAt = (x: number, z: number): number => {
       const ni = heightField.nearestIndex(x, z);
       if (road.overpass !== undefined) {
-        return heightField.groundAtIndex(ni, fallback) + lift + overpassLift(road.overpass, x, z);
+        return heightField.groundAtIndex(ni, fallback) + 5.5 + overpassLift(road.overpass, x, z);
       }
-      if (road.level > 0) return heightField.groundAtIndex(ni, fallback) + lift;
-      return heightField.sideSurfaceAt(x, z, ni, fallback) + lift;
+      if (road.level > 0) return heightField.groundAtIndex(ni, fallback) + 5.5;
+      // Canal towpaths and footpaths stay at ground level beside elevated bridge embankments rather than leaping up the slope
+      if (
+        (road.kind === RoadKind.Foot || road.kind === RoadKind.Unpaved) &&
+        ni >= 0 &&
+        Math.abs(route.ele[ni] - route.groundEle[ni]) > 1.2
+      ) {
+        return heightField.groundAtIndex(ni, fallback) + 0.03;
+      }
+      // Keep main-road overlap tucked below the asphalt (-0.04 m), but sit slightly above sloped verges (+0.025 m)
+      // so side roads never sawtooth-clip through bridge embankments.
+      const dRoute = ni >= 0 ? Math.hypot(x - route.x[ni], z - route.z[ni]) : 99;
+      const offset = dRoute < VERGE_INNER_M + 0.35 ? -0.04 : 0.025;
+      return heightField.sideSurfaceAt(x, z, ni, fallback) + offset;
     };
 
     const base = bucket.pos.length / 3;
