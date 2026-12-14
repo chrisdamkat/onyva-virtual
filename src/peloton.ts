@@ -16,6 +16,7 @@ import {
   type WindConfig,
 } from './physics.ts';
 import { sampleRoute, type Route, type RouteSample, type RouteWaypoints } from './route.ts';
+import { ROAD_PROFILE, smoothRoadHalfWidthAt } from './roadProfile.ts';
 
 export type RidePhase = 'assembly' | 'warmup' | 'chaingang' | 'finished';
 
@@ -197,11 +198,6 @@ const CALM_WIND: WindConfig = { speedMs: 0, fromDeg: 0 };
 const CORNER_LOOKAHEAD_M = [0, 20, 40, 60] as const;
 const CORNER_BRAKE_DECEL = 1.6; // m/s^2 comfortable peloton braking into bends
 
-function clampRoadLat(lat: number): number {
-  const maxLat = ROAD_HALF_WIDTH_M - 0.45;
-  return Math.max(-maxLat, Math.min(maxLat, lat));
-}
-
 /**
  * Compute target lateral position for a rider at `dsBehind >= 0` metres behind the group front.
  * - `fastLaneSign` is the LEEWARD (sheltered, advancing) side: -1 = left, +1 = right.
@@ -214,6 +210,7 @@ export function echelonLateralForOffset(
   fastLaneSign: -1 | 1,
   wakeSlope: number,
   echelonStrength: number,
+  halfWidth = ROAD_HALF_WIDTH_M,
 ): number {
   const d = Math.max(0, dsBehind);
   // Gentle diagonal cant (~0.08 m leeward per metre back) + smooth windward bias, continuous across wind flips
@@ -221,8 +218,11 @@ export function echelonLateralForOffset(
   const rowGap = 1.15;
   const centerShift = Math.max(-0.32, Math.min(0.32, -wakeSlope * 0.9)) * echelonStrength;
 
-  const echelonLeft = clampRoadLat(centerShift - rowGap * 0.5 + d * gentleSlope);
-  const echelonRight = clampRoadLat(centerShift + rowGap * 0.5 + d * gentleSlope);
+  // Limit the shared centre, not individual riders: keep both rows apart at the edge.
+  const limit = Math.min(halfWidth, ROAD_HALF_WIDTH_M) - 0.45 - rowGap * 0.5;
+  const center = Math.max(-limit, Math.min(limit, centerShift + d * gentleSlope));
+  const echelonLeft = center - rowGap * 0.5;
+  const echelonRight = center + rowGap * 0.5;
 
   const leftLat = -PACELINE_LANE_OFFSET_M + (echelonLeft - -PACELINE_LANE_OFFSET_M) * echelonStrength;
   const rightLat = PACELINE_LANE_OFFSET_M + (echelonRight - PACELINE_LANE_OFFSET_M) * echelonStrength;
@@ -244,6 +244,7 @@ export function doublePacelineSlot(
   fastLaneSign: -1 | 1,
   wakeSlope = 0,
   echelonStrength = 0,
+  halfWidth = ROAD_HALF_WIDTH_M,
 ): { ds: number; lateral: number; isAdvancing: boolean; dsPerSlot: number } {
   const safeCount = Math.max(2, count);
   const half = safeCount / 2;
@@ -257,8 +258,8 @@ export function doublePacelineSlot(
   // +1 = clockwise (left advances, right drops); -1 = counter-clockwise (right advances, left drops)
   const rotDir = -fastLaneSign;
 
-  const leftLatAt = (d: number) => echelonLateralForOffset(d, 'fast', -1, wakeSlope, echelonStrength);
-  const rightLatAt = (d: number) => echelonLateralForOffset(d, 'slow', -1, wakeSlope, echelonStrength);
+  const leftLatAt = (d: number) => echelonLateralForOffset(d, 'fast', -1, wakeSlope, echelonStrength, halfWidth);
+  const rightLatAt = (d: number) => echelonLateralForOffset(d, 'slow', -1, wakeSlope, echelonStrength, halfWidth);
 
   if (wrapped < span) {
     // Left column (ds increases with +u)
@@ -676,6 +677,7 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
       g.fastLaneSign,
       g.wakeSlope,
       g.echelonStrength,
+      smoothRoadHalfWidthAt(ROAD_PROFILE, r.s),
     );
     const speedScale = Math.min(1, Math.max(0, (g.speed - 2.5) / 4.0));
     const baseRotRate =
@@ -746,6 +748,7 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
         currentGroup.fastLaneSign,
         currentGroup.wakeSlope,
         currentGroup.echelonStrength,
+        smoothRoadHalfWidthAt(ROAD_PROFILE, p.s),
       );
       const speedScale = Math.min(1, Math.max(0, (currentGroup.speed - 2.5) / 4.0));
       const baseRotRate =
@@ -862,6 +865,7 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
           currentGroup.fastLaneSign,
           currentGroup.wakeSlope,
           currentGroup.echelonStrength,
+          smoothRoadHalfWidthAt(ROAD_PROFILE, p.s),
         );
 
         let targetPowerW: number;
@@ -1098,6 +1102,7 @@ export function skipToMainSegment(sim: PelotonSim): void {
         grp.fastLaneSign,
         grp.wakeSlope,
         grp.echelonStrength,
+        smoothRoadHalfWidthAt(ROAD_PROFILE, r.s),
       );
       r.s = grp.leadS + slot.ds;
       r.lateral = slot.lateral;

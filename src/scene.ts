@@ -31,10 +31,7 @@ import { ROUTE_STRUCTURES, WATER_BODIES, rampLength } from './structures.ts';
 import { WaterIndex, buildStructureMeshes, buildWaterMeshes, isOnDeck } from './structureMeshes.ts';
 import { RouteHeightField, vergeHeight } from './terrain.ts';
 import { WARMUP_BGT_MAX_S, buildWarmupBgtScenery, nearBuilding } from './warmupBgt.ts';
-import {
-  ROAD_HALF_WIDTH_M,
-  type PelotonSim,
-} from './peloton.ts';
+import type { PelotonSim } from './peloton.ts';
 import {
   routeToWorld,
   sampleRoute,
@@ -236,7 +233,7 @@ function buildJunctions(network: RoadNetwork, route: Route, startS: number, endS
     for (const side of sides) {
       for (let d = -span; d <= span + 0.01; d += 0.65) {
         sampleRoute(route, j.s + d, sample);
-        const lateral = side * (ROAD_HALF_WIDTH_M + 0.95);
+        const lateral = side * (smoothRoadHalfWidthAt(ROAD_PROFILE, j.s + d) + 0.95);
         routeToWorld(sample, lateral, world);
         // Sit on the side road surface, which follows any bridge embankment or underpass cutting
         const y = vergeHeight(sample.ele, sample.ground, Math.abs(lateral) + 0.27) + 0.05;
@@ -322,7 +319,8 @@ function buildGantry(
   const pillarMat = new THREE.MeshStandardMaterial({ color: 0x94a3b8, roughness: 0.4, metalness: 0.65 });
   const baseGeo = new THREE.CylinderGeometry(0.22, 0.26, 0.18, 8);
   const baseMat = new THREE.MeshLambertMaterial({ color: 0x475569 });
-  const halfSpan = ROAD_HALF_WIDTH_M + 0.9;
+  const halfW = smoothRoadHalfWidthAt(ROAD_PROFILE, s);
+  const halfSpan = halfW + 0.9;
 
   // Branded vertical ONYVA beachflag texture
   const fc = document.createElement('canvas');
@@ -386,7 +384,7 @@ function buildGantry(
     const stripeTex = new THREE.CanvasTexture(sc);
     stripeTex.colorSpace = THREE.SRGBColorSpace;
     const stripe = new THREE.Mesh(
-      new THREE.PlaneGeometry(ROAD_HALF_WIDTH_M * 2, 0.9),
+      new THREE.PlaneGeometry(halfW * 2, 0.9),
       new THREE.MeshBasicMaterial({
         map: stripeTex,
         polygonOffset: true,
@@ -413,7 +411,7 @@ function createRoadsideSign(
 ): THREE.Group {
   const sample: RouteSample = { x: 0, z: 0, ele: 0, heading: 0, grade: 0, radius: 10000, ground: 0 };
   const world = { x: 0, y: 0, z: 0 };
-  const lateral = side * (ROAD_HALF_WIDTH_M + (small ? 1.6 : 2.1));
+  const lateral = side * (smoothRoadHalfWidthAt(ROAD_PROFILE, s) + (small ? 1.6 : 2.1));
   sampleRoute(route, s, sample);
   routeToWorld(sample, lateral, world);
   // Stand on the verge (embankment/cutting slope), except on bridge decks where it is mounted at deck level
