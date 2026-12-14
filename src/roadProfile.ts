@@ -102,7 +102,9 @@ export function smoothRoadHalfWidthAt(profile: RouteRoadProfile, s: number): num
 
 /** Compact texture style key combining surface + Dutch CROW marking style. */
 export type RoadMaterialKey =
+  | 'fietspad_grey'
   | 'asphalt_rural60'
+  | 'asphalt_lane'
   | 'asphalt_regional80'
   | 'asphalt_cyclelane'
   | 'asphalt_urban'
@@ -111,13 +113,24 @@ export type RoadMaterialKey =
   | 'concrete'
   | 'gravel';
 
+/** Route distances include the collection approach. Keep road rendering and camera feedback in sync. */
+export function routeSurfaceAt(seg: RoadSegment, s: number): RoadSurface {
+  return s >= 30230 && s <= 30360 && seg.surface === 'klinkers' ? 'asphalt' : seg.surface;
+}
+
 export function roadMaterialKey(seg: RoadSegment): RoadMaterialKey {
-  if (seg.surface === 'fietspad') return 'fietspad';
+  if (seg.surface === 'fietspad') {
+    // The separate Eindhovensedijk path alongside the road to the A58 has grey paving.
+    return seg.s0 < 8500 && seg.s1 > 8500 ? 'fietspad_grey' : 'fietspad';
+  }
+
   if (seg.surface === 'klinkers') return 'klinkers';
   if (seg.surface === 'concrete') return 'concrete';
   if (seg.surface === 'gravel') return 'gravel';
   if (seg.marking === 'regional80') return 'asphalt_regional80';
   if (seg.marking === 'cyclelane') return 'asphalt_cyclelane';
   if (seg.marking === 'urban') return 'asphalt_urban';
+  // Kampsesteeg and Heikesestraat: narrow country lanes have no painted edge lines.
+  if (seg.marking === 'rural60' && !seg.curbs && seg.width <= 4.5) return 'asphalt_lane';
   return 'asphalt_rural60';
 }

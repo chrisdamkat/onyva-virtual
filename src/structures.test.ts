@@ -1,9 +1,11 @@
 import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
 import { computeViaductBannerPlacement, createDrapedBannerGeometry } from './onyvaBanners.ts';
+import { RoadKind, RoadNetwork } from './roads.ts';
+import { buildTexturedSideRoads } from './roadSurface.ts';
 import { buildRoute, sampleRoute, type GpxPoint } from './route.ts';
 import { isOnDeck } from './structureMeshes.ts';
-import { VIADUCT_CLEARANCE_M, applyStructures, rampLength, type RouteStructure } from './structures.ts';
+import { ROUTE_STRUCTURES, VIADUCT_CLEARANCE_M, VIADUCT_DECK_M, applyStructures, rampLength, type RouteStructure } from './structures.ts';
 import { RouteHeightField, VERGE_INNER_M, VERGE_OUTER_M, vergeHeight } from './terrain.ts';
 
 function straightRoute(lengthKm: number, ele: (km: number) => number) {
@@ -39,6 +41,35 @@ describe('bridge and underpass elevation profiles', () => {
     const mid = Math.round(1000 / route.step);
     expect(route.ele[mid]).toBeCloseTo(17.5, 1);
     expect(route.groundEle[mid]).toBeCloseTo(20, 1);
+  });
+
+  it('places crossing asphalt on the viaduct deck and returns it to grade beyond the ramp', () => {
+    const route = straightRoute(2, () => 20);
+    const index = ROUTE_STRUCTURES.findIndex(st => st.type === 'underpass' && st.crossX != null && st.crossZ != null);
+    const crossing = ROUTE_STRUCTURES[index];
+    const x = crossing.crossX!;
+    const z = crossing.crossZ!;
+    const mid = Math.round(1000 / route.step);
+    const dx = x - route.x[mid];
+    const dz = z - route.z[mid];
+    for (let i = 0; i < route.x.length; i++) {
+      route.x[i] += dx;
+      route.z[i] += dz;
+    }
+    const network = new RoadNetwork({
+      roads: [{ k: RoadKind.Major, w: 6, o: index, p: [x, z, x + 300, z] }],
+      junctions: [],
+    });
+    const mat = new THREE.MeshStandardMaterial();
+    const group = buildTexturedSideRoads(network, new RouteHeightField(route, () => false), route, 0, 2000, {
+      sideMaterials: [mat, mat, mat, mat, mat, mat],
+    });
+    const mesh = group.children[0];
+    if (!(mesh instanceof THREE.Mesh)) throw new Error('Missing crossing road');
+    const pos = mesh.geometry.getAttribute('position');
+    const deck = 20 + crossing.rise + VIADUCT_CLEARANCE_M + VIADUCT_DECK_M;
+    expect(pos.getY(0)).toBeCloseTo(deck + 0.025, 3);
+    expect(pos.getY(pos.count - 1)).toBeCloseTo(20.025, 3);
   });
 
   it('keeps crossing roads on the embankment slope at ramps but at ground level under the span', () => {

@@ -6,9 +6,17 @@ import {
   roadHalfWidthAt,
   roadMaterialKey,
   roadSegmentAt,
+  routeSurfaceAt,
 } from './roadProfile.ts';
 
 describe('ROAD_PROFILE (baked PDOK BGT)', () => {
+  it('keeps the brick approach but uses asphalt along the Achterste Heistraat farm frontage', () => {
+    const segment = roadSegmentAt(ROAD_PROFILE, 30260);
+    expect(routeSurfaceAt(segment, 30200)).toBe('klinkers');
+    expect(routeSurfaceAt(segment, 30260)).toBe('asphalt');
+    expect(routeSurfaceAt(segment, 30400)).toBe('klinkers');
+  });
+
   it('covers the full route with multiple real surface and marking types', () => {
     expect(ROAD_PROFILE.segments.length).toBeGreaterThan(20);
     const surfaces = new Set(ROAD_PROFILE.segments.map((s) => s.surface));
@@ -39,8 +47,10 @@ describe('ROAD_PROFILE (baked PDOK BGT)', () => {
 
   it('maps surface + marking combinations to distinct material keys', () => {
     expect(roadMaterialKey({ s0: 0, s1: 100, surface: 'asphalt', marking: 'rural60', width: 5.5, curbs: false })).toBe('asphalt_rural60');
+    expect(roadMaterialKey({ s0: 0, s1: 100, surface: 'asphalt', marking: 'rural60', width: 4.5, curbs: false })).toBe('asphalt_lane');
     expect(roadMaterialKey({ s0: 0, s1: 100, surface: 'asphalt', marking: 'regional80', width: 7.5, curbs: false })).toBe('asphalt_regional80');
     expect(roadMaterialKey({ s0: 0, s1: 100, surface: 'fietspad', marking: 'fietspad', width: 3.5, curbs: false })).toBe('fietspad');
+    expect(roadMaterialKey(roadSegmentAt(ROAD_PROFILE, 8500))).toBe('fietspad_grey');
     expect(roadMaterialKey({ s0: 0, s1: 100, surface: 'klinkers', marking: 'urban', width: 6.0, curbs: true })).toBe('klinkers');
   });
 });

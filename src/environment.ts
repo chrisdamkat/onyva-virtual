@@ -42,6 +42,16 @@ export function biomeAt(env: RouteEnvironment, s: number): BiomeType {
   return env.biomes[idx] ?? 'farmland';
 }
 
+/** Street View shows a field opposite a wooded bank on these otherwise single-biome stretches. */
+export function roadsideBiome(s: number, side: number): BiomeType {
+  if (s >= 17650 && s < 17925) return side < 0 ? 'farmland' : 'forest';
+  if ((s >= 20475 && s < 20600) || (s >= 21750 && s < 21875) || (s >= 30240 && s < 30360)) {
+    return side < 0 ? 'forest' : 'farmland';
+  }
+  if (s >= 24710 && s < 24800) return side < 0 ? 'farmland' : 'urban';
+  return biomeAt(ROUTE_ENV, s);
+}
+
 /** Return the current town/village name and street name at route distance `s`. */
 export function locationAt(
   env: RouteEnvironment,
