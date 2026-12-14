@@ -2,9 +2,8 @@ import * as THREE from 'three';
 import { ROUTE_ENV, biomeAt, roadsideBiome, type BiomeType } from './environment.ts';
 import {
   ROAD_PROFILE,
-  roadMaterialKey,
   roadSegmentAt,
-  routeSurfaceAt,
+  routeMaterialAt,
   smoothRoadHalfWidthAt,
   type RoadMaterialKey,
   type RouteRoadProfile,
@@ -152,7 +151,7 @@ function buildKlinkersMaps(
   const heights = new Float32Array(size * size);
   heights.fill(0.18);
 
-  // Dutch running-bond betonklinkers (matching real Philips de Jongh Park square cobblestones)
+  // Dutch running-bond betonklinkers
   const rows = 32;
   const cols = 16;
   const bh = size / rows;
@@ -295,6 +294,8 @@ export interface RoadMaterialPalette {
 
 const MATERIAL_KEYS: readonly RoadMaterialKey[] = [
   'fietspad_grey',
+  'park_path',
+  'underpass',
   'asphalt_rural60',
   'asphalt_lane',
   'asphalt_sandy',
@@ -426,6 +427,15 @@ export function createRoadMaterialPalette(maxAnisotropy: number): RoadMaterialPa
     ctx.fillRect(size - 20, 0, 6, size);
     drawDashedLine(ctx, size * 0.5, 6, size, 96, 160, '#f1f5f9');
   });
+  const parkMap = makeAlbedo((ctx) => {
+    paintAsphaltBase(ctx, size, [137, 94, 86], 507);
+    drawDashedLine(ctx, size / 2, 8, size, 16, 112, '#dedacf');
+  });
+  const underpassMap = makeAlbedo((ctx) => {
+    paintAsphaltBase(ctx, size, [90, 89, 85], 508);
+    ctx.fillStyle = '#e1dfd2';
+    for (const x of [25, size - 32]) ctx.fillRect(x, 0, 7, size);
+  });
   const greyPathMap = makeAlbedo((ctx) => {
     paintAsphaltBase(ctx, size, [88, 87, 83], 506);
     drawDashedLine(ctx, size / 2, 7, size, 32, 96, '#d8d7cd');
@@ -458,6 +468,8 @@ export function createRoadMaterialPalette(maxAnisotropy: number): RoadMaterialPa
   });
 
   const matMap: Record<RoadMaterialKey, THREE.MeshStandardMaterial> = {
+    park_path: makeMat(parkMap, sharedAsphalt.normal, sharedAsphalt.roughness, 0.98, 0.28),
+    underpass: makeMat(underpassMap, sharedAsphalt.normal, sharedAsphalt.roughness, 1, 0.3),
     fietspad_grey: makeMat(greyPathMap, sharedAsphalt.normal, sharedAsphalt.roughness, 1, 0.31),
     asphalt_rural60: makeMat(rural60Map, sharedAsphalt.normal, sharedAsphalt.roughness, 0.96, 0.38),
     asphalt_lane: makeMat(laneMap, sharedAsphalt.normal, sharedAsphalt.roughness, 0.98, 0.32),
@@ -471,6 +483,7 @@ export function createRoadMaterialPalette(maxAnisotropy: number): RoadMaterialPa
     gravel: makeMat(gravelMap, sharedAsphalt.normal, sharedAsphalt.roughness, 1.0, 1.0),
   };
 
+  matMap.underpass.vertexColors = true;
   const materials: THREE.MeshStandardMaterial[] = [];
   const indexByKey = {} as Record<RoadMaterialKey, number>;
   for (const k of MATERIAL_KEYS) {
@@ -571,14 +584,12 @@ function buildAdaptiveStations(route: Route, startS: number, endS: number): Arra
     const cx = catmull(route.x, f);
     const cz = catmull(route.z, f);
     const seg = roadSegmentAt(ROAD_PROFILE, s);
-    let matKey = roadMaterialKey(seg);
+    let matKey = routeMaterialAt(seg, s);
     // Rouwven and the airport approach have red fietssuggestiestroken on both sides.
     if ((biomeAt(ROUTE_ENV, s) === 'airport' || s >= 53390) &&
         (matKey === 'asphalt_rural60' || matKey === 'asphalt_lane' || matKey === 'asphalt_sandy')) {
       matKey = 'asphalt_cyclelane';
     }
-    // The Achterste Heistraat farm frontage is unmarked asphalt, not the adjacent brick intersection.
-    if (routeSurfaceAt(seg, s) !== seg.surface) matKey = 'asphalt_lane';
     stations.push({
       s,
       x: cx,
@@ -666,6 +677,8 @@ function addRoadChunk(
 
   const roadPos = new Float32Array(count * COLS * 3);
   const roadUv = new Float32Array(count * COLS * 2);
+  const roadColor = stations.some(st => st.matKey === 'underpass') ? new Float32Array(roadPos.length).fill(1) : null;
+  const tunnel = roadColor && ROUTE_STRUCTURES.find(st => st.type === 'underpass' && st.s0 < 3420 && st.s1 > 3260);
 
   // Verge: 4 vertices per station (far-left, inner-left, inner-right, far-right)
   const vergePos: number[] = [];
@@ -692,6 +705,7 @@ function addRoadChunk(
   const BERM_WIDTH_M = 3.4;
 
   const uvTileM = 12;
+  const tunnelFloor = new THREE.Color(0x56534e);
 
   for (let i = 0; i < count; i++) {
     const st = stations[i];
@@ -699,12 +713,18 @@ function addRoadChunk(
     const sinH = Math.sin(st.heading);
     const baseY = st.ele;
     const vCoord = st.s / uvTileM;
+    const flat = openIntersectionS !== undefined && Math.abs(st.s - openIntersectionS - 6) < 16;
+    if (tunnel && roadColor) {
+      // Baked portal falloff also works outside the small mobile shadow frustum.
+      const shade = 1 - 0.86 * THREE.MathUtils.smoothstep(Math.min(st.s - tunnel.s0, tunnel.s1 - st.s), -7, 12);
+      roadColor.fill(shade, i * COLS * 3, (i + 1) * COLS * 3);
+    }
 
     for (let c = 0; c < COLS; c++) {
       const lat = CROSS_LAT[c] * st.halfW;
       const vi = (i * COLS + c) * 3;
       roadPos[vi] = st.x + cosH * lat;
-      roadPos[vi + 1] = baseY + CROSS_CROWN[c];
+      roadPos[vi + 1] = baseY + (flat ? -0.025 : CROSS_CROWN[c]);
       roadPos[vi + 2] = st.z + sinH * lat;
 
       const ui = (i * COLS + c) * 2;
@@ -718,11 +738,12 @@ function addRoadChunk(
     const rx = cosH * st.halfW;
     const rz = sinH * st.halfW;
     const innerY = st.ele - 0.03;
-    const outerY = st.ground + TERRAIN_OFFSET_M + 0.02;
+    const covered = tunnel && st.s >= tunnel.s0 - 3 && st.s <= tunnel.s1 + 3;
+    const outerY = (covered ? st.ele : st.ground) + TERRAIN_OFFSET_M + 0.02;
     const vx = [st.x - ox, st.x - rx, st.x + rx, st.x + ox];
     const vz = [st.z - oz, st.z - rz, st.z + rz, st.z + oz];
     const vy = [outerY, innerY, innerY, outerY];
-    const ground = biomeGround[biomeAt(ROUTE_ENV, st.s)];
+    const ground = covered ? tunnelFloor : biomeGround[biomeAt(ROUTE_ENV, st.s)];
     for (let k = 0; k < 4; k++) {
       vergePos.push(vx[k], vy[k], vz[k]);
       vergeCol.push(ground.r, ground.g, ground.b);
@@ -732,16 +753,13 @@ function addRoadChunk(
     if (i < count - 1) {
       const next = stations[i + 1];
       const midS = (st.s + next.s) * 0.5;
-      // Leave the 4-way park square intersection open so 1:500 BGT intersection polygons show cleanly
-      const inOpenSquare = openIntersectionS !== undefined && Math.abs(midS - openIntersectionS) < 11;
-      if (!inOpenSquare) {
-        const matIdx = palette.indexByKey[st.matKey];
-        const bucket = matBuckets[matIdx];
-        const a0 = i * COLS;
-        const b0 = (i + 1) * COLS;
-        for (let c = 0; c < COLS - 1; c++) {
-          bucket.push(a0 + c, a0 + c + 1, b0 + c, a0 + c + 1, b0 + c + 1, b0 + c);
-        }
+      // Run the ribbon under the oblique plaza edges; only omit the grass shoulders.
+      const inOpenSquare = openIntersectionS !== undefined && Math.abs(midS - openIntersectionS - 6) < 14;
+      const bucket = matBuckets[palette.indexByKey[st.matKey]];
+      const a0 = i * COLS;
+      const b0 = (i + 1) * COLS;
+      for (let c = 0; c < COLS - 1; c++) {
+        bucket.push(a0 + c, a0 + c + 1, b0 + c, a0 + c + 1, b0 + c + 1, b0 + c);
       }
 
       const onDeck = isOnDeck(ROUTE_STRUCTURES, st.s) || isOnDeck(ROUTE_STRUCTURES, next.s);
@@ -875,6 +893,7 @@ function addRoadChunk(
   const roadGeo = new THREE.BufferGeometry();
   roadGeo.setAttribute('position', new THREE.BufferAttribute(roadPos, 3));
   roadGeo.setAttribute('uv', new THREE.BufferAttribute(roadUv, 2));
+  if (roadColor) roadGeo.setAttribute('color', new THREE.BufferAttribute(roadColor, 3));
   for (let m = 0; m < matBuckets.length; m++) {
     const b = matBuckets[m];
     if (b.length === 0) continue;
@@ -1018,7 +1037,12 @@ export function buildTexturedSideRoads(
     if (midS < sMin || midS > sMax) continue;
 
     const bucket = buckets.get(road.kind)!;
-    const half = road.width / 2;
+    // The A58 carries a parallel local road on the same deck, right of the ridden path.
+    const lateral = (i: number) => (xs[i] - route.x[midIdx]) * Math.cos(route.heading[midIdx]) +
+      (zs[i] - route.z[midIdx]) * Math.sin(route.heading[midIdx]);
+    const parallel = road.kind === RoadKind.Paved && midS > 9740 && midS < 10090 &&
+      lateral(xs.length >> 1) > 4 && lateral(xs.length >> 1) < 10 && Math.abs(lateral(xs.length - 1) - lateral(0)) < 4;
+    const half = parallel ? 3.35 : road.width / 2;
     const fallback = route.groundEle[Math.max(0, midIdx)];
     const heightAt = (x: number, z: number): number => {
       const ni = heightField.nearestIndex(x, z);
@@ -1026,6 +1050,7 @@ export function buildTexturedSideRoads(
         return heightField.groundAtIndex(ni, fallback) + overpassLift(road.overpass, x, z) + 0.025;
       }
       if (road.level > 0) return heightField.groundAtIndex(ni, fallback) + 5.5;
+      if (parallel && ni >= 0) return route.ele[ni] - 0.025;
       // Canal towpaths and footpaths stay at ground level beside elevated bridge embankments rather than leaping up the slope
       if (
         (road.kind === RoadKind.Foot || road.kind === RoadKind.Unpaved) &&
@@ -1105,6 +1130,9 @@ export function buildRoadFurniture(
 
   // 1. Real BGT streetlamps
   const lamps = profile.lamps.filter((l) => l.s >= startS && l.s <= endS);
+  for (const s of [121, 150, 178]) {
+    if (s >= startS && s <= endS) lamps.push({ s, lateral: 5.35 });
+  }
   if (lamps.length > 0) {
     const poleH = 6.6;
     const armLen = 1.45;
@@ -1207,11 +1235,12 @@ export function buildRoadFurniture(
         const cosH = Math.cos(sample.heading);
         const sinH = Math.sin(sample.heading);
 
-        dummy.position.set(world.x, baseY + poleH * 0.5, world.z);
+        dummy.position.set(world.x, baseY + poleH * 0.5 - 0.1, world.z);
         dummy.rotation.set(0, yaw, 0);
-        dummy.scale.set(1, 1, 1);
+        dummy.scale.set(1, 1 + 0.2 / poleH, 1);
         dummy.updateMatrix();
         poleInst.setMatrixAt(i, dummy.matrix);
+        dummy.scale.set(1, 1, 1);
 
         const inward = -side;
         const armMidLat = safeLat + inward * (armLen * 0.48);

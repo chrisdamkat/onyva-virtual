@@ -102,6 +102,8 @@ export function smoothRoadHalfWidthAt(profile: RouteRoadProfile, s: number): num
 
 /** Compact texture style key combining surface + Dutch CROW marking style. */
 export type RoadMaterialKey =
+  | 'park_path'
+  | 'underpass'
   | 'fietspad_grey'
   | 'asphalt_rural60'
   | 'asphalt_lane'
@@ -116,7 +118,23 @@ export type RoadMaterialKey =
 
 /** Route distances include the collection approach. Keep road rendering and camera feedback in sync. */
 export function routeSurfaceAt(seg: RoadSegment, s: number): RoadSurface {
+  if (s >= 96 && s <= 117) return 'klinkers';
+  if (s > 117 && s < 1211) return 'fietspad';
+  if (s >= 4270 && s <= 4480) return 'fietspad';
+  if (s >= 9740 && s < 10090) return 'fietspad';
+  if (s >= 11355 && s < 11420) return 'asphalt';
   return s >= 30230 && s <= 30360 && seg.surface === 'klinkers' ? 'asphalt' : seg.surface;
+}
+
+export function routeMaterialAt(seg: RoadSegment, s: number): RoadMaterialKey {
+  if (s < 100) return 'asphalt_urban';
+  if (s < 1211) return 'park_path';
+  if (s >= 3260 && s <= 3420) return 'underpass';
+  if (s >= 4270 && s <= 4480) return 'fietspad_grey';
+  if (s >= 9740 && s < 10090) return 'asphalt_urban';
+  if ((s >= 11355 && s < 11420) || (s >= 27765 && s <= 27820)) return 'asphalt_urban';
+  if (routeSurfaceAt(seg, s) !== seg.surface) return 'asphalt_lane';
+  return roadMaterialKey(seg);
 }
 
 export function roadMaterialKey(seg: RoadSegment): RoadMaterialKey {

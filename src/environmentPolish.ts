@@ -896,30 +896,17 @@ export function buildMicroProps(
   const dummy = new THREE.Object3D();
   const rand = mulberry32(31415);
 
-  // 1. Low wooden park bollards (matching ref_01_collection_square.jpg timber posts along verges)
+  // Timber bollards around the paved square, leaving the paths and staging corridor clear.
   const bollards: Array<{ x: number; y: number; z: number; yaw: number }> = [];
-  for (let s = Math.max(0, collectionS - 60); s <= Math.min(endS, collectionS + 1400); s += 11) {
-    if (isOnDeck(ROUTE_STRUCTURES, s, 3)) continue;
-    // Skip the open center of the 4-way square itself, place along approaches & park edges
-    if (Math.abs(s - collectionS) < 10) continue;
+  for (const [s, lateral] of [[119, 9.7], [119, 11.5], [119, 13.3], [119, -5], [119, -7],
+    [94, -4], [94, -6], [94, 4], [94, 6], [94, 8], [94, 10]]) {
     sampleRoute(route, s, sample);
-    const hw = smoothRoadHalfWidthAt(ROAD_PROFILE, s);
-    for (const side of [-1, 1]) {
-      if (rand() < 0.35) continue;
-      const lat = side * (hw + 0.55);
-      routeToWorld(sample, lat, world);
-      if (water.isWater(world.x, world.z, 1.5)) continue;
-      bollards.push({
-        x: world.x,
-        y: vergeHeight(sample.ele, sample.ground, lat),
-        z: world.z,
-        yaw: -sample.heading + (rand() - 0.5) * 0.25,
-      });
-    }
+    routeToWorld(sample, lateral, world);
+    bollards.push({ x: world.x, y: sample.ground - 0.16, z: world.z, yaw: -sample.heading });
   }
   if (bollards.length > 0) {
-    const postGeo = new THREE.CylinderGeometry(0.065, 0.075, 0.72, 6);
-    const postMat = new THREE.MeshLambertMaterial({ color: 0x6b5642 });
+    const postGeo = new THREE.BoxGeometry(0.15, 0.72, 0.15);
+    const postMat = new THREE.MeshLambertMaterial({ color: 0x958573 });
     const inst = new THREE.InstancedMesh(postGeo, postMat, bollards.length);
     inst.castShadow = true;
     inst.receiveShadow = true;
@@ -954,11 +941,71 @@ export function buildMicroProps(
     group.add(inst);
   }
 
-  // 2. Dutch blue round G11 fietspad signs at the square + fietspad transitions
-  const signPositions: Array<{ s: number; side: -1 | 1 }> = [
-    { s: collectionS + 15, side: -1 },
-    { s: collectionS + 18, side: 1 },
-  ];
+  // Park entrance boards, on the grass strip between cycleway and footpath.
+  const board = document.createElement('canvas');
+  board.width = 256;
+  board.height = 192;
+  const ctx = board.getContext('2d')!;
+  ctx.fillStyle = '#eeeae0';
+  ctx.fillRect(0, 0, 256, 192);
+  ctx.fillStyle = '#245898';
+  ctx.fillRect(4, 4, 120, 118);
+  ctx.fillStyle = '#b23c30';
+  ctx.fillRect(12, 76, 104, 38);
+  ctx.fillStyle = '#fff';
+  ctx.strokeStyle = '#fff';
+  ctx.lineWidth = 4;
+  for (const x of [36, 92]) {
+    ctx.beginPath();
+    ctx.arc(x, 50, 17, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+  ctx.beginPath();
+  ctx.moveTo(36, 50);
+  ctx.lineTo(50, 27);
+  ctx.lineTo(64, 50);
+  ctx.lineTo(36, 50);
+  ctx.moveTo(64, 50);
+  ctx.lineTo(80, 27);
+  ctx.lineTo(50, 27);
+  ctx.moveTo(92, 50);
+  ctx.lineTo(76, 16);
+  ctx.lineTo(87, 16);
+  ctx.stroke();
+  ctx.font = 'bold 18px sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('FIETSSTRAAT', 64, 103);
+  ctx.strokeStyle = '#bb3226';
+  ctx.lineWidth = 10;
+  ctx.beginPath();
+  ctx.arc(192, 90, 49, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.fillStyle = '#212832';
+  ctx.font = 'bold 53px sans-serif';
+  ctx.fillText('30', 192, 109);
+  ctx.font = 'bold 17px sans-serif';
+  ctx.fillText('auto te gast', 64, 154);
+  ctx.fillText('ZONE', 192, 26);
+  const map = new THREE.CanvasTexture(board);
+  map.colorSpace = THREE.SRGBColorSpace;
+  const material = new THREE.MeshLambertMaterial({ map, side: THREE.DoubleSide });
+  const poleMaterial = new THREE.MeshLambertMaterial({ color: 0x858b89 });
+  for (let i = 0; i < 2; i++) {
+    sampleRoute(route, collectionS + 23 + i * 4, sample);
+    routeToWorld(sample, 3.44 + i * 0.62, world);
+    const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.04, 2.55, 6), poleMaterial);
+    pole.position.set(world.x, sample.ground + 1.08, world.z);
+    const face = new THREE.PlaneGeometry(0.5, 0.75);
+    const uv = face.attributes.uv;
+    for (let j = 0; j < uv.count; j++) uv.setX(j, (uv.getX(j) + i) / 2);
+    const sign = new THREE.Mesh(face, material);
+    sign.rotation.y = -sample.heading;
+    sign.position.set(world.x - 0.06 * Math.sin(sample.heading), sample.ground + 2.14,
+      world.z + 0.06 * Math.cos(sample.heading));
+    group.add(pole, sign);
+  }
+
+  const signPositions: Array<{ s: number; side: -1 | 1 }> = [];
   for (let i = 1; i < ROAD_PROFILE.segments.length; i++) {
     const prev = ROAD_PROFILE.segments[i - 1];
     const cur = ROAD_PROFILE.segments[i];
@@ -1015,10 +1062,11 @@ export function buildMicroProps(
 
   // 3. Instanced verge grass & canal-reed tufts along the warmup section (hides sharp road/bank seams)
   const tufts: Array<{ x: number; y: number; z: number; scale: number; yaw: number; reed: boolean }> = [];
-  for (let s = Math.max(0, collectionS - 80); s <= Math.min(endS, warmupEndS); s += 6.5) {
+  for (let s = Math.max(0, collectionS - 80); s <= Math.min(endS, warmupEndS); s += s >= 120 && s < 190 ? 0.55 : 6.5) {
     if (isOnDeck(ROUTE_STRUCTURES, s, 3)) continue;
-    if (Math.abs(s - collectionS) < 12) continue;
+    if (Math.abs(s - collectionS - 6) < 14) continue;
     sampleRoute(route, s, sample);
+    if (Math.abs(sample.ele - sample.ground) > 0.2) continue;
     const hw = smoothRoadHalfWidthAt(ROAD_PROFILE, s);
     for (const side of [-1, 1]) {
       const lat = side * (hw + 0.35 + rand() * 2.2);
