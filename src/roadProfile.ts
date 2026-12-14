@@ -1,4 +1,5 @@
 import rawProfile from './data/onyva27-road-profile.json';
+import widths from './data/onyva27-road-widths.json';
 
 export type RoadSurface = 'asphalt' | 'fietspad' | 'klinkers' | 'concrete' | 'gravel';
 export type RoadMarking = 'rural60' | 'regional80' | 'cyclelane' | 'fietspad' | 'urban';
@@ -8,7 +9,7 @@ export interface RoadSegment {
   s1: number;
   surface: RoadSurface;
   marking: RoadMarking;
-  /** Real measured BGT road width in metres. */
+  /** Coarse BGT width for material classification and gaps in the transects. */
   width: number;
   /** True when a BGT voetpad (sidewalk) borders the road. */
   curbs: boolean;
@@ -21,6 +22,7 @@ export interface StreetLamp {
 }
 
 export interface RouteRoadProfile {
+  widths?: { start: number; step: number; dm: number[] };
   segments: RoadSegment[];
   lamps: StreetLamp[];
   drempels: number[];
@@ -34,16 +36,14 @@ interface RawRoadProfile {
   crossings: number[];
 }
 
-/**
- * Minimum visual half-width so the 5.2 m peloton corridor always fits cleanly on the road,
- * while wider regional/urban roads expand realistically up to their real BGT width.
- */
-export const MIN_VISUAL_HALF_WIDTH_M = 2.9;
+/** Allow a double paceline on narrow paths without widening them to a car road. */
+export const MIN_VISUAL_HALF_WIDTH_M = 1.5;
 export const MAX_VISUAL_HALF_WIDTH_M = 4.4;
 
 const raw = rawProfile as RawRoadProfile;
 
 export const ROAD_PROFILE: RouteRoadProfile = {
+  widths: { start: 0, ...widths },
   segments: raw.segments.map((seg) => ({
     s0: seg.s0,
     s1: seg.s1,
@@ -86,13 +86,24 @@ export function roadSegmentAt(profile: RouteRoadProfile, s: number): RoadSegment
   return segs[Math.max(0, Math.min(segs.length - 1, lo))];
 }
 
-/** Visual road half-width (metres) at route distance `s`, clamped for peloton clearance. */
+/** Interpolate adjacent BGT cross-sections, falling back to the material segment in survey gaps. */
 export function roadHalfWidthAt(profile: RouteRoadProfile, s: number): number {
-  const seg = roadSegmentAt(profile, s);
-  return Math.max(MIN_VISUAL_HALF_WIDTH_M, Math.min(MAX_VISUAL_HALF_WIDTH_M, seg.width / 2));
+  const samples = profile.widths;
+  let width: number;
+  if (samples && samples.dm.length > 0) {
+    const f = Math.max(0, Math.min(samples.dm.length - 1, (s - samples.start) / samples.step));
+    const i = Math.floor(f);
+    const a = samples.dm[i] / 10 || roadSegmentAt(profile, samples.start + i * samples.step).width;
+    const b = i === samples.dm.length - 1 ? a :
+      samples.dm[i + 1] / 10 || roadSegmentAt(profile, samples.start + (i + 1) * samples.step).width;
+    width = a + (b - a) * (f - i);
+  } else {
+    width = roadSegmentAt(profile, s).width;
+  }
+  return Math.max(MIN_VISUAL_HALF_WIDTH_M, Math.min(MAX_VISUAL_HALF_WIDTH_M, width / 2));
 }
 
-/** Smoothly interpolated visual road half-width across segment transitions (±15 m blend). */
+/** Soften changes in taper over the 10 m either side of a station. */
 export function smoothRoadHalfWidthAt(profile: RouteRoadProfile, s: number): number {
   const w0 = roadHalfWidthAt(profile, s - 10);
   const w1 = roadHalfWidthAt(profile, s);
@@ -122,6 +133,7 @@ export function routeSurfaceAt(seg: RoadSegment, s: number): RoadSurface {
   if (s > 117 && s < 1211) return 'fietspad';
   if (s >= 4270 && s <= 4480) return 'fietspad';
   if (s >= 9740 && s < 10090) return 'fietspad';
+  if (s >= 18390 && s < 19310) return 'fietspad';
   if (s >= 11355 && s < 11420) return 'asphalt';
   return s >= 30230 && s <= 30360 && seg.surface === 'klinkers' ? 'asphalt' : seg.surface;
 }
@@ -134,6 +146,7 @@ export function routeMaterialAt(seg: RoadSegment, s: number): RoadMaterialKey {
   if (s >= 36440 && s < 36630) return 'asphalt_sandy';
   if (s >= 4270 && s <= 4480) return 'fietspad_grey';
   if (s >= 9740 && s < 10090) return 'asphalt_urban';
+  if (s >= 18390 && s < 19310) return 'park_path';
   if ((s >= 11355 && s < 11420) || (s >= 27765 && s <= 27820)) return 'asphalt_urban';
   if (routeSurfaceAt(seg, s) !== seg.surface) return 'asphalt_lane';
   return roadMaterialKey(seg);

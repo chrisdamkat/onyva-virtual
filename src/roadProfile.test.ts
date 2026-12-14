@@ -8,9 +8,28 @@ import {
   roadSegmentAt,
   routeMaterialAt,
   routeSurfaceAt,
+  smoothRoadHalfWidthAt,
 } from './roadProfile.ts';
 
 describe('ROAD_PROFILE (baked PDOK BGT)', () => {
+  it('keeps separated paths distinct from adjacent roads and includes both red edge lanes at the finish', () => {
+    const profile = { ...ROAD_PROFILE, widths: { ...ROAD_PROFILE.widths!, start: 191.47 } };
+    expect(smoothRoadHalfWidthAt(profile, 8500) * 2).toBeCloseTo(3, 1);
+    expect(smoothRoadHalfWidthAt(profile, 9920) * 2).toBeCloseTo(3.1, 1);
+    expect(smoothRoadHalfWidthAt(profile, 58400) * 2).toBeCloseTo(6.1, 1);
+    const road = roadSegmentAt(profile, 19100 - 191.47);
+    expect(routeSurfaceAt(road, 19100)).toBe('fietspad');
+    expect(routeMaterialAt(road, 19100)).toBe('park_path');
+  });
+
+  it('tapers through a missing transect using the original segment estimate', () => {
+    const profile = { ...ROAD_PROFILE, widths: { start: 100, step: 20, dm: [30, 0, 40] } };
+    const fallback = roadSegmentAt(profile, 120).width;
+    expect(roadHalfWidthAt(profile, 110) * 2).toBeCloseTo((3 + fallback) / 2);
+    expect(roadHalfWidthAt(profile, 120) * 2).toBeCloseTo(fallback);
+    expect(roadHalfWidthAt(profile, 130) * 2).toBeCloseTo((4 + fallback) / 2);
+  });
+
   it('transitions from the paved square to the red park path despite the continuous road survey segment', () => {
     const road = roadSegmentAt(ROAD_PROFILE, 100);
     expect(routeSurfaceAt(road, 100)).toBe('klinkers');

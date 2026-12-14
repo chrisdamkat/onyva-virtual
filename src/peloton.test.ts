@@ -70,6 +70,15 @@ describe('double paceline & multi-group simulation', () => {
     expect(sim.groups[0].phase).toBe('chaingang');
   });
 
+  it('preserves row spacing and rider clearance in crosswinds on a three-metre path', () => {
+    for (const slope of [-0.55, 0.55]) {
+      const left = echelonLateralForOffset(12, 'fast', -1, slope, 1, 1.5);
+      const right = echelonLateralForOffset(12, 'slow', -1, slope, 1, 1.5);
+      expect(right - left).toBeCloseTo(1.15);
+      expect(Math.max(Math.abs(left), Math.abs(right))).toBeLessThanOrEqual(1.05);
+    }
+  });
+
   it('forms a subtle crosswind echelon with windward receding coverage and leeward advancing row', () => {
     // Wind from right -> leeward advancing row is left (fastLaneSign = -1), windward receding wall is right (+), wakeSlope < 0
     const slowFront = echelonLateralForOffset(0, 'slow', -1, -0.35, 1);

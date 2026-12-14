@@ -24,6 +24,7 @@ function shiftBakedRouteDistances(offsetM: number): void {
   for (const r of ROUTE_ENV.roads) if (r.s > 0) r.s += offsetM;
   for (const w of ROUTE_ENV.waters) w.s += offsetM;
   for (const lm of ROUTE_ENV.landmarks) lm.s += offsetM;
+  if (ROAD_PROFILE.widths) ROAD_PROFILE.widths.start += offsetM;
   for (const seg of ROAD_PROFILE.segments) {
     if (seg.s0 > 0) seg.s0 += offsetM;
     seg.s1 += offsetM;
