@@ -8,7 +8,7 @@ import { ROAD_PROFILE } from './roadProfile.ts';
 import { ROAD_NETWORK } from './roads.ts';
 import { SAMPLE_STEP_M, buildRoute, computeWaypoints, parseGpx, prependCollectionSquare, sampleRoute, type RouteSample } from './route.ts';
 import { ROUTE_STRUCTURES, applyStructures } from './structures.ts';
-import { SmartTrainer } from './trainer.ts';
+import { SmartTrainer, ZwiftClick } from './trainer.ts';
 import { ChaingangScene } from './scene.ts';
 import { ChaingangHud } from './hud.ts';
 
@@ -52,9 +52,25 @@ function boot(): void {
   const viewport = document.querySelector<HTMLDivElement>('#viewport')!;
   const scene = new ChaingangScene(viewport, route, waypoints, sim.riders.length);
   const trainer = new SmartTrainer();
+  const shift = (direction: 1 | -1): void => {
+    if (!sim.ergMode && trainer.isConnected && trainer.telemetry.hasControl) {
+      trainer.shift(direction);
+    }
+  };
+  const click = new ZwiftClick(shift, (status, error) => {
+    hud.setClickStatus(status);
+    if (error || status === 'connected') {
+      sim.notice = {
+        text: error ? `Zwift Click: ${error}` : 'Click connected — use +/− in KICKR SIM mode',
+        timeSec: sim.simTimeSec,
+      };
+    }
+  });
   const recorder = new ActivityRecorder();
   let touchSurgeActive = false;
   const hud = new ChaingangHud(app, sim, {
+    onToggleClick: () => void click.toggle(),
+    onShift: shift,
     onCycleCamera: () => scene.cycleCamera(),
     onSurgeChange: (active) => {
       touchSurgeActive = active;
@@ -118,6 +134,10 @@ function boot(): void {
     if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) return;
     const code = e.code;
     keys.add(code);
+    if (trainer.isConnected && ['KeyW', 'ArrowUp', 'KeyS', 'ArrowDown'].includes(code)) {
+      if (!e.repeat) shift(code === 'KeyW' || code === 'ArrowUp' ? 1 : -1);
+      return;
+    }
 
     if (code === 'KeyW' || code === 'ArrowUp') {
       if (sim.ergMode) {
@@ -253,14 +273,14 @@ function boot(): void {
     hudTimer += rawDt;
     if (hudTimer >= 0.05) {
       hud.setExportEnabled(recorder.hasData);
-      hud.update(sim);
+      hud.update(sim, trainer.virtualGear);
       hudTimer = 0;
     }
 
     requestAnimationFrame(frame);
   }
 
-  hud.update(sim);
+  hud.update(sim, trainer.virtualGear);
   requestAnimationFrame(frame);
 }
 
