@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { roadsideBiome } from './environment.ts';
 import type { Route } from './route.ts';
 import type { WaterIndex } from './structureMeshes.ts';
 import type { RouteHeightField } from './terrain.ts';
@@ -56,12 +57,23 @@ function getTerrainMicroDetailTexture(): THREE.CanvasTexture {
     seed = (seed * 1664525 + 1013904223) >>> 0;
     return seed / 4294967296;
   };
-  for (let i = 0; i < 6500; i++) {
+  // Bake irregular clumps and blade-scale grain into one tile, wrapping strokes across its edges.
+  for (let i = 0; i < 9500; i++) {
     const x = rand() * size;
     const y = rand() * size;
-    const v = Math.floor(88 + rand() * 80);
-    ctx.fillStyle = `rgba(${v},${v},${v},0.42)`;
-    ctx.fillRect(x, y, 1 + rand() * 2.5, 1 + rand() * 3.5);
+    const clump = i < 950;
+    const radius = clump ? 3 + rand() * 8 : 0.5 + rand();
+    ctx.fillStyle = rand() < 0.5 ? '#ffffff' : '#000000';
+    ctx.globalAlpha = clump ? 0.17 : 0.42;
+    const angle = rand() * Math.PI;
+    ctx.beginPath();
+    for (let dx = x + radius >= size ? -size : 0; dx <= (x < radius ? size : 0); dx += size) {
+      for (let dy = y + radius >= size ? -size : 0; dy <= (y < radius ? size : 0); dy += size) {
+        ctx.moveTo(x + dx, y + dy);
+        ctx.ellipse(x + dx, y + dy, radius, radius * 0.55, angle, 0, 2 * Math.PI);
+      }
+    }
+    ctx.fill();
   }
   const tex = new THREE.CanvasTexture(c);
   tex.wrapS = THREE.RepeatWrapping;
@@ -158,6 +170,7 @@ export class AerialTerrainLayer {
     const verts = TILE_SEGMENTS + 1;
     const positions = new Float32Array(verts * verts * 3);
     const uvs = new Float32Array(verts * verts * 2);
+    const land = new Float32Array(verts * verts * 2);
     const indices: number[] = [];
 
     for (let iz = 0; iz < verts; iz++) {
@@ -172,6 +185,15 @@ export class AerialTerrainLayer {
         // while staying well below the road ribbon, verges and BGT polygons.
         const ele = (carved ?? this.heightField.terrainAt(x, z, ni, fallbackEle)) + 0.04;
         const idx = iz * verts + ix;
+        if (ni >= 0 && carved == null) {
+          const dx = x - this.route.x[ni];
+          const dz = z - this.route.z[ni];
+          const heading = this.route.heading[ni];
+          const biome = roadsideBiome(ni * this.route.step, dx * Math.cos(heading) + dz * Math.sin(heading));
+          const fade = 1 - THREE.MathUtils.smoothstep(Math.hypot(dx, dz), 45, 120);
+          if (biome === 'forest') land[idx * 2] = fade;
+          if (biome === 'farmland' || biome === 'heath') land[idx * 2 + 1] = fade;
+        }
         positions[idx * 3] = x;
         positions[idx * 3 + 1] = ele;
         positions[idx * 3 + 2] = z;
@@ -192,6 +214,7 @@ export class AerialTerrainLayer {
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
     geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+    geo.setAttribute('land', new THREE.BufferAttribute(land, 2));
     geo.setIndex(indices);
     geo.computeVertexNormals();
 
@@ -208,31 +231,37 @@ export class AerialTerrainLayer {
     material.onBeforeCompile = (shader) => {
       shader.uniforms.uDetailMap = { value: detailTex };
       shader.vertexShader = shader.vertexShader
-        .replace('#include <common>', '#include <common>\nvarying vec3 vAerialWorldPos;')
+        .replace('#include <common>', '#include <common>\nattribute vec2 land;\nvarying vec2 vLand;\nvarying vec3 vAerialWorldPos;')
         .replace(
           '#include <worldpos_vertex>',
-          '#include <worldpos_vertex>\nvAerialWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;',
+          '#include <worldpos_vertex>\nvLand = land;\nvAerialWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;',
         );
       shader.fragmentShader = shader.fragmentShader
-        .replace('#include <common>', '#include <common>\nuniform sampler2D uDetailMap;\nvarying vec3 vAerialWorldPos;')
+        .replace('#include <common>', '#include <common>\nuniform sampler2D uDetailMap;\nvarying vec2 vLand;\nvarying vec3 vAerialWorldPos;')
         .replace(
           '#include <map_fragment>',
           `#include <map_fragment>
           float dCam = length(cameraPosition - vAerialWorldPos);
-          float detailFade = smoothstep(95.0, 12.0, dCam);
+          float detailFade = 1.0 - smoothstep(12.0, 95.0, dCam);
           if (detailFade > 0.01) {
-            float d1 = texture2D(uDetailMap, vAerialWorldPos.xz * 0.19).r;
-            float d2 = texture2D(uDetailMap, vAerialWorldPos.xz * 0.78).r;
-            float grain = (d1 * 0.55 + d2 * 0.45 - 0.5) * 0.34 * detailFade;
-            diffuseColor.rgb *= (1.0 + grain);
+            vec2 p = vAerialWorldPos.xz;
+            float patches = texture2D(uDetailMap, p * 0.077).r - 0.5;
+            float grain = texture2D(uDetailMap, mat2(0.29, 0.18, -0.18, 0.29) * p).r - 0.5;
+            // Suppress baked aerial tree shadows under the 3D canopy, keeping broad field colours.
+            vec3 floorTint = mix(vec3(0.078, 0.069, 0.029), vec3(0.076, 0.123, 0.036), clamp(0.5 + patches * 3.0, 0.0, 1.0));
+            diffuseColor.rgb = mix(diffuseColor.rgb, floorTint, 0.78 * vLand.x * detailFade);
+            float rows = sin(dot(p, vec2(0.84, 1.62)));
+            vec3 fieldTint = mix(vec3(0.12, 0.19, 0.047), vec3(0.21, 0.14, 0.072),
+              smoothstep(0.0, 0.09, diffuseColor.r - diffuseColor.g));
+            diffuseColor.rgb = mix(diffuseColor.rgb, fieldTint * (1.0 + 0.08 * rows), 0.64 * vLand.y * detailFade);
+            float grass = smoothstep(0.0, 0.045, diffuseColor.g - max(diffuseColor.r, diffuseColor.b));
+            diffuseColor.rgb *= 1.0 + (patches * 0.65 + grain) * (0.72 + grass * 0.75) * detailFade;
           }`,
         );
     };
     const mesh = new THREE.Mesh(geo, material);
     mesh.receiveShadow = true;
     mesh.visible = false;
-    mesh.frustumCulled = false;
-    mesh.receiveShadow = true;
 
     const entry: CachedTile = { key, mesh, material, texture: null, lastUsed: this.tick };
 

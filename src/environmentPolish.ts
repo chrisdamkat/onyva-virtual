@@ -180,6 +180,11 @@ function applyFoliageWindShader(mat: THREE.MeshLambertMaterial, amp: number, cac
   mat.customProgramCacheKey = () => cacheKey;
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uWindTime = FOLIAGE_WIND_UNIFORM;
+    // These normals describe the crown, not the card. Keep the same lighting on both faces.
+    shader.fragmentShader = shader.fragmentShader.replace(
+      '#include <normal_fragment_begin>',
+      '#include <normal_fragment_begin>\nnormal *= faceDirection;',
+    );
     shader.vertexShader = shader.vertexShader
       .replace('#include <common>', '#include <common>\nuniform float uWindTime;')
       .replace(
@@ -234,7 +239,7 @@ function createOakLeafClusterTexture(): THREE.CanvasTexture {
 
   // 3 depth passes: deep interior core shadow -> mid-tone volume -> warm sunlit fine oak-leaf sprigs
   for (let pass = 0; pass < 3; pass++) {
-    const count = pass === 0 ? 320 : pass === 1 ? 420 : 300;
+    const count = pass === 0 ? 320 : pass === 1 ? 620 : 1150;
     for (let i = 0; i < count; i++) {
       const [cx, cy, rad] = clusters[Math.floor(rand() * clusters.length)];
       const ang = rand() * Math.PI * 2;
@@ -242,8 +247,8 @@ function createOakLeafClusterTexture(): THREE.CanvasTexture {
       const lx = (cx + Math.cos(ang) * dist) * size;
       const ly = (cy + Math.sin(ang) * dist) * size;
       // Smaller, scalloped multi-lobe leaf sprigs instead of large uniform ovals
-      const lw = (pass === 2 ? 7 : 10) + rand() * 11;
-      const lh = (pass === 2 ? 4.5 : 6.5) + rand() * 7;
+      const lw = (10 + rand() * 11) * (pass === 2 ? 0.36 : pass === 1 ? 0.75 : 1);
+      const lh = lw * (0.38 + rand() * 0.3);
       const rot = rand() * Math.PI;
 
       // Vertical sunlit gradient + radial core AO
@@ -273,6 +278,46 @@ function createOakLeafClusterTexture(): THREE.CanvasTexture {
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.anisotropy = 4;
+  return tex;
+}
+
+/** Bake the shaded second tree line and lower scrub once, using the foreground leaf texture. */
+function createWoodlandEdgeTexture(leaves: HTMLCanvasElement): THREE.CanvasTexture {
+  const c = document.createElement('canvas');
+  c.width = 512;
+  c.height = 256;
+  const ctx = c.getContext('2d')!;
+  const rand = mulberry32(3847);
+  for (let i = 0; i < 42; i++) {
+    const x = 32 + rand() * 448;
+    const h = 70 + rand() * 88;
+    ctx.fillStyle = i % 2 ? '#576837' : '#354826';
+    ctx.beginPath();
+    ctx.ellipse(x, 231, 28, h, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  for (let i = 0; i < 26; i++) {
+    const width = 65 + rand() * 105;
+    const x = width / 2 + rand() * (512 - width);
+    const top = 4 + rand() * 70 + 50 * Math.pow((x - 256) / 256, 2);
+    ctx.fillStyle = i % 2 ? '#433e2c' : '#584b39';
+    ctx.fillRect(x - 2, top + 50, 4 + rand() * 5, 212 - top);
+    ctx.drawImage(leaves, x - width / 2, top, width, 90 + rand() * 60);
+  }
+  for (let i = 0; i < 66; i++) {
+    const h = 38 + rand() * 92;
+    const width = 50 + rand() * 92;
+    ctx.drawImage(leaves, rand() * (512 - width), 268 - h, width, h);
+  }
+  ctx.globalCompositeOperation = 'source-atop';
+  const shade = ctx.createLinearGradient(0, 0, 0, 256);
+  shade.addColorStop(0, 'rgba(23,41,29,0.15)');
+  shade.addColorStop(0.68, 'rgba(16,32,19,0.77)');
+  shade.addColorStop(1, 'rgba(42,58,24,0.48)');
+  ctx.fillStyle = shade;
+  ctx.fillRect(0, 0, 512, 256);
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
   return tex;
 }
 
@@ -384,6 +429,7 @@ function createBirchBarkTexture(): THREE.CanvasTexture {
 }
 
 export interface FoliageResources {
+  woodlandEdgeMap: THREE.CanvasTexture;
   oakTrunkGeo: THREE.BufferGeometry;
   oakCanopyGeo: THREE.BufferGeometry;
   birchTrunkGeo: THREE.BufferGeometry;
@@ -426,12 +472,18 @@ export function getFoliageResources(): FoliageResources {
   if (cachedFoliage) return cachedFoliage;
 
   // Oak trunk with subtle root flare and Y-fork branches near the crown
-  const mainStem = new THREE.CylinderGeometry(0.15, 0.30, 4.8, 7);
-  mainStem.translate(0, 2.4, 0);
-  const b1 = new THREE.CylinderGeometry(0.07, 0.14, 2.4, 5);
+  const mainStem = new THREE.CylinderGeometry(0.15, 0.30, 5.1, 7, 2, true);
+  mainStem.translate(0, 2.25, 0);
+  const stem = mainStem.attributes.position;
+  for (let i = 0; i < stem.count; i++) {
+    if (stem.getY(i) < 0) stem.setXYZ(i, stem.getX(i) * 1.4, -0.3, stem.getZ(i) * 1.4);
+    else if (stem.getY(i) < 3) stem.setXYZ(i, stem.getX(i) * 1.12, 0.65, stem.getZ(i) * 1.12);
+  }
+  mainStem.computeVertexNormals();
+  const b1 = new THREE.CylinderGeometry(0.07, 0.14, 2.4, 5, 1, true);
   b1.rotateZ(0.45);
   b1.translate(-0.5, 4.9, 0.12);
-  const b2 = new THREE.CylinderGeometry(0.07, 0.14, 2.3, 5);
+  const b2 = new THREE.CylinderGeometry(0.07, 0.14, 2.3, 5, 1, true);
   b2.rotateZ(-0.42);
   b2.rotateY(0.9);
   b2.translate(0.46, 4.85, -0.18);
@@ -481,8 +533,8 @@ export function getFoliageResources(): FoliageResources {
   }
 
   // Pine trunk + 4 crossed & tiered alpha-tested bough planes (richer volumetric silhouette)
-  const pineTrunkGeo = new THREE.CylinderGeometry(0.11, 0.24, 4.4, 6);
-  pineTrunkGeo.translate(0, 2.2, 0);
+  const pineTrunkGeo = new THREE.CylinderGeometry(0.11, 0.24, 4.7, 6);
+  pineTrunkGeo.translate(0, 2.05, 0);
 
   const pinePlanes: THREE.BufferGeometry[] = [];
   for (let k = 0; k < 4; k++) {
@@ -540,8 +592,8 @@ export function getFoliageResources(): FoliageResources {
   treeShadowGeo.rotateX(-Math.PI / 2);
 
   // Silver birch (berk): slender pale trunk + airy tall multi-card crown
-  const bStem = new THREE.CylinderGeometry(0.08, 0.17, 5.4, 6);
-  bStem.translate(0, 2.7, 0);
+  const bStem = new THREE.CylinderGeometry(0.08, 0.17, 5.7, 6);
+  bStem.translate(0, 2.55, 0);
   const bb1 = new THREE.CylinderGeometry(0.04, 0.08, 2.1, 5);
   bb1.rotateZ(0.32);
   bb1.translate(-0.32, 5.3, 0.08);
@@ -584,8 +636,9 @@ export function getFoliageResources(): FoliageResources {
 
   const barkMat = new THREE.MeshLambertMaterial({ map: createBarkTexture() });
   const birchBarkMat = new THREE.MeshLambertMaterial({ map: createBirchBarkTexture() });
+  const oakMap = createOakLeafClusterTexture();
   const oakLeafMat = new THREE.MeshLambertMaterial({
-    map: createOakLeafClusterTexture(),
+    map: oakMap,
     vertexColors: true,
     alphaTest: 0.42,
     side: THREE.DoubleSide,
@@ -608,6 +661,7 @@ export function getFoliageResources(): FoliageResources {
   });
 
   cachedFoliage = {
+    woodlandEdgeMap: createWoodlandEdgeTexture(oakMap.image),
     oakTrunkGeo,
     oakCanopyGeo,
     birchTrunkGeo,
@@ -780,22 +834,26 @@ export function createGrassTuftTexture(withWildflowers = false): THREE.CanvasTex
   ctx.clearRect(0, 0, 128, 128);
   const rand = mulberry32(withWildflowers ? 6637 : 6619);
 
-  for (let i = 0; i < 42; i++) {
-    const bx = 18 + rand() * 92;
-    const h = 42 + rand() * 76;
-    const lean = (bx - 64) * 0.45 + (rand() - 0.5) * 28;
+  for (let i = 0; i < 78; i++) {
+    const bx = 26 + rand() * 76;
+    const h = (42 + rand() * 76) * (1 - Math.abs(bx - 64) / 100);
+    const lean = (bx - 64) * 0.5 + (rand() - 0.5) * 24;
     const g = 135 + Math.floor(rand() * 75);
     const r = Math.floor(g * (0.68 + rand() * 0.18));
     const b = Math.floor(g * 0.45);
-    ctx.strokeStyle = `rgb(${r},${g},${b})`;
-    ctx.lineWidth = 3 + rand() * 2.5;
+    const blade = ctx.createLinearGradient(0, 128, 0, 126 - h);
+    blade.addColorStop(0, '#46512b');
+    blade.addColorStop(1, `rgb(${r},${g},${b})`);
+    ctx.fillStyle = blade;
+    const width = 2 + rand() * 2;
     ctx.beginPath();
-    ctx.moveTo(bx, 126);
-    ctx.quadraticCurveTo(bx + lean * 0.45, 126 - h * 0.55, bx + lean, 126 - h);
-    ctx.stroke();
+    ctx.moveTo(bx - width, 128);
+    ctx.quadraticCurveTo(bx + lean * 0.15 - width, 126 - h * 0.72, bx + lean, 126 - h);
+    ctx.quadraticCurveTo(bx + lean * 0.15 + width, 126 - h * 0.72, bx + width, 128);
+    ctx.fill();
 
     // Subtle golden-yellow Brabant roadside wildflowers (matching Oostelbeersedijk summer verges)
-    if (withWildflowers && i % 7 === 0) {
+    if (withWildflowers && i % 13 === 0) {
       const tx = bx + lean;
       const ty = 126 - h;
       ctx.fillStyle = rand() > 0.3 ? '#eab308' : '#fef08a';
@@ -1321,7 +1379,7 @@ export function createHedgeTexture(): THREE.CanvasTexture {
   for (let i = 0; i < 650; i++) {
     const x = rand() * size;
     const y = rand() * size;
-    const g = 54 + Math.floor(rand() * 54);
+    const g = 78 + Math.floor(rand() * 78);
     const r = Math.floor(g * 0.72);
     const b = Math.floor(g * 0.45);
     ctx.fillStyle = `rgb(${r},${g},${b})`;
@@ -1332,8 +1390,37 @@ export function createHedgeTexture(): THREE.CanvasTexture {
   const tex = new THREE.CanvasTexture(c);
   tex.wrapS = THREE.RepeatWrapping;
   tex.wrapT = THREE.RepeatWrapping;
-  tex.repeat.set(3, 1);
+  tex.repeat.set(9, 1);
   tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+/** Corrugated shed doors and brick plinth. */
+export function createFarmShedTexture(): THREE.CanvasTexture {
+  const c = document.createElement('canvas');
+  c.width = 512;
+  c.height = 128;
+  const ctx = c.getContext('2d')!;
+  ctx.fillStyle = '#748069';
+  ctx.fillRect(0, 0, 512, 128);
+  ctx.fillStyle = '#8e6249';
+  ctx.fillRect(0, 91, 512, 37);
+  for (let x = 0; x < 512; x += 6) {
+    ctx.fillStyle = 'rgba(16,24,28,0.26)';
+    ctx.fillRect(x, 0, 2, 91);
+  }
+  for (const x of [36, 350]) {
+    ctx.fillStyle = '#ced1c2';
+    ctx.fillRect(x, 39, 130, 89);
+    ctx.fillStyle = '#374335';
+    ctx.fillRect(x + 4, 43, 122, 85);
+    ctx.fillStyle = '#1f2922';
+    for (let y = 50; y < 128; y += 8) ctx.fillRect(x + 4, y, 122, 2);
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
   return tex;
 }
 

@@ -1,17 +1,18 @@
 import * as THREE from 'three';
-import { ROUTE_ENV, biomeAt, type BiomeType } from './environment.ts';
+import { ROUTE_ENV, biomeAt, roadsideBiome, type BiomeType } from './environment.ts';
 import {
   ROAD_PROFILE,
   roadMaterialKey,
   roadSegmentAt,
+  routeSurfaceAt,
   smoothRoadHalfWidthAt,
   type RoadMaterialKey,
   type RouteRoadProfile,
 } from './roadProfile.ts';
-import { RoadKind, type RoadKindCode, type RoadNetwork } from './roads.ts';
+import { ROAD_NETWORK, RoadKind, type RoadKindCode, type RoadNetwork } from './roads.ts';
 import { routeToWorld, sampleRoute, type Route, type RouteSample } from './route.ts';
 import { ROUTE_STRUCTURES, overpassLift } from './structures.ts';
-import { isOnDeck } from './structureMeshes.ts';
+import { isOnDeck, type WaterIndex } from './structureMeshes.ts';
 import {
   TERRAIN_OFFSET_M,
   VERGE_INNER_M,
@@ -293,7 +294,9 @@ export interface RoadMaterialPalette {
 }
 
 const MATERIAL_KEYS: readonly RoadMaterialKey[] = [
+  'fietspad_grey',
   'asphalt_rural60',
+  'asphalt_lane',
   'asphalt_regional80',
   'asphalt_cyclelane',
   'asphalt_urban',
@@ -346,9 +349,25 @@ export function createRoadMaterialPalette(maxAnisotropy: number): RoadMaterialPa
 
   // 1. Dutch 60 km/h rural road: dark asphalt, dashed white edge lines, NO center line
   const rural60Map = makeAlbedo((ctx) => {
-    paintAsphaltBase(ctx, size, [54, 58, 64], 101);
-    drawDashedLine(ctx, 42, 8, size, 128, 128, '#e2e8f0');
-    drawDashedLine(ctx, size - 42, 8, size, 128, 128, '#e2e8f0');
+    paintAsphaltBase(ctx, size, [75, 74, 71], 101);
+    drawDashedLine(ctx, 42, 8, size, 64, 64, '#cecfc9');
+    drawDashedLine(ctx, size - 42, 8, size, 64, 64, '#cecfc9');
+  });
+
+  const laneMap = makeAlbedo((ctx) => {
+    paintAsphaltBase(ctx, size, [90, 87, 80], 105);
+    const rand = mulberry32(124);
+    // Recessed grass-concrete edging within the visual road width, leaving the rider corridor intact.
+    for (const x of [0, size - 27]) {
+      for (let y = 0; y < size; y += 8) {
+        ctx.fillStyle = `rgba(155,148,130,${0.32 + rand() * 0.22})`;
+        ctx.fillRect(x, y, 27, 7);
+        for (let k = 0; k < 3; k++) {
+          ctx.fillStyle = rand() < 0.35 ? '#4b5131' : '#413e35';
+          ctx.fillRect(x + k * 8 + 3, y + 1, 5, 4);
+        }
+      }
+    }
   });
 
   // 2. Dutch 80 km/h regional road: darker asphalt, solid edge lines + double white center line
@@ -365,11 +384,11 @@ export function createRoadMaterialPalette(maxAnisotropy: number): RoadMaterialPa
   const cyclelaneMap = makeAlbedo((ctx) => {
     paintAsphaltBase(ctx, size, [52, 56, 62], 303);
     // Red-oxide cycle lanes on both sides
-    ctx.fillStyle = 'rgba(138, 60, 52, 0.84)';
-    ctx.fillRect(10, 0, 84, size);
-    ctx.fillRect(size - 94, 0, 84, size);
-    drawDashedLine(ctx, 96, 7, size, 96, 96, '#e5e7eb');
-    drawDashedLine(ctx, size - 96, 7, size, 96, 96, '#e5e7eb');
+    ctx.fillStyle = 'rgba(143, 77, 69, 0.74)';
+    ctx.fillRect(0, 0, 122, size);
+    ctx.fillRect(size - 122, 0, 122, size);
+    drawDashedLine(ctx, 122, 7, size, 64, 64, '#deddd5');
+    drawDashedLine(ctx, size - 122, 7, size, 64, 64, '#deddd5');
   });
 
   // 4. Urban asphalt street: slightly lighter weathered asphalt + curb gutter shading
@@ -387,6 +406,10 @@ export function createRoadMaterialPalette(maxAnisotropy: number): RoadMaterialPa
     ctx.fillRect(14, 0, 6, size);
     ctx.fillRect(size - 20, 0, 6, size);
     drawDashedLine(ctx, size * 0.5, 6, size, 96, 160, '#f1f5f9');
+  });
+  const greyPathMap = makeAlbedo((ctx) => {
+    paintAsphaltBase(ctx, size, [88, 87, 83], 506);
+    drawDashedLine(ctx, size / 2, 7, size, 32, 96, '#d8d7cd');
   });
 
   // 6. Interlocking Dutch klinkers (paving bricks)
@@ -416,7 +439,9 @@ export function createRoadMaterialPalette(maxAnisotropy: number): RoadMaterialPa
   });
 
   const matMap: Record<RoadMaterialKey, THREE.MeshStandardMaterial> = {
-    asphalt_rural60: makeMat(rural60Map, sharedAsphalt.normal, sharedAsphalt.roughness, 0.9, 0.72),
+    fietspad_grey: makeMat(greyPathMap, sharedAsphalt.normal, sharedAsphalt.roughness, 1, 0.31),
+    asphalt_rural60: makeMat(rural60Map, sharedAsphalt.normal, sharedAsphalt.roughness, 0.96, 0.38),
+    asphalt_lane: makeMat(laneMap, sharedAsphalt.normal, sharedAsphalt.roughness, 0.98, 0.32),
     asphalt_regional80: makeMat(regional80Map, sharedAsphalt.normal, sharedAsphalt.roughness, 0.86, 0.65),
     asphalt_cyclelane: makeMat(cyclelaneMap, sharedAsphalt.normal, sharedAsphalt.roughness, 0.9, 0.7),
     asphalt_urban: makeMat(urbanMap, sharedAsphalt.normal, sharedAsphalt.roughness, 0.92, 0.7),
@@ -527,10 +552,13 @@ function buildAdaptiveStations(route: Route, startS: number, endS: number): Arra
     const cz = catmull(route.z, f);
     const seg = roadSegmentAt(ROAD_PROFILE, s);
     let matKey = roadMaterialKey(seg);
-    // Scherpenering & Oirschotsedijk Airport approach (54.5+ km) feature red fietssuggestiestroken on both sides
-    if ((biomeAt(ROUTE_ENV, s) === 'airport' || s >= 54500) && matKey === 'asphalt_rural60') {
+    // Rouwven and the airport approach have red fietssuggestiestroken on both sides.
+    if ((biomeAt(ROUTE_ENV, s) === 'airport' || s >= 53480) &&
+        (matKey === 'asphalt_rural60' || matKey === 'asphalt_lane')) {
       matKey = 'asphalt_cyclelane';
     }
+    // The Achterste Heistraat farm frontage is unmarked asphalt, not the adjacent brick intersection.
+    if (routeSurfaceAt(seg, s) !== seg.surface) matKey = 'asphalt_lane';
     stations.push({
       s,
       x: cx,
@@ -573,10 +601,41 @@ export function buildRealisticRoadAndVerge(
   biomeGround: Record<BiomeType, THREE.Color>,
   grassUvTileM: number,
   palette: RoadMaterialPalette,
+  water: WaterIndex,
   openIntersectionS?: number,
 ): THREE.Group {
   const container = new THREE.Group();
   const stations = buildAdaptiveStations(route, startS, endS);
+  const bermMat = createBermMaterial();
+  const curbMat = new THREE.MeshStandardMaterial({
+    color: 0xb6bbc2,
+    roughness: 0.88,
+    metalness: 0.04,
+    side: THREE.DoubleSide,
+  });
+  // Share the boundary station, including its spline tangent and absolute UV distance.
+  for (let first = 0; first < stations.length - 1;) {
+    let last = first + 1;
+    while (last < stations.length - 1 && stations[last].s - stations[first].s < 2000) last++;
+    addRoadChunk(container, stations.slice(first, last + 1), groundMaterial, biomeGround, grassUvTileM,
+      palette, bermMat, curbMat, water, openIntersectionS);
+    first = last;
+  }
+  return container;
+}
+
+function addRoadChunk(
+  container: THREE.Group,
+  stations: ReturnType<typeof buildAdaptiveStations>,
+  groundMaterial: THREE.Material,
+  biomeGround: Record<BiomeType, THREE.Color>,
+  grassUvTileM: number,
+  palette: RoadMaterialPalette,
+  bermMat: THREE.Material,
+  curbMat: THREE.Material,
+  water: WaterIndex,
+  openIntersectionS?: number,
+): void {
   const count = stations.length;
 
   // 5-vertex cambered cross-section: [-1, -0.55, 0, +0.55, +1] across width, ~2% crown centered at st.ele
@@ -589,10 +648,15 @@ export function buildRealisticRoadAndVerge(
   const roadUv = new Float32Array(count * COLS * 2);
 
   // Verge: 4 vertices per station (far-left, inner-left, inner-right, far-right)
-  const vergePos = new Float32Array(count * 4 * 3);
-  const vergeUv = new Float32Array(count * 4 * 2);
-  const vergeCol = new Float32Array(count * 4 * 3);
+  const vergePos: number[] = [];
+  const vergeUv: number[] = [];
+  const vergeCol: number[] = [];
   const vergeIdx: number[] = [];
+  const bankProfile = [
+    // Distance from asphalt, height above datum, brightness along the ditch cross-section.
+    [2.1, -0.15, 0.85], [2.8, 0.04, 1.1], [3.5, -0.105, 0.43],
+    [3.85, -0.105, 0.43], [4.65, 0.1, 1.15], [5.55, -0.16, 0.95],
+  ] as const;
 
   // Bucketed road triangle indices per material key -> clean multi-material BufferGeometry
   const matBuckets: number[][] = palette.materials.map(() => []);
@@ -640,16 +704,9 @@ export function buildRealisticRoadAndVerge(
     const vy = [outerY, innerY, innerY, outerY];
     const ground = biomeGround[biomeAt(ROUTE_ENV, st.s)];
     for (let k = 0; k < 4; k++) {
-      const p = (i * 4 + k) * 3;
-      vergePos[p] = vx[k];
-      vergePos[p + 1] = vy[k];
-      vergePos[p + 2] = vz[k];
-      vergeCol[p] = ground.r;
-      vergeCol[p + 1] = ground.g;
-      vergeCol[p + 2] = ground.b;
-      const u = (i * 4 + k) * 2;
-      vergeUv[u] = vx[k] / grassUvTileM;
-      vergeUv[u + 1] = vz[k] / grassUvTileM;
+      vergePos.push(vx[k], vy[k], vz[k]);
+      vergeCol.push(ground.r, ground.g, ground.b);
+      vergeUv.push(vx[k] / grassUvTileM, vz[k] / grassUvTileM);
     }
 
     if (i < count - 1) {
@@ -712,8 +769,8 @@ export function buildRealisticRoadAndVerge(
       if (st.curbs && next.curbs && !onDeck) {
         const cosN = Math.cos(next.heading);
         const sinN = Math.sin(next.heading);
-        const y0 = st.ele + 0.05;
-        const y1 = next.ele + 0.05;
+        const y0 = st.ele + CROSS_CROWN[0];
+        const y1 = next.ele + CROSS_CROWN[0];
         const curbH = 0.14;
         const curbW = 0.22;
         for (const side of [-1, 1]) {
@@ -727,14 +784,14 @@ export function buildRealisticRoadAndVerge(
             st.x + cosH * i0, y0, st.z + sinH * i0,
             st.x + cosH * i0, y0 + curbH, st.z + sinH * i0,
             st.x + cosH * o0, y0 + curbH, st.z + sinH * o0,
-            st.x + cosH * o0, y0 - 0.02, st.z + sinH * o0,
+            st.x + cosH * o0, Math.min(y0 - 0.02, st.ground + TERRAIN_OFFSET_M), st.z + sinH * o0,
           );
           // 4 verts at station i+1
           curbPos.push(
             next.x + cosN * i1, y1, next.z + sinN * i1,
             next.x + cosN * i1, y1 + curbH, next.z + sinN * i1,
             next.x + cosN * o1, y1 + curbH, next.z + sinN * o1,
-            next.x + cosN * o1, y1 - 0.02, next.z + sinN * o1,
+            next.x + cosN * o1, Math.min(y1 - 0.02, next.ground + TERRAIN_OFFSET_M), next.z + sinN * o1,
           );
           // 3 faces: inner kerb wall, top, outer back
           for (let f = 0; f < 3; f++) {
@@ -753,6 +810,44 @@ export function buildRealisticRoadAndVerge(
     }
   }
 
+  // Low grassy drainage banks share the verge draw call. Break the strip at crossings and real waterways.
+  for (const side of [-1, 1]) {
+    let previous = -1;
+    for (const st of stations) {
+      const cos = Math.cos(st.heading);
+      const sin = Math.sin(st.heading);
+      const cx = st.x + side * cos * (st.halfW + 3.7);
+      const cz = st.z + side * sin * (st.halfW + 3.7);
+      if (st.curbs || roadsideBiome(st.s, side) !== 'farmland' || Math.abs(st.ground - st.ele) > 0.05 ||
+          isOnDeck(ROUTE_STRUCTURES, st.s, 8) || ROAD_NETWORK.isNearRoad(cx, cz, 3.5) || water.isWater(cx, cz, 3.5)) {
+        if (previous >= 0) {
+          for (let k = 0; k < bankProfile.length; k++) vergePos[(previous + k) * 3 + 1] = st.ground + TERRAIN_OFFSET_M;
+        }
+        previous = -1;
+        continue;
+      }
+      const base = vergePos.length / 3;
+      const grass = biomeGround.farmland;
+      for (const [offset, height, shade] of bankProfile) {
+        const lateral = st.halfW + offset + 0.18 * Math.sin(st.s * 0.21);
+        const x = st.x + side * cos * lateral;
+        const z = st.z + side * sin * lateral;
+        const start = previous < 0 && st !== stations[0];
+        vergePos.push(x, st.ground + (start ? TERRAIN_OFFSET_M : height), z);
+        vergeUv.push(x / 3, z / 3);
+        vergeCol.push(grass.r * shade, grass.g * shade, grass.b * shade);
+      }
+      if (previous >= 0) {
+        for (let k = 0; k < bankProfile.length - 1; k++) {
+          const a = (side === 1 ? previous : base) + k;
+          const b = (side === 1 ? base : previous) + k;
+          vergeIdx.push(a, a + 1, b, a + 1, b + 1, b);
+        }
+      }
+      previous = base;
+    }
+  }
+
   // Assemble multi-material road BufferGeometry
   const allIndices: number[] = [];
   const roadGeo = new THREE.BufferGeometry();
@@ -768,76 +863,29 @@ export function buildRealisticRoadAndVerge(
   roadGeo.setIndex(allIndices);
   roadGeo.computeVertexNormals();
   const roadMesh = new THREE.Mesh(roadGeo, palette.materials);
-  roadMesh.frustumCulled = false;
   roadMesh.receiveShadow = true;
+  container.add(roadMesh);
 
-  const vergeGeo = new THREE.BufferGeometry();
-  vergeGeo.setAttribute('position', new THREE.BufferAttribute(vergePos, 3));
-  vergeGeo.setAttribute('uv', new THREE.BufferAttribute(vergeUv, 2));
-  vergeGeo.setAttribute('color', new THREE.BufferAttribute(vergeCol, 3));
-  vergeGeo.setIndex(vergeIdx);
-  vergeGeo.computeVertexNormals();
-  const vergeMesh = new THREE.Mesh(vergeGeo, groundMaterial);
-  vergeMesh.frustumCulled = false;
-  vergeMesh.receiveShadow = true;
-
-  container.add(vergeMesh, roadMesh);
+  if (vergeIdx.length > 0) {
+    const vergeGeo = new THREE.BufferGeometry();
+    vergeGeo.setAttribute('position', new THREE.Float32BufferAttribute(vergePos, 3));
+    vergeGeo.setAttribute('uv', new THREE.Float32BufferAttribute(vergeUv, 2));
+    vergeGeo.setAttribute('color', new THREE.Float32BufferAttribute(vergeCol, 3));
+    vergeGeo.setIndex(vergeIdx);
+    vergeGeo.computeVertexNormals();
+    const vergeMesh = new THREE.Mesh(vergeGeo, groundMaterial);
+    vergeMesh.receiveShadow = true;
+    container.add(vergeMesh);
+  }
 
   if (bermIdx.length > 0) {
-    const bc = document.createElement('canvas');
-    bc.width = 128;
-    bc.height = 128;
-    const bctx = bc.getContext('2d')!;
-    const rand = mulberry32(4411);
-    // Horizontal alpha gradient: opaque natural Brabant grass + sandy/gravel road lip at u=0 -> transparent at u=1
-    for (let x = 0; x < 128; x++) {
-      const u = x / 127;
-      const alpha = u < 0.25 ? 0.92 : Math.max(0, 0.92 * Math.pow(1 - (u - 0.25) / 0.75, 1.45));
-      const sandy = u < 0.12 ? (1 - u / 0.12) : 0;
-      const r = Math.round(78 * (1 - sandy) + 124 * sandy);
-      const g = Math.round(104 * (1 - sandy) + 114 * sandy);
-      const b = Math.round(54 * (1 - sandy) + 92 * sandy);
-      bctx.fillStyle = `rgba(${r},${g},${b},${alpha.toFixed(3)})`;
-      bctx.fillRect(x, 0, 1, 128);
-    }
-    // Organic grass blades, soil speckle & subtle Dutch grasbeton concrete-grid verge edge at u=0.02..0.11
-    for (let y = 0; y < 128; y += 10) {
-      bctx.fillStyle = 'rgba(148, 146, 138, 0.34)';
-      bctx.fillRect(2, y, 12, 6);
-      bctx.fillStyle = 'rgba(72, 98, 48, 0.45)';
-      bctx.fillRect(5, y + 1, 5, 4);
-    }
-    for (let k = 0; k < 1400; k++) {
-      const x = rand() * 116;
-      const y = rand() * 128;
-      const u = x / 127;
-      const a = Math.max(0, 0.35 * (1 - u));
-      bctx.fillStyle = rand() > 0.45 ? `rgba(116,142,74,${a.toFixed(3)})` : `rgba(48,66,34,${a.toFixed(3)})`;
-      bctx.fillRect(x, y, 2 + rand() * 3, 2 + rand() * 5);
-    }
-    const bermTex = new THREE.CanvasTexture(bc);
-    bermTex.wrapS = THREE.ClampToEdgeWrapping;
-    bermTex.wrapT = THREE.RepeatWrapping;
-    bermTex.colorSpace = THREE.SRGBColorSpace;
-    bermTex.anisotropy = 4;
-
     const bermGeo = new THREE.BufferGeometry();
     bermGeo.setAttribute('position', new THREE.Float32BufferAttribute(bermPos, 3));
     bermGeo.setAttribute('uv', new THREE.Float32BufferAttribute(bermUv, 2));
     bermGeo.setIndex(bermIdx);
     bermGeo.computeVertexNormals();
-    const bermMat = new THREE.MeshLambertMaterial({
-      map: bermTex,
-      transparent: true,
-      depthWrite: false,
-      side: THREE.DoubleSide,
-      polygonOffset: true,
-      polygonOffsetFactor: 1,
-      polygonOffsetUnits: 1,
-    });
     const bermMesh = new THREE.Mesh(bermGeo, bermMat);
     bermMesh.renderOrder = -1;
-    bermMesh.frustumCulled = false;
     bermMesh.receiveShadow = true;
     container.add(bermMesh);
   }
@@ -847,19 +895,53 @@ export function buildRealisticRoadAndVerge(
     curbGeo.setAttribute('position', new THREE.Float32BufferAttribute(curbPos, 3));
     curbGeo.setIndex(curbIdx);
     curbGeo.computeVertexNormals();
-    const curbMat = new THREE.MeshStandardMaterial({
-      color: 0xb6bbc2,
-      roughness: 0.88,
-      metalness: 0.04,
-      side: THREE.DoubleSide,
-    });
     const curbMesh = new THREE.Mesh(curbGeo, curbMat);
-    curbMesh.frustumCulled = false;
     curbMesh.receiveShadow = true;
     container.add(curbMesh);
   }
+}
 
-  return container;
+function createBermMaterial(): THREE.MeshLambertMaterial {
+  const bc = document.createElement('canvas');
+  bc.width = 128;
+  bc.height = 128;
+  const bctx = bc.getContext('2d')!;
+  const rand = mulberry32(4411);
+  // Horizontal alpha gradient: opaque natural Brabant grass + sandy/gravel road lip at u=0 -> transparent at u=1
+  for (let x = 0; x < 128; x++) {
+    const u = x / 127;
+    const alpha = u < 0.25 ? 0.92 : Math.max(0, 0.92 * Math.pow(1 - (u - 0.25) / 0.75, 1.45));
+    const sandy = u < 0.12 ? (1 - u / 0.12) : 0;
+    const r = Math.round(78 * (1 - sandy) + 124 * sandy);
+    const g = Math.round(104 * (1 - sandy) + 114 * sandy);
+    const b = Math.round(54 * (1 - sandy) + 92 * sandy);
+    bctx.fillStyle = `rgba(${r},${g},${b},${alpha.toFixed(3)})`;
+    bctx.fillRect(x, 0, 1, 128);
+  }
+  for (let k = 0; k < 1400; k++) {
+    const x = rand() * 116;
+    const y = rand() * 128;
+    const u = x / 127;
+    const a = Math.max(0, 0.35 * (1 - u));
+    bctx.fillStyle = rand() > 0.45 ? `rgba(116,142,74,${a.toFixed(3)})` : `rgba(48,66,34,${a.toFixed(3)})`;
+    bctx.fillRect(x, y, 2 + rand() * 3, 2 + rand() * 5);
+  }
+  const bermTex = new THREE.CanvasTexture(bc);
+  bermTex.wrapS = THREE.ClampToEdgeWrapping;
+  bermTex.wrapT = THREE.RepeatWrapping;
+  bermTex.colorSpace = THREE.SRGBColorSpace;
+  bermTex.anisotropy = 4;
+
+  return new THREE.MeshLambertMaterial({
+    map: bermTex,
+    transparent: true,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+    forceSinglePass: true,
+    polygonOffset: true,
+    polygonOffsetFactor: 1,
+    polygonOffsetUnits: 1,
+  });
 }
 
 /**
@@ -872,7 +954,7 @@ export function buildTexturedSideRoads(
   route: Route,
   startS: number,
   endS: number,
-  palette: RoadMaterialPalette,
+  palette: Pick<RoadMaterialPalette, 'sideMaterials'>,
 ): THREE.Group {
   const group = new THREE.Group();
   const sMin = startS - 400;
@@ -919,7 +1001,7 @@ export function buildTexturedSideRoads(
     const heightAt = (x: number, z: number): number => {
       const ni = heightField.nearestIndex(x, z);
       if (road.overpass !== undefined) {
-        return heightField.groundAtIndex(ni, fallback) + 5.5 + overpassLift(road.overpass, x, z);
+        return heightField.groundAtIndex(ni, fallback) + overpassLift(road.overpass, x, z) + 0.025;
       }
       if (road.level > 0) return heightField.groundAtIndex(ni, fallback) + 5.5;
       // Canal towpaths and footpaths stay at ground level beside elevated bridge embankments rather than leaping up the slope

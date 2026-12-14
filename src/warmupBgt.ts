@@ -1,6 +1,8 @@
 import * as THREE from 'three';
 import rawWarmup from './data/onyva27-warmup-bgt.json';
-import { createDutchBuildingMaterials, getFoliageResources } from './environmentPolish.ts';
+import routeBuildings from './data/onyva27-buildings.json';
+import { biomeAt, ROUTE_ENV } from './environment.ts';
+import { createDutchBuildingMaterials, createFarmShedTexture, getFoliageResources } from './environmentPolish.ts';
 import { RoadKind } from './roads.ts';
 import type { RoadMaterialPalette } from './roadSurface.ts';
 import type { Route } from './route.ts';
@@ -41,6 +43,31 @@ interface RawWarmupBgt {
 }
 
 const data = rawWarmup as RawWarmupBgt;
+const buildings = [...data.buildings, ...routeBuildings];
+const buildingCells = new Map<number, THREE.Box2[]>();
+const cellKey = (x: number, z: number) => x * 65536 + z;
+for (const { p } of buildings) {
+  const box = new THREE.Box2().setFromPoints(flatToVec2(p));
+  for (let x = Math.floor(box.min.x / 64); x <= Math.floor(box.max.x / 64); x++) {
+    for (let z = Math.floor(box.min.y / 64); z <= Math.floor(box.max.y / 64); z++) {
+      const key = cellKey(x, z);
+      const list = buildingCells.get(key);
+      if (list) list.push(box);
+      else buildingCells.set(key, [box]);
+    }
+  }
+}
+
+export function nearBuilding(x: number, z: number, margin: number): boolean {
+  for (let i = Math.floor((x - margin) / 64); i <= Math.floor((x + margin) / 64); i++) {
+    for (let j = Math.floor((z - margin) / 64); j <= Math.floor((z + margin) / 64); j++) {
+      const list = buildingCells.get(cellKey(i, j));
+      if (list?.some(b => x >= b.min.x - margin && x <= b.max.x + margin &&
+        z >= b.min.y - margin && z <= b.max.y + margin)) return true;
+    }
+  }
+  return false;
+}
 
 function flatToVec2(ring: readonly number[]): THREE.Vector2[] {
   const pts: THREE.Vector2[] = [];
@@ -62,10 +89,10 @@ function mulberry32(seed: number): () => number {
 }
 
 /**
- * Build survey-grade 1:500 PDOK BGT geometry for the warmup section (s = 0..6750 m):
+ * Build route-wide BGT buildings and survey-grade warmup geometry (s = 0..6750 m):
  * - Exact BGT road/intersection/park-path polygons (`wegdeel`) with PBR textures
  * - Exact BGT traffic islands (`verkeerseiland`) with raised curbs & grass
- * - Exact BGT building footprints (`pand`) with Brabant brick walls & pitched roofs
+ * - Simplified BGT footprints (`pand`), with estimated heights and Street View-inspired materials
  * - Exact BGT park & street trees (`boom`) rendered with organic multi-cluster canopies
  */
 export function buildWarmupBgtScenery(
@@ -149,7 +176,6 @@ export function buildWarmupBgtScenery(
     geo.setIndex(b.idx);
     geo.computeVertexNormals();
     const mesh = new THREE.Mesh(geo, surfMatMap[sCode]);
-    mesh.frustumCulled = false;
     mesh.receiveShadow = true;
     group.add(mesh);
   }
@@ -199,7 +225,6 @@ export function buildWarmupBgtScenery(
       capGeo,
       new THREE.MeshLambertMaterial({ color: 0x5c8244, side: THREE.DoubleSide }),
     );
-    capMesh.frustumCulled = false;
     capMesh.receiveShadow = true;
 
     const wallGeo = new THREE.BufferGeometry();
@@ -210,12 +235,37 @@ export function buildWarmupBgtScenery(
       wallGeo,
       new THREE.MeshStandardMaterial({ color: 0xb8bec6, roughness: 0.88, side: THREE.DoubleSide }),
     );
-    wallMesh.frustumCulled = false;
     wallMesh.receiveShadow = true;
     group.add(capMesh, wallMesh);
   }
 
-  // 3. Exact 1:500 BGT pand buildings (real footprints, textured Brabant brick+windows & tiled roofs)
+  const randBuildings = mulberry32(4141);
+  const batches = new Map<number, RawBgtBuilding[]>();
+  for (const building of buildings) {
+    const ni = heightField.nearestIndex(building.p[0], building.p[1]);
+    const key = Math.floor(ni * route.step / 1500);
+    const batch = batches.get(key);
+    if (batch) batch.push(building);
+    else batches.set(key, [building]);
+  }
+  const materials = createDutchBuildingMaterials();
+  const shedMat = new THREE.MeshLambertMaterial({ map: createFarmShedTexture(), side: THREE.DoubleSide });
+  for (const batch of batches.values()) {
+    addBuildings(group, batch, heightField, route, materials, shedMat, randBuildings);
+  }
+  addWarmupTrees(group, route, heightField, mulberry32(4141));
+  return group;
+}
+
+function addBuildings(
+  group: THREE.Group,
+  batch: RawBgtBuilding[],
+  heightField: RouteHeightField,
+  route: Route,
+  bldgMats: ReturnType<typeof createDutchBuildingMaterials>,
+  shedMat: THREE.Material,
+  rand: () => number,
+): void {
   const wallPos: number[] = [];
   const wallUv: number[] = [];
   const wallCol: number[] = [];
@@ -225,13 +275,15 @@ export function buildWarmupBgtScenery(
   const roofCol: number[] = [];
   const roofIdx: number[] = [];
 
-  const rand = mulberry32(4141);
+  const shedPos: number[] = [];
+  const shedUv: number[] = [];
+  const shedIdx: number[] = [];
   // Warm Brabant brick & stucco tints (multiplied onto the neutral brick+window facade texture)
   const brickPalette = [0xb06852, 0xc27c60, 0x9c5a4a, 0xc99678, 0xd4c2aa, 0xa89888];
   const roofPalette = [0x4c566a, 0x5c6878, 0xa8523a, 0x8a4636, 0x434f60];
   const tmpCol = new THREE.Color();
 
-  for (const bldg of data.buildings) {
+  for (const bldg of batch) {
     const contour = flatToVec2(bldg.p);
     if (contour.length < 3) continue;
     const tris = THREE.ShapeUtils.triangulateShape(contour, []);
@@ -247,37 +299,66 @@ export function buildWarmupBgtScenery(
     cz /= contour.length;
 
     const ni = heightField.nearestIndex(cx, cz);
-    const groundY = heightField.groundAtIndex(ni, fallbackEle) - 0.12;
-    const eaveY = groundY + bldg.h;
-    const wallColorHex = brickPalette[Math.floor(rand() * brickPalette.length)];
+    const groundY = heightField.groundAtIndex(ni, route.groundEle[0]) - 0.22;
+    const station = ni * route.step;
+    const rural = station > WARMUP_BGT_MAX_S && biomeAt(ROUTE_ENV, station) !== 'urban';
+    const hall = bldg.h >= 9;
+    const eaves = rural ? (hall ? 4.6 : Math.min(3.7, bldg.h)) : bldg.h;
+    const eaveY = groundY + eaves;
+    const plaster = Math.abs(station - 24755) < 15 && bldg.h === 7.4;
+    const wallColorHex = plaster ? 0xfff8ee : brickPalette[Math.floor(rand() * brickPalette.length)];
     tmpCol.setHex(wallColorHex);
 
     // Extrude footprint perimeter walls with metric facade UVs (3.2 m wide x 3.0 m floor height)
     for (let i = 0; i < contour.length; i++) {
       const j = (i + 1) % contour.length;
       const edgeLen = Math.hypot(contour[j].x - contour[i].x, contour[j].y - contour[i].y);
-      const uLen = edgeLen / 3.2;
-      const vLen = bldg.h / 3.0;
-      const wb = wallPos.length / 3;
-      wallPos.push(
+      const uLen = Math.max(1, Math.round(edgeLen / (hall ? 26 : 4.6)));
+      const vLen = hall ? 1 : Math.round(eaves / 3.0);
+      const positions = hall ? shedPos : wallPos;
+      const wb = positions.length / 3;
+      positions.push(
         contour[i].x, groundY, contour[i].y,
         contour[j].x, groundY, contour[j].y,
         contour[j].x, eaveY, contour[j].y,
         contour[i].x, eaveY, contour[i].y,
       );
-      wallUv.push(0, 0, uLen, 0, uLen, vLen, 0, vLen);
+      (hall ? shedUv : wallUv).push(0, 0, uLen, 0, uLen, vLen, 0, vLen);
+      (hall ? shedIdx : wallIdx).push(wb, wb + 1, wb + 2, wb, wb + 2, wb + 3);
+      if (hall) continue;
       for (let k = 0; k < 4; k++) {
         const shade = k < 2 ? 0.86 : 1.0;
         wallCol.push(tmpCol.r * shade, tmpCol.g * shade, tmpCol.b * shade);
       }
-      wallIdx.push(wb, wb + 1, wb + 2, wb, wb + 2, wb + 3);
     }
 
-    // Roof: pitched hipped roof for houses (h <= 7.6), flat roof for large industrial/commercial halls
-    const roofColorHex = roofPalette[Math.floor(rand() * roofPalette.length)];
+    // Gables on rectangles, hipped roofs where the centre sees every edge, flat roofs otherwise.
+    const roofColorHex = hall || plaster ? 0x505963 : roofPalette[Math.floor(rand() * roofPalette.length)];
     tmpCol.setHex(roofColorHex);
-    if (bldg.h <= 7.6 && contour.length <= 12) {
-      const peakY = eaveY + Math.min(2.8, bldg.h * 0.42);
+    const winding = Math.sign(THREE.ShapeUtils.area(contour));
+    if (contour.length === 4 && contour.every((p, i) => {
+      const prev = contour[(i + 3) % 4];
+      const next = contour[(i + 1) % 4];
+      return Math.abs((prev.x - p.x) * (next.x - p.x) + (prev.y - p.y) * (next.y - p.y)) <
+        0.12 * p.distanceTo(prev) * p.distanceTo(next);
+    })) {
+      const [a, b, c, d] = contour;
+      const shortFirst = a.distanceTo(b) < b.distanceTo(c);
+      const [p, q, r, t] = shortFirst ? [a, b, c, d] : [b, c, d, a];
+      const rise = Math.min(3.6, p.distanceTo(q) * (hall ? 0.18 : 0.43));
+      const base = roofPos.length / 3;
+      for (const pt of [p, q, r, t, p.clone().lerp(q, 0.5), r.clone().lerp(t, 0.5)]) {
+        const ridge = roofPos.length / 3 >= base + 4;
+        roofPos.push(pt.x, eaveY + (ridge ? rise : 0), pt.y);
+        roofUv.push(pt.x / 2.4, pt.y / 2.4);
+        roofCol.push(tmpCol.r, tmpCol.g, tmpCol.b);
+      }
+      for (const k of [0, 1, 4, 2, 3, 5, 1, 2, 5, 1, 5, 4, 3, 0, 4, 3, 4, 5]) roofIdx.push(base + k);
+    } else if ((rural || !hall) && contour.length <= 12 && contour.every((p, i) => {
+      const q = contour[(i + 1) % contour.length];
+      return ((q.x - p.x) * (cz - p.y) - (q.y - p.y) * (cx - p.x)) * winding >= 0;
+    })) {
+      const peakY = eaveY + Math.min(3.2, bldg.h * 0.48);
       const peakIdx = roofPos.length / 3;
       roofPos.push(cx, peakY, cz);
       roofUv.push(cx / 2.4, cz / 2.4);
@@ -305,8 +386,17 @@ export function buildWarmupBgtScenery(
     }
   }
 
+  if (shedIdx.length > 0) {
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(shedPos, 3));
+    geo.setAttribute('uv', new THREE.Float32BufferAttribute(shedUv, 2));
+    geo.setIndex(shedIdx);
+    geo.computeVertexNormals();
+    const mesh = new THREE.Mesh(geo, shedMat);
+    mesh.castShadow = mesh.receiveShadow = true;
+    group.add(mesh);
+  }
   if (wallIdx.length > 0) {
-    const bldgMats = createDutchBuildingMaterials();
     const wGeo = new THREE.BufferGeometry();
     wGeo.setAttribute('position', new THREE.Float32BufferAttribute(wallPos, 3));
     wGeo.setAttribute('uv', new THREE.Float32BufferAttribute(wallUv, 2));
@@ -314,10 +404,12 @@ export function buildWarmupBgtScenery(
     wGeo.setIndex(wallIdx);
     wGeo.computeVertexNormals();
     const wMesh = new THREE.Mesh(wGeo, bldgMats.wallMat);
-    wMesh.frustumCulled = false;
     wMesh.castShadow = true;
     wMesh.receiveShadow = true;
 
+    group.add(wMesh);
+  }
+  if (roofIdx.length > 0) {
     const rGeo = new THREE.BufferGeometry();
     rGeo.setAttribute('position', new THREE.Float32BufferAttribute(roofPos, 3));
     rGeo.setAttribute('uv', new THREE.Float32BufferAttribute(roofUv, 2));
@@ -325,32 +417,39 @@ export function buildWarmupBgtScenery(
     rGeo.setIndex(roofIdx);
     rGeo.computeVertexNormals();
     const rMesh = new THREE.Mesh(rGeo, bldgMats.roofMat);
-    rMesh.frustumCulled = false;
     rMesh.castShadow = true;
     rMesh.receiveShadow = true;
-    group.add(wMesh, rMesh);
+    group.add(rMesh);
   }
+}
 
+function addWarmupTrees(group: THREE.Group, route: Route, heightField: RouteHeightField, rand: () => number): void {
   // 4. Real BGT park & avenue trees: alpha-tested leaf-card canopies + forked bark trunks
-  const deciduous = data.trees.filter((t) => t[3] === 0);
-  const pines = data.trees.filter((t) => t[3] === 1);
+  const cells = new Map<number, RawWarmupBgt['trees']>();
+  for (const tree of data.trees) {
+    const key = Math.floor(heightField.nearestIndex(tree[0], tree[1]) * route.step / 850);
+    const cell = cells.get(key);
+    if (cell) cell.push(tree);
+    else cells.set(key, [tree]);
+  }
+  for (const trees of cells.values()) {
+    addTreeCell(group, trees, route, heightField, rand);
+  }
+}
+
+function addTreeCell(
+  group: THREE.Group,
+  trees: RawWarmupBgt['trees'],
+  route: Route,
+  heightField: RouteHeightField,
+  rand: () => number,
+): void {
+  const fallbackEle = route.groundEle[0];
+  const tmpCol = new THREE.Color();
+  const deciduous = trees.filter((t) => t[3] === 0);
+  const pines = trees.filter((t) => t[3] === 1);
   const dummy = new THREE.Object3D();
   const foliage = getFoliageResources();
-  const computeSphere = (coords: ReadonlyArray<readonly number[]>, pad = 16): THREE.Sphere => {
-    let minX = Infinity;
-    let minZ = Infinity;
-    let maxX = -Infinity;
-    let maxZ = -Infinity;
-    for (const [x, z] of coords) {
-      if (x < minX) minX = x;
-      if (z < minZ) minZ = z;
-      if (x > maxX) maxX = x;
-      if (z > maxZ) maxZ = z;
-    }
-    const cx = (minX + maxX) * 0.5;
-    const cz = (minZ + maxZ) * 0.5;
-    return new THREE.Sphere(new THREE.Vector3(cx, fallbackEle + 4, cz), Math.hypot(maxX - cx, maxZ - cz) + pad);
-  };
 
   if (deciduous.length > 0) {
     const trunks = new THREE.InstancedMesh(foliage.oakTrunkGeo, foliage.barkMat, deciduous.length);
@@ -381,11 +480,6 @@ export function buildWarmupBgtScenery(
     trunks.instanceMatrix.needsUpdate = true;
     canopies.instanceMatrix.needsUpdate = true;
     if (canopies.instanceColor) canopies.instanceColor.needsUpdate = true;
-    const decSphere = computeSphere(deciduous);
-    trunks.boundingSphere = decSphere.clone();
-    canopies.boundingSphere = decSphere.clone();
-    trunks.frustumCulled = true;
-    canopies.frustumCulled = true;
     group.add(trunks, canopies);
   }
 
@@ -415,11 +509,6 @@ export function buildWarmupBgtScenery(
     pTrunks.instanceMatrix.needsUpdate = true;
     pCanopies.instanceMatrix.needsUpdate = true;
     if (pCanopies.instanceColor) pCanopies.instanceColor.needsUpdate = true;
-    const pineSphere = computeSphere(pines);
-    pTrunks.boundingSphere = pineSphere.clone();
-    pCanopies.boundingSphere = pineSphere.clone();
-    pTrunks.frustumCulled = true;
-    pCanopies.frustumCulled = true;
     group.add(pTrunks, pCanopies);
   }
 
@@ -444,10 +533,7 @@ export function buildWarmupBgtScenery(
         shrubCoords.push([x + (rand() - 0.5) * 2.4, y, z + (rand() - 0.5) * 2.4, 0.85 + rand() * 0.85]);
       }
     }
-    const allSphere = computeSphere(allBgtTrees);
     shadowInst.instanceMatrix.needsUpdate = true;
-    shadowInst.boundingSphere = allSphere.clone();
-    shadowInst.frustumCulled = true;
     group.add(shadowInst);
 
     if (shrubCoords.length > 0) {
@@ -464,11 +550,7 @@ export function buildWarmupBgtScenery(
       }
       shrubInst.instanceMatrix.needsUpdate = true;
       if (shrubInst.instanceColor) shrubInst.instanceColor.needsUpdate = true;
-      shrubInst.boundingSphere = allSphere.clone();
-      shrubInst.frustumCulled = true;
       group.add(shrubInst);
     }
   }
-
-  return group;
 }
