@@ -13,6 +13,7 @@ import {
   type OnyvaBannerCopy,
 } from './onyvaBanners.ts';
 import { ROAD_HALF_WIDTH_M } from './peloton.ts';
+import { ROAD_PROFILE, smoothRoadHalfWidthAt } from './roadProfile.ts';
 import { routeToWorld, sampleRoute, type Route, type RouteSample } from './route.ts';
 import {
   VIADUCT_CLEARANCE_M,
@@ -296,6 +297,37 @@ export function isOnDeck(structures: readonly RouteStructure[], s: number, pad =
   return false;
 }
 
+/** Local batches keep narrow rail members and tunnel ribs in one draw call per crossing. */
+function memberBatch(group: THREE.Group) {
+  const transforms: THREE.Matrix4[] = [];
+  const colors: number[] = [];
+  const up = new THREE.Vector3(0, 1, 0);
+  const dummy = new THREE.Object3D();
+  return {
+    add(a: THREE.Vector3, b: THREE.Vector3, width: number, color: number, depth = width) {
+      const dir = b.clone().sub(a);
+      const length = dir.length();
+      if (length < 0.01) return;
+      dummy.position.addVectors(a, b).multiplyScalar(0.5);
+      dummy.quaternion.setFromUnitVectors(up, dir.normalize());
+      dummy.scale.set(width, length, depth);
+      dummy.updateMatrix();
+      transforms.push(dummy.matrix.clone());
+      colors.push(color);
+    },
+    finish() {
+      if (!transforms.length) return;
+      const mesh = new THREE.InstancedMesh(new THREE.BoxGeometry(), new THREE.MeshLambertMaterial(), transforms.length);
+      const color = new THREE.Color();
+      transforms.forEach((matrix, i) => {
+        mesh.setMatrixAt(i, matrix);
+        mesh.setColorAt(i, color.setHex(colors[i]));
+      });
+      group.add(mesh);
+    },
+  };
+}
+
 /** Bridge decks, girders, railings and abutments for the route, plus viaducts over underpasses. */
 export function buildStructureMeshes(
   route: Route,
@@ -306,22 +338,13 @@ export function buildStructureMeshes(
   const group = new THREE.Group();
   const sample: RouteSample = { x: 0, z: 0, ele: 0, heading: 0, grade: 0, radius: 10000, ground: 0 };
   const world = { x: 0, y: 0, z: 0 };
-  const dummy = new THREE.Object3D();
   const concreteTex = createWeatheredConcreteTexture();
   const concrete = new THREE.MeshLambertMaterial({ color: 0xb8bdc2, map: concreteTex, side: THREE.DoubleSide });
   const darkConcrete = new THREE.MeshLambertMaterial({ color: 0x898f96, map: concreteTex });
-  const steel = new THREE.MeshLambertMaterial({ color: 0x5b6573 });
-  const trussGreen = new THREE.MeshLambertMaterial({ color: 0x6f9670 });
   const hazardMat = new THREE.MeshLambertMaterial({ map: createBridgeHazardTexture() });
-  const white = new THREE.MeshLambertMaterial({ color: 0xeef2f6 });
-  const red = new THREE.MeshLambertMaterial({ color: 0xc62828 });
 
   const girderPos: number[] = [];
   const girderIdx: number[] = [];
-  const railPos: number[] = [];
-  const railIdx: number[] = [];
-  const posts: Array<{ x: number; y: number; z: number; rot: number; white: boolean }> = [];
-  const halfW = ROAD_HALF_WIDTH_M + 0.55;
   let underpassIdx = 0;
 
   for (const st of structures) {
@@ -338,6 +361,14 @@ export function buildStructureMeshes(
     }
 
     const depth = st.type === 'stream' || st.type === 'minor' ? 0.55 : 1.3;
+    const halfW = Math.max(...[st.s0, (st.s0 + st.s1) / 2, st.s1].map(s => smoothRoadHalfWidthAt(ROAD_PROFILE, s))) + 0.18;
+    const sharedA58 = st.type === 'overroad' && st.s0 < 9920 && st.s1 > 9920;
+    const rightEdge = sharedA58 ? 10.9 : halfW;
+    const extra = rightEdge - halfW;
+    const members = memberBatch(group);
+    const canal = st.type === 'canal' || st.type === 'movable';
+    const beatrix = st.name === 'Beatrixkanaal';
+    const railColor = st.type === 'movable' ? 0xb52c32 : beatrix ? 0x22594c : 0xd3d4c8;
     const isWhite = st.type === 'stream' || st.type === 'minor';
     const sStart = st.s0 - 1;
     const sEnd = st.s1 + 1;
@@ -345,54 +376,78 @@ export function buildStructureMeshes(
 
     for (const side of [-1, 1]) {
       const gBase = girderPos.length / 3;
-      const rBase = railPos.length / 3;
+      let previous: THREE.Vector3 | undefined;
       for (let k = 0; k <= steps; k++) {
         const s = sStart + ((sEnd - sStart) * k) / steps;
         sampleRoute(route, s, sample);
-        routeToWorld(sample, side * halfW, world);
-        const top = sample.ele + 0.06;
-        // Girder face (outer side) and underside to the centreline
+        const edge = side > 0 ? rightEdge : -halfW;
+        routeToWorld(sample, edge, world);
+        const top = sample.ele - 0.055;
+        // Girder face, soffit and top lip to the cambered road edge.
         girderPos.push(world.x, top, world.z, world.x, top - depth, world.z);
         routeToWorld(sample, 0, world);
         girderPos.push(world.x, top - depth, world.z);
-        // Railing top bar
-        routeToWorld(sample, side * (halfW + 0.05), world);
-        railPos.push(world.x, top + 0.95, world.z, world.x, top + 1.12, world.z);
-        posts.push({ x: world.x, y: top, z: world.z, rot: -sample.heading, white: isWhite });
+        routeToWorld(sample, side * (smoothRoadHalfWidthAt(ROAD_PROFILE, s) - 0.06), world);
+        girderPos.push(world.x, top, world.z);
+        routeToWorld(sample, edge, world);
+        const foot = new THREE.Vector3(world.x, top, world.z);
+        const tint = canal || isWhite ? railColor : 0x839099;
+        members.add(foot, foot.clone().setY(top + 1.18), 0.075, tint);
+        if (previous) {
+          if (sharedA58 && side > 0) {
+            const inset = new THREE.Vector3(Math.cos(sample.heading), 0, Math.sin(sample.heading)).multiplyScalar(edge - halfW);
+            const divider = foot.clone().sub(inset);
+            members.add(divider, divider.clone().setY(top + 0.78), 0.09, tint);
+            members.add(previous.clone().sub(inset).setY(previous.y + 0.7), divider.setY(top + 0.7), 0.18, tint);
+            const line = inset.clone().multiplyScalar(0.47);
+            members.add(previous.clone().sub(line).setY(previous.y + 0.05), foot.clone().sub(line).setY(top + 0.05), 0.065, 0xdddcd1);
+          }
+          for (const h of [0.34, 0.73, 1.16]) {
+            members.add(previous.clone().setY(previous.y + h), foot.clone().setY(top + h), h > 1 ? 0.085 : 0.052, tint);
+          }
+          if (beatrix || st.type === 'overroad') {
+            const n = beatrix ? 4 : 7;
+            for (let j = 0; j < n; j++) {
+              const a = previous.clone().lerp(foot, j / n);
+              const b = previous.clone().lerp(foot, (j + (beatrix ? 1 : 0)) / n);
+              a.y += beatrix && j % 2 ? 1.15 : 0.12;
+              b.y += beatrix && j % 2 ? 0.12 : 1.15;
+              members.add(a, b, beatrix ? 0.055 : 0.035, tint);
+            }
+          }
+        }
+        previous = foot;
       }
       for (let k = 0; k < steps; k++) {
-        const a = gBase + k * 3;
-        const b = a + 3;
+        const a = gBase + k * 4;
+        const b = a + 4;
         girderIdx.push(a, a + 1, b, a + 1, b + 1, b);
         girderIdx.push(a + 1, a + 2, b + 1, a + 2, b + 2, b + 1);
-        const r = rBase + k * 2;
-        railIdx.push(r, r + 1, r + 2, r + 1, r + 3, r + 2);
+        girderIdx.push(a, b, a + 3, a + 3, b, b + 3);
       }
     }
 
     // Galvanized steel W-beam guardrails (vangrails) along approach & exit ramps of major bridges/overpasses
-    if (st.rise >= 3.5) {
+    if (st.type === 'overroad' && st.rise >= 3.5) {
       const ramp = rampLength(st);
+      const previousBridge = structures.find(other => other.s1 < st.s0 && other.s1 > st.s0 - ramp);
       const segments: Array<[number, number]> = [
-        [Math.max(startS, st.s0 - ramp * 0.78), st.s0 - 0.8],
+        [Math.max(startS, st.s0 - ramp * 0.78, previousBridge ? previousBridge.s1 + 1 : 0), st.s0 - 0.8],
         [st.s1 + 0.8, Math.min(endS, st.s1 + ramp * 0.78)],
       ];
       for (const [r0, r1] of segments) {
         if (r1 - r0 < 6) continue;
         const rSteps = Math.max(2, Math.ceil((r1 - r0) / 3));
         for (const side of [-1, 1]) {
-          const rBase = railPos.length / 3;
+          let last: THREE.Vector3 | undefined;
           for (let k = 0; k <= rSteps; k++) {
             const s = r0 + ((r1 - r0) * k) / rSteps;
             sampleRoute(route, s, sample);
-            routeToWorld(sample, side * (halfW - 0.15), world);
-            const y = sample.ele + 0.04;
-            railPos.push(world.x, y + 0.48, world.z, world.x, y + 0.78, world.z);
-            posts.push({ x: world.x, y, z: world.z, rot: -sample.heading, white: false });
-          }
-          for (let k = 0; k < rSteps; k++) {
-            const r = rBase + k * 2;
-            railIdx.push(r, r + 1, r + 2, r + 1, r + 3, r + 2);
+            routeToWorld(sample, side * (smoothRoadHalfWidthAt(ROAD_PROFILE, s) + 0.12), world);
+            const top = new THREE.Vector3(world.x, sample.ele + 0.7, world.z);
+            members.add(top.clone().setY(sample.ele - 0.16), top, 0.09, 0x60696e);
+            if (last) members.add(last, top, 0.18, 0x929ba1);
+            last = top;
           }
         }
       }
@@ -404,8 +459,9 @@ export function buildStructureMeshes(
       const bottom = sample.ground - (st.type === 'canal' || st.type === 'movable' ? 2.2 : 1.0);
       const height = sample.ele - depth - bottom;
       if (height <= 0.1) continue;
-      const abut = new THREE.Mesh(new THREE.BoxGeometry(halfW * 2 + 0.8, height, 1.4), darkConcrete);
-      abut.position.set(sample.x, bottom + height / 2, sample.z);
+      const abut = new THREE.Mesh(new THREE.BoxGeometry(halfW * 2 + extra + 0.8, height, 1.4), darkConcrete);
+      routeToWorld(sample, extra / 2, world);
+      abut.position.set(world.x, bottom + height / 2, world.z);
       abut.rotation.y = -sample.heading;
       group.add(abut);
     }
@@ -421,13 +477,14 @@ export function buildStructureMeshes(
         const height = sample.ele - depth - bottom;
         if (height <= 0.5) continue;
         for (const side of [-1, 1]) {
-          routeToWorld(sample, side * (halfW - 1.1), world);
+          routeToWorld(sample, side > 0 ? rightEdge - 1.1 : 1.1 - halfW, world);
           const col = new THREE.Mesh(new THREE.CylinderGeometry(0.45, 0.52, height, 8), darkConcrete);
           col.position.set(world.x, bottom + height / 2, world.z);
           group.add(col);
         }
-        const cap = new THREE.Mesh(new THREE.BoxGeometry(halfW * 2 - 0.8, 0.75, 1.1), darkConcrete);
-        cap.position.set(sample.x, sample.ele - depth - 0.35, sample.z);
+        const cap = new THREE.Mesh(new THREE.BoxGeometry(halfW * 2 + extra - 0.8, 0.75, 1.1), darkConcrete);
+        routeToWorld(sample, extra / 2, world);
+        cap.position.set(world.x, sample.ele - depth - 0.35, world.z);
         cap.rotation.y = -sample.heading;
         group.add(cap);
       }
@@ -452,25 +509,29 @@ export function buildStructureMeshes(
     // Sampled bay-by-bay along the route curve so the truss always hugs the bridge edge cleanly
     if (st.type === 'canal' && st.name === 'Wilhelminakanaal') {
       const spanLen = st.s1 - st.s0;
-      const trussH = 2.15;
+      const trussH = 2.35;
       const bays = Math.max(4, Math.round(spanLen / 3.2));
       const pA = new THREE.Vector3();
       const pB = new THREE.Vector3();
-      const mid = new THREE.Vector3();
-      const dir = new THREE.Vector3();
-      const up = new THREE.Vector3(0, 1, 0);
       const addStrut = (a: THREE.Vector3, b: THREE.Vector3, thick: number): void => {
-        dir.subVectors(b, a);
-        const len = dir.length();
-        if (len < 0.05) return;
-        const m = new THREE.Mesh(new THREE.BoxGeometry(thick, len, thick), trussGreen);
-        mid.addVectors(a, b).multiplyScalar(0.5);
-        m.position.copy(mid);
-        m.quaternion.setFromUnitVectors(up, dir.normalize());
-        group.add(m);
+        members.add(a, b, thick, 0x96b488);
       };
 
       for (const side of [-1, 1]) {
+        for (const [end, sign] of [[st.s0, -1], [st.s1, 1]]) {
+          let last: THREE.Vector3 | undefined;
+          for (let k = 0; k <= 8; k++) {
+            const s = end + sign * k * 2;
+            sampleRoute(route, s, sample);
+            routeToWorld(sample, side * (smoothRoadHalfWidthAt(ROAD_PROFILE, s) + 0.2 + k * 0.06), world);
+            const foot = new THREE.Vector3(world.x, sample.ele - 0.1, world.z);
+            members.add(foot, foot.clone().setY(foot.y + 1.18), 0.06, railColor);
+            if (last) for (const h of [0.34, 0.73, 1.16]) {
+              members.add(last.clone().setY(last.y + h), foot.clone().setY(foot.y + h), 0.06, railColor);
+            }
+            last = foot;
+          }
+        }
         const pts: THREE.Vector3[] = [];
         for (let b = 0; b <= bays; b++) {
           const s = st.s0 + (spanLen * b) / bays;
@@ -495,60 +556,41 @@ export function buildStructureMeshes(
       }
     }
 
-    // Lift towers make the movable Wilhelminakanaal bridge recognisable from afar
+    // Groenewoud: one pair of lifting arms on the far bank, not two portal frames.
     if (st.type === 'movable') {
-      const towerPositions = [st.s0 + 1.5, st.s1 - 1.5];
-      towerPositions.forEach((s, idx) => {
-        sampleRoute(route, s, sample);
-        const towerH = 11;
-        for (const side of [-1, 1]) {
-          routeToWorld(sample, side * (halfW + 0.7), world);
-          const tower = new THREE.Mesh(new THREE.BoxGeometry(0.9, towerH, 0.9), white);
-          tower.position.set(world.x, sample.ele + towerH / 2, world.z);
-          tower.rotation.y = -sample.heading;
-          const cap = new THREE.Mesh(new THREE.BoxGeometry(1.1, 1.2, 1.1), red);
-          cap.position.set(world.x, sample.ele + towerH + 0.6, world.z);
-          cap.rotation.y = -sample.heading;
-          group.add(tower, cap);
-        }
-        const beam = new THREE.Mesh(new THREE.BoxGeometry(halfW * 2 + 2.4, 0.8, 0.8), white);
-        beam.position.set(sample.x, sample.ele + towerH - 0.4, sample.z);
-        beam.rotation.y = -sample.heading;
-        group.add(beam);
+      sampleRoute(route, st.s1 - 9, sample);
+      const towerH = 7.4;
+      const axis = new THREE.Vector3(Math.sin(sample.heading), 0, -Math.cos(sample.heading));
+      const pivots: THREE.Vector3[] = [];
+      for (const side of [-1, 1]) {
+        routeToWorld(sample, side * (halfW + 0.26), world);
+        const pivot = new THREE.Vector3(world.x, sample.ele + towerH, world.z);
+        pivots.push(pivot);
+        const tip = pivot.clone().addScaledVector(axis, -9);
+        const tail = pivot.clone().addScaledVector(axis, 4);
+        members.add(pivot.clone().setY(sample.ele - 1), pivot, 0.49, 0xeee9dd);
+        members.add(tip, tail, 0.45, 0xe4e1d5);
+        members.add(tip, tip.clone().setY(sample.ele + 0.12), 0.07, 0x444443);
+        members.add(pivot.clone().addScaledVector(axis, 3), tail, 0.92, 0xaba99f);
+      }
+      members.add(pivots[0], pivots[1], 0.52, 0xeee9dd);
+      const banner = createOnyvaBannerGroup(MOVABLE_BRIDGE_BANNER, 5.4, 1.6, 99);
+      banner.position.set(sample.x, sample.ele + towerH - 1.06, sample.z).addScaledVector(axis, -0.3);
+      banner.rotation.y = -sample.heading;
+      group.add(banner);
 
-        // Hang an Onyva cloth banner from the entry lift-tower crossbeam facing approaching riders
-        if (idx === 0) {
-          const bannerH = 2.1;
-          const banner = createOnyvaBannerGroup(MOVABLE_BRIDGE_BANNER, 5.4, bannerH, 99);
-          const frontOffset = 0.46;
-          banner.position.set(
-            sample.x - Math.sin(sample.heading) * frontOffset,
-            sample.ele + towerH - 0.82 - bannerH / 2,
-            sample.z + Math.cos(sample.heading) * frontOffset,
-          );
-          banner.rotation.y = -sample.heading;
-          group.add(banner);
-
-          // Upright red-and-white Dutch drawbridge barrier arms beside the entry towers
-          for (const side of [-1, 1]) {
-            routeToWorld(sample, side * (halfW + 0.35), world);
-            const armGroup = new THREE.Group();
-            armGroup.position.set(world.x, sample.ele + 0.9, world.z);
-            armGroup.rotation.y = -sample.heading;
-            const post = new THREE.Mesh(new THREE.BoxGeometry(0.18, 1.1, 0.18), white);
-            post.position.y = -0.35;
-            const arm = new THREE.Mesh(new THREE.BoxGeometry(0.08, 3.6, 0.08), white);
-            arm.position.set(0, 1.75, 0);
-            const stripe1 = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.65, 0.09), red);
-            stripe1.position.set(0, 1.1, 0);
-            const stripe2 = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.65, 0.09), red);
-            stripe2.position.set(0, 2.4, 0);
-            armGroup.add(post, arm, stripe1, stripe2);
-            group.add(armGroup);
-          }
+      sampleRoute(route, st.s0 + 2, sample);
+      for (const side of [-1, 1]) {
+        routeToWorld(sample, side * (halfW + 0.15), world);
+        const foot = new THREE.Vector3(world.x, sample.ele, world.z);
+        members.add(foot, foot.clone().setY(sample.ele + 1.1), 0.3, 0x666764);
+        for (let i = 0; i < 8; i++) {
+          const a = foot.clone().setY(sample.ele + 1.1 + i * 0.5);
+          members.add(a, a.clone().setY(a.y + 0.5), 0.095, i % 2 ? 0xeee9dd : 0xc62828);
         }
-      });
+      }
     }
+    members.finish();
   }
 
   const girderGeo = new THREE.BufferGeometry();
@@ -557,31 +599,7 @@ export function buildStructureMeshes(
   girderGeo.computeVertexNormals();
   const girders = new THREE.Mesh(girderGeo, concrete);
 
-  const railGeo = new THREE.BufferGeometry();
-  railGeo.setAttribute('position', new THREE.Float32BufferAttribute(railPos, 3));
-  railGeo.setIndex(railIdx);
-  railGeo.computeVertexNormals();
-  const rails = new THREE.Mesh(railGeo, new THREE.MeshLambertMaterial({ color: 0x8b96a3, side: THREE.DoubleSide }));
-
-  for (const m of [girders, rails]) {
-    m.frustumCulled = false;
-    group.add(m);
-  }
-
-  for (const isWhite of [false, true]) {
-    const list = posts.filter((p) => p.white === isWhite);
-    if (list.length === 0) continue;
-    const inst = new THREE.InstancedMesh(new THREE.BoxGeometry(0.07, 1.1, 0.07), isWhite ? white : steel, list.length);
-    list.forEach((p, i) => {
-      dummy.position.set(p.x, p.y + 0.55, p.z);
-      dummy.rotation.set(0, p.rot, 0);
-      dummy.updateMatrix();
-      inst.setMatrixAt(i, dummy.matrix);
-    });
-    inst.instanceMatrix.needsUpdate = true;
-    inst.frustumCulled = false;
-    group.add(inst);
-  }
+  group.add(girders);
   return group;
 }
 
@@ -616,6 +634,7 @@ function buildViaduct(
   const yaw = -Math.atan2(dirZ, dirX);
 
   const deck = new THREE.Mesh(new THREE.BoxGeometry(deckLen, VIADUCT_DECK_M, deckWidth), concrete);
+  deck.castShadow = true;
   deck.position.set(cx, (deckBottom + deckTop) / 2, cz);
   deck.rotation.y = yaw;
   g.add(deck);
@@ -688,13 +707,42 @@ function buildViaduct(
   const wallLen = (st.s1 - st.s0) + 2;
   const wallH = deckBottom - roadLow + 0.4;
   for (const side of [-1, 1]) {
-    const latX = Math.cos(sample.heading) * side * (ROAD_HALF_WIDTH_M + 2.2);
-    const latZ = Math.sin(sample.heading) * side * (ROAD_HALF_WIDTH_M + 2.2);
+    const latX = Math.cos(sample.heading) * side * (ROAD_HALF_WIDTH_M + 4.4);
+    const latZ = Math.sin(sample.heading) * side * (ROAD_HALF_WIDTH_M + 4.4);
     const wall = new THREE.Mesh(new THREE.BoxGeometry(0.9, wallH, wallLen), darkConcrete);
     wall.position.set(sample.x + latX, roadLow - 0.4 + wallH / 2, sample.z + latZ);
     wall.rotation.y = -sample.heading;
     g.add(wall);
   }
+
+  const supports = memberBatch(g);
+  const at = (s: number, lateral: number, y: number) => new THREE.Vector3(
+    sample.x + routeDirX * (s - mid) + lateral * Math.cos(sample.heading),
+    y,
+    sample.z + routeDirZ * (s - mid) + lateral * Math.sin(sample.heading),
+  );
+  const bays = Math.ceil(wallLen / 9);
+  const lights = new THREE.InstancedMesh(new THREE.BoxGeometry(0.24, 0.08, 0.86),
+    new THREE.MeshBasicMaterial({ color: 0xffedcb }), bays * 2);
+  for (const side of [-1, 1]) {
+    const offset = side * 4.45;
+    for (let i = 0; i <= bays; i++) {
+      const s = st.s0 + 1 + (st.s1 - st.s0 - 2) * i / bays;
+      supports.add(at(s, offset, roadLow - 0.45), at(s, offset, deckBottom), 0.78, 0x99948a);
+      if (i === bays) continue;
+      const center = s + (st.s1 - st.s0 - 2) / (2 * bays);
+      const light = new THREE.Matrix4().makeRotationY(-sample.heading);
+      light.setPosition(at(center, side * 3.5, deckBottom - 0.31));
+      lights.setMatrixAt(i + (side < 0 ? 0 : bays), light);
+    }
+    supports.add(at(st.s0, offset, deckBottom - 0.31), at(st.s1, offset, deckBottom - 0.31), 0.76, 0x77746d);
+  }
+  for (let i = 0; i <= bays * 3; i++) {
+    const s = st.s0 + (st.s1 - st.s0) * i / (bays * 3);
+    supports.add(at(s, -6.6, deckBottom - 0.1), at(s, 6.6, deckBottom - 0.1), 0.24, 0x77736c);
+  }
+  supports.finish();
+  g.add(lights);
 
   if (bannerCopy) {
     const place = computeViaductBannerPlacement(route, st, deckLen);

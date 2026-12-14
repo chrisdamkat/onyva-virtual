@@ -103,6 +103,21 @@ export function buildWarmupBgtScenery(
   const group = new THREE.Group();
   const fallbackEle = route.groundEle[0];
 
+  // PDOK BGT onbegroeidterreindeel (open verharding), not part of the wegdeel road layer.
+  const square = new THREE.BufferGeometry();
+  const corners = [71.345, 26.31, 59.507, 43.594, 76.648, 55.42, 88.606, 38.303];
+  const vertices: number[] = [];
+  for (let i = 0; i < corners.length; i += 2) vertices.push(corners[i], fallbackEle, corners[i + 1]);
+  square.setAttribute('position', new THREE.Float32BufferAttribute(vertices, 3));
+  square.setAttribute('uv', new THREE.Float32BufferAttribute([0, 0, 9, 0, 9, 5, 0, 5], 2));
+  square.setIndex([0, 1, 2, 0, 2, 3]);
+  square.computeVertexNormals();
+  const pavers = palette.materials[palette.indexByKey.klinkers].clone();
+  pavers.color.setHex(0xd6dacb);
+  const paving = new THREE.Mesh(square, pavers);
+  paving.receiveShadow = true;
+  group.add(paving);
+
   const surfaceHeight = (x: number, z: number, level: number, lift: number): number => {
     const ni = heightField.nearestIndex(x, z);
     if (level > 0) return heightField.groundAtIndex(ni, fallbackEle) + 5.5 + lift;
@@ -518,13 +533,20 @@ function addTreeCell(
 
       dummy.position.set(x, y, z);
       dummy.rotation.set(0, yaw, 0);
-      dummy.scale.set(s, s * (0.92 + rand() * 0.2), s);
+      const park = heightField.nearestIndex(x, z) * route.step < 1211;
+      dummy.scale.set(s, s * (0.92 + rand() * 0.2) * (park ? 1.28 : 1), s);
       dummy.updateMatrix();
       trunks.setMatrixAt(i, dummy.matrix);
+      if (park) {
+        dummy.scale.x *= 1.72;
+        dummy.scale.z *= 1.72;
+        dummy.updateMatrix();
+      }
       canopies.setMatrixAt(i, dummy.matrix);
 
       // Rich natural summer/early-autumn Brabant oak/beech foliage tint variation
       tmpCol.setHSL(0.24 + rand() * 0.08, 0.36 + rand() * 0.16, 0.42 + rand() * 0.14);
+      if (park) tmpCol.multiplyScalar(0.52);
       canopies.setColorAt(i, tmpCol);
     }
 

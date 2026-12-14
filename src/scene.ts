@@ -529,6 +529,23 @@ function buildBrabantScenery(
   const edges: Array<{ s: number; x: number; y: number; z: number; yaw: number; height: number; tint: number }> = [];
   const edgeRand = mulberry32(4891);
   const gardenRand = mulberry32(9031);
+  // Philips de Jongh Park: dense understory on the left, a clear gravel walk on the right.
+  const parkRand = mulberry32(1639);
+  for (let s = 122; s < Math.min(1211, endS); s += 3.2) {
+    sampleRoute(route, s, sample);
+    for (const offset of [-6, -12, -19, 13]) {
+      if (offset > 0 && s < 161) continue;
+      routeToWorld(sample, offset + parkRand() - 0.5, world);
+      if (network.isNearRoad(world.x, world.z, 2) || water.isWater(world.x, world.z, 1) ||
+          nearBuilding(world.x, world.z, 2)) continue;
+      shrubs.push({
+        s, x: world.x, y: sample.ground - 0.16, z: world.z,
+        scaleX: offset === -6 ? 1.65 : 2.6,
+        scaleY: (offset === -6 ? 0.6 : 2.2) * (0.55 + parkRand()),
+        yaw: parkRand() * Math.PI, tint: parkRand(),
+      });
+    }
+  }
   const paardseheide = (s: number) => s >= 36630 && s < 36900;
   const rouwven = (s: number) => s >= 53390 && s < 53565;
   const gardenAt = (side: number, halfW: number) => {
@@ -829,6 +846,7 @@ function buildBrabantScenery(
     d.updateMatrix();
     inst.setMatrixAt(i, d.matrix);
     color.setHSL(0.24 + sh.tint * 0.07, 0.34, 0.30 + sh.tint * 0.12);
+    if (sh.s < 1211) color.multiplyScalar(0.43);
     inst.setColorAt(i, color);
   });
 
@@ -978,7 +996,7 @@ function buildBrabantScenery(
   for (let s = startS; s <= endS; s += 45) {
     if (isOnDeck(ROUTE_STRUCTURES, s, 4)) continue;
     const segment = roadSegmentAt(ROAD_PROFILE, s);
-    if (segment.curbs || segment.surface === 'fietspad' || segment.width < 5) continue;
+    if (segment.curbs || routeSurfaceAt(segment, s) === 'fietspad' || segment.width < 5 || s < 1211) continue;
     sampleRoute(route, s, sample);
     const halfW = smoothRoadHalfWidthAt(ROAD_PROFILE, s);
     for (const side of [-1, 1]) {
@@ -1696,7 +1714,6 @@ export class ChaingangScene {
     );
 
     // Event gantries with branded Onyva feather flags and painted start/finish lines
-    this.scene.add(buildGantry(route, waypoints.collectionS, 'ONYVA 19:00 COLLECTION', '#1d4ed8', '#ffffff'));
     this.scene.add(buildGantry(route, waypoints.startS, 'MAIN SEGMENT START', '#15803d', '#fef08a', true));
     this.scene.add(buildGantry(route, waypoints.finishS, 'FINISH · ONYVA', '#111827', '#facc15', true));
 

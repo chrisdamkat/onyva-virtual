@@ -92,6 +92,32 @@ describe('bridge and underpass elevation profiles', () => {
     expect(pos.getY(pos.count - 1)).toBeCloseTo(20.025, 3);
   });
 
+  it('elevates the parallel carriageway beside the A58 cycle deck but not the motorway underneath', () => {
+    const route = straightRoute(11, () => 17);
+    const bridge: RouteStructure = { type: 'overroad', s0: 9877, s1: 9960, rise: 6.5 };
+    applyStructures(route, [bridge]);
+    const z = route.z[9920 / route.step];
+    const network = new RoadNetwork({
+      roads: [
+        { k: RoadKind.Paved, w: 5.4, p: [7, z - 25, 7, z + 25] },
+        { k: RoadKind.Major, w: 8, p: [-25, z, 25, z] },
+      ],
+      junctions: [],
+    });
+    const mat = new THREE.MeshStandardMaterial();
+    const field = new RouteHeightField(route, s => isOnDeck([bridge], s));
+    const group = buildTexturedSideRoads(network, field, route, 9800, 10000, {
+      sideMaterials: [mat, mat, mat, mat, mat, mat],
+    });
+    expect(group.children).toHaveLength(2);
+    const heights = group.children.map(mesh => {
+      if (!(mesh instanceof THREE.Mesh)) throw new Error('Missing carriageway mesh');
+      return mesh.geometry.getAttribute('position').getY(0);
+    });
+    expect(Math.max(...heights)).toBeCloseTo(23.475);
+    expect(Math.min(...heights)).toBeCloseTo(17.025);
+  });
+
   it('keeps crossing roads on the embankment slope at ramps but at ground level under the span', () => {
     const route = straightRoute(3, () => 17);
     const bridge: RouteStructure = { type: 'canal', s0: 1490, s1: 1520, rise: 5 };

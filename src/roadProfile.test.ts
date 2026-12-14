@@ -6,10 +6,25 @@ import {
   roadHalfWidthAt,
   roadMaterialKey,
   roadSegmentAt,
+  routeMaterialAt,
   routeSurfaceAt,
 } from './roadProfile.ts';
 
 describe('ROAD_PROFILE (baked PDOK BGT)', () => {
+  it('transitions from the paved square to the red park path despite the continuous road survey segment', () => {
+    const road = roadSegmentAt(ROAD_PROFILE, 100);
+    expect(routeSurfaceAt(road, 100)).toBe('klinkers');
+    expect(routeSurfaceAt(road, 130)).toBe('fietspad');
+    expect(routeMaterialAt(road, 130)).toBe('park_path');
+  });
+
+  it('uses the cycle path rather than adjacent car lane markings at the crossings', () => {
+    const road = { s0: 4000, s1: 11000, surface: 'asphalt', marking: 'regional80', width: 7, curbs: false } as const;
+    expect(routeMaterialAt(road, 4405)).toBe('fietspad_grey');
+    expect(routeMaterialAt(road, 9920)).toBe('asphalt_urban');
+    expect(routeMaterialAt(road, 10300)).toBe('asphalt_regional80');
+  });
+
   it('keeps the brick approach but uses asphalt along the Achterste Heistraat farm frontage', () => {
     const segment = roadSegmentAt(ROAD_PROFILE, 30260);
     expect(routeSurfaceAt(segment, 30200)).toBe('klinkers');
