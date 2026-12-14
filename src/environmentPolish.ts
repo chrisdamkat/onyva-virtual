@@ -290,7 +290,7 @@ function createWoodlandEdgeTexture(leaves: HTMLCanvasElement): THREE.CanvasTextu
   const rand = mulberry32(3847);
   for (let i = 0; i < 42; i++) {
     const x = 32 + rand() * 448;
-    const h = 70 + rand() * 88;
+    const h = (70 + rand() * 88) * Math.min(1, x / 110, (512 - x) / 110);
     ctx.fillStyle = i % 2 ? '#576837' : '#354826';
     ctx.beginPath();
     ctx.ellipse(x, 231, 28, h, 0, 0, Math.PI * 2);
@@ -299,7 +299,7 @@ function createWoodlandEdgeTexture(leaves: HTMLCanvasElement): THREE.CanvasTextu
   for (let i = 0; i < 26; i++) {
     const width = 65 + rand() * 105;
     const x = width / 2 + rand() * (512 - width);
-    const top = 4 + rand() * 70 + 50 * Math.pow((x - 256) / 256, 2);
+    const top = 4 + rand() * 70 + 120 * Math.pow((x - 256) / 256, 2);
     ctx.fillStyle = i % 2 ? '#433e2c' : '#584b39';
     ctx.fillRect(x - 2, top + 50, 4 + rand() * 5, 212 - top);
     ctx.drawImage(leaves, x - width / 2, top, width, 90 + rand() * 60);
@@ -489,7 +489,7 @@ export function getFoliageResources(): FoliageResources {
   b2.translate(0.46, 4.85, -0.18);
   const oakTrunkGeo = mergeTexturedGeometries([mainStem, b1, b2]);
 
-  // Multi-card organic oak crown (7 asymmetric tilted + dome foliage planes -> lush non-geometric volume)
+  // Smaller outer sprays break up the silhouette of the central canopy.
   const oakPlanes: THREE.BufferGeometry[] = [];
   const cardSpecs: Array<[number, number, number, number, number, number, number]> = [
     // [w, h, x, y, z, rotY, tiltX]
@@ -500,6 +500,9 @@ export function getFoliageResources(): FoliageResources {
     [5.1, 4.1, -0.88, 5.35, -0.58, 2.15, -0.30],
     [5.5, 4.4, 0.25, 7.25, -0.22, 0.95, 0.62],
     [5.2, 4.2, -0.35, 5.05, 0.45, 2.75, -0.52],
+    [3.4, 3.1, -1.95, 6.45, 0.36, 0.32, -0.24],
+    [3.2, 3.3, 1.35, 7.34, -1.3, 0.88, 0.22],
+    [3.5, 2.8, 0.65, 5.42, 1.92, 1.36, -0.35],
   ];
   for (const [w, h, x, y, z, ry, rx] of cardSpecs) {
     const p = new THREE.PlaneGeometry(w, h);
@@ -712,20 +715,22 @@ export function createDutchBuildingMaterials(): {
     }
   }
 
-  // Two Dutch residential windows per 3.2 m x 3.0 m tile
-  for (const wx of [34, 150]) {
+  // Unequal window bays with a recessed lintel and sill.
+  for (const wx of [34, 162]) {
     const wy = 56;
-    const ww = 72;
+    const ww = wx === 34 ? 86 : 56;
     const wh = 104;
     // White wooden window frame (kozijn) + sill
+    wctx.fillStyle = '#666260';
+    wctx.fillRect(wx - 9, wy - 10, ww + 18, wh + 19);
     wctx.fillStyle = '#eceef0';
     wctx.fillRect(wx - 6, wy - 6, ww + 12, wh + 12);
     wctx.fillStyle = '#d0d5dd';
     wctx.fillRect(wx - 9, wy + wh + 4, ww + 18, 7);
     // Dark reflective window glass with subtle sky reflection gradient
     const g = wctx.createLinearGradient(wx, wy, wx, wy + wh);
-    g.addColorStop(0, '#3a5068');
-    g.addColorStop(0.55, '#243242');
+    g.addColorStop(0, '#8babc2');
+    g.addColorStop(0.55, '#48595a');
     g.addColorStop(1, '#18222e');
     wctx.fillStyle = g;
     wctx.fillRect(wx, wy, ww, wh);
@@ -828,16 +833,20 @@ function createG11SignTexture(): THREE.CanvasTexture {
 /** Procedural alpha-cutout grass / reed tuft texture for road verges and canal banks. */
 export function createGrassTuftTexture(withWildflowers = false): THREE.CanvasTexture {
   const c = document.createElement('canvas');
-  c.width = 128;
+  c.width = withWildflowers ? 512 : 128;
   c.height = 128;
   const ctx = c.getContext('2d')!;
   ctx.clearRect(0, 0, 128, 128);
   const rand = mulberry32(withWildflowers ? 6637 : 6619);
 
-  for (let i = 0; i < 78; i++) {
-    const bx = 26 + rand() * 76;
-    const h = (42 + rand() * 76) * (1 - Math.abs(bx - 64) / 100);
-    const lean = (bx - 64) * 0.5 + (rand() - 0.5) * 24;
+  const count = withWildflowers ? 740 : 78;
+  for (let i = 0; i < count; i++) {
+    const bx = withWildflowers ? 8 + rand() * 496 : 26 + rand() * 76;
+    const h = withWildflowers
+      ? (24 + rand() * 68) * (0.85 + 0.22 * Math.sin(bx * 0.06) + 0.16 * Math.sin(bx * 0.17)) *
+        Math.min(1, bx / 70, (512 - bx) / 70)
+      : (42 + rand() * 76) * (1 - Math.abs(bx - 64) / 100);
+    const lean = withWildflowers ? (rand() - 0.38) * 46 : (bx - 64) * 0.5 + (rand() - 0.5) * 24;
     const g = 135 + Math.floor(rand() * 75);
     const r = Math.floor(g * (0.68 + rand() * 0.18));
     const b = Math.floor(g * 0.45);
@@ -845,7 +854,7 @@ export function createGrassTuftTexture(withWildflowers = false): THREE.CanvasTex
     blade.addColorStop(0, '#46512b');
     blade.addColorStop(1, `rgb(${r},${g},${b})`);
     ctx.fillStyle = blade;
-    const width = 2 + rand() * 2;
+    const width = withWildflowers ? 0.7 + rand() * 1.6 : 2 + rand() * 2;
     ctx.beginPath();
     ctx.moveTo(bx - width, 128);
     ctx.quadraticCurveTo(bx + lean * 0.15 - width, 126 - h * 0.72, bx + lean, 126 - h);
@@ -853,12 +862,12 @@ export function createGrassTuftTexture(withWildflowers = false): THREE.CanvasTex
     ctx.fill();
 
     // Subtle golden-yellow Brabant roadside wildflowers (matching Oostelbeersedijk summer verges)
-    if (withWildflowers && i % 13 === 0) {
+    if (withWildflowers && i % 139 === 0) {
       const tx = bx + lean;
       const ty = 126 - h;
       ctx.fillStyle = rand() > 0.3 ? '#eab308' : '#fef08a';
       ctx.beginPath();
-      ctx.arc(tx, ty, 3.2 + rand() * 2.2, 0, Math.PI * 2);
+      ctx.arc(tx, ty, 1.3 + rand(), 0, Math.PI * 2);
       ctx.fill();
     }
   }

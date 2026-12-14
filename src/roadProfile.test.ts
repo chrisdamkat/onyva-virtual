@@ -51,6 +51,8 @@ describe('ROAD_PROFILE (baked PDOK BGT)', () => {
     expect(roadMaterialKey({ s0: 0, s1: 100, surface: 'asphalt', marking: 'regional80', width: 7.5, curbs: false })).toBe('asphalt_regional80');
     expect(roadMaterialKey({ s0: 0, s1: 100, surface: 'fietspad', marking: 'fietspad', width: 3.5, curbs: false })).toBe('fietspad');
     expect(roadMaterialKey(roadSegmentAt(ROAD_PROFILE, 8500))).toBe('fietspad_grey');
+    expect(roadMaterialKey(roadSegmentAt(ROAD_PROFILE, 36640))).toBe('asphalt_sandy');
+    expect(roadMaterialKey({ s0: 44271, s1: 44731, surface: 'fietspad', marking: 'fietspad', width: 3.5, curbs: false })).toBe('asphalt_sandy');
     expect(roadMaterialKey({ s0: 0, s1: 100, surface: 'klinkers', marking: 'urban', width: 6.0, curbs: true })).toBe('klinkers');
   });
 });
