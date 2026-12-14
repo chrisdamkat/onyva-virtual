@@ -528,6 +528,13 @@ function buildBrabantScenery(
   const hedges: HedgeItem[] = [];
   const edges: Array<{ s: number; x: number; y: number; z: number; yaw: number; height: number; tint: number }> = [];
   const edgeRand = mulberry32(4891);
+  const gardenRand = mulberry32(9031);
+  const paardseheide = (s: number) => s >= 36630 && s < 36900;
+  const rouwven = (s: number) => s >= 53390 && s < 53565;
+  const gardenAt = (side: number, halfW: number) => {
+    routeToWorld(sample, side * (halfW + 16), world);
+    return nearBuilding(world.x, world.z, 11);
+  };
 
   for (let s = Math.max(startS, WARMUP_BGT_MAX_S); s <= endS; s += 16) {
     sampleRoute(route, s, sample);
@@ -545,15 +552,33 @@ function buildBrabantScenery(
     for (const side of [-1, 1]) {
       const biome = roadsideBiome(s, side);
       if (raised || sample.radius < 85) continue;
-      if (biome === 'urban' && !roadSegmentAt(ROAD_PROFILE, s).curbs && edgeRand() < 0.78) {
-        const offset = side * (halfW + 2.5);
-        if (place(offset, 1.2) && !network.isNearRoad(world.x, world.z, 8.5) && !water.isWater(world.x, world.z, 8.5)) {
+      const garden = (biome === 'urban' || biome === 'farmland') && gardenAt(side, halfW);
+      if ((garden || biome === 'urban') && !roadSegmentAt(ROAD_PROFILE, s).curbs) {
+        const offset = side * (halfW + (biome === 'farmland' ? 6 : 3.4));
+        const len = garden ? 10 + gardenRand() * 5 : 8;
+        const lowGarden = s >= 15535 && s < 15625;
+        const clear = [-len / 2, 0, len / 2].every(along => {
+          routeToWorld(sample, offset, world);
+          const x = world.x + along * Math.sin(sample.heading);
+          const z = world.z - along * Math.cos(sample.heading);
+          return !network.isNearRoad(x, z, 2) && !water.isWater(x, z, 2) && !nearBuilding(x, z, 2);
+        });
+        if (clear && place(offset, 1.2)) {
           hedges.push({
-            s, x: world.x, y: world.y, z: world.z, rot: -sample.heading, lenScale: 1.02,
-            copper: edgeRand() < 0.2, height: 0.57 + edgeRand() * 0.36,
+            s, x: world.x, y: world.y, z: world.z, rot: -sample.heading, lenScale: len / 15.8,
+            copper: gardenRand() < 0.12, height: lowGarden ? 0.44 : 0.6 + gardenRand() * 0.4,
           });
+          for (let i = 0; i < (lowGarden ? 1 : 3); i++) {
+            const along = (gardenRand() - 0.5) * len;
+            const x = world.x + along * Math.sin(sample.heading) + side * 2 * Math.cos(sample.heading);
+            const z = world.z - along * Math.cos(sample.heading) + side * 2 * Math.sin(sample.heading);
+            if (nearBuilding(x, z, 2) || network.isNearRoad(x, z, 2) || water.isWater(x, z, 2)) continue;
+            shrubs.push({ s, x, y: sample.ground - 0.12, z, scaleX: 1 + gardenRand(),
+              scaleY: lowGarden ? 0.68 : 0.8 + gardenRand() * 1.2, yaw: gardenRand() * Math.PI, tint: gardenRand() });
+          }
         }
       }
+      if (paardseheide(s)) continue;
       if (biome !== 'forest' && biome !== 'farmland') continue;
       const woodland = biome === 'forest';
       const offset = side * (woodland ? 31 + edgeRand() * 12 : 95 + 13 * Math.sin(s / 125));
@@ -574,11 +599,15 @@ function buildBrabantScenery(
         });
       }
     }
-    const biome = biomeAt(ROUTE_ENV, s);
-    if (biome === 'forest') {
-      // Close-in Dutch avenue oaks + dense Kempen woods behind (3 rows deep) + roadside underbrush
-      for (const side of [-1, 1]) {
-        if (roadsideBiome(s, side) !== 'forest') continue;
+    for (const side of [-1, 1]) {
+      const biome = roadsideBiome(s, side);
+      if (paardseheide(s) || rouwven(s) || (s >= 24765 && s < 24875)) {
+        if (paardseheide(s) && side < 0) continue;
+        if (place(side * (halfW + 1.65 + rand() * 0.55), 1.2)) {
+          oaks.push({ s, x: world.x, y: world.y - 0.1, z: world.z, scale: 1.34 + rand() * 0.38,
+            tint: rand(), leanX: (rand() - 0.5) * 0.06, leanZ: (rand() - 0.5) * 0.06 });
+        }
+      } else if (biome === 'forest') {
         if (rand() > 0.14 && place(side * (halfW + 2.8 + rand() * 1.4), 1.4)) {
           oaks.push({
             s,
@@ -621,10 +650,7 @@ function buildBrabantScenery(
           else if (rand() < 0.28) birches.push(item);
           else oaks.push(item);
         }
-      }
-    } else if (biome === 'airport') {
-      // Scherpenering (Eindhoven Airport) matches real Street View: regular avenue oaks both sides + continuous trimmed hedge on right
-      for (const side of [-1, 1]) {
+      } else if (biome === 'airport') {
         if (place(side * (halfW + 2.4 + rand() * 0.7), 1.3)) {
           oaks.push({
             s,
@@ -637,22 +663,11 @@ function buildBrabantScenery(
             leanZ: (rand() - 0.5) * 0.05,
           });
         }
-      }
-      if (place(halfW + 5.0, 1.0)) {
-        hedges.push({
-          s,
-          x: world.x,
-          y: world.y,
-          z: world.z,
-          rot: -sample.heading,
-          lenScale: 1.05,
-          copper: false,
-          height: 1,
-        });
-      }
-    } else if (biome === 'farmland' || biome === 'heath') {
-      // Brabant rural avenues (like Broekeindsedijk): periodic close-in avenue oaks + occasional birches & hedgerow shrubs
-      for (const side of [-1, 1]) {
+        if (side > 0 && place(halfW + 5.0, 1.0)) {
+          hedges.push({ s, x: world.x, y: world.y, z: world.z, rot: -sample.heading,
+            lenScale: 1.05, copper: false, height: 1 });
+        }
+      } else if (biome === 'farmland' || biome === 'heath') {
         if (rand() < 0.58) continue;
         const closeAvenue = rand() < 0.55;
         const offset = side * (closeAvenue ? halfW + 2.6 + rand() * 1.6 : halfW + 8 + rand() * 20);
@@ -681,10 +696,7 @@ function buildBrabantScenery(
             tint: rand(),
           });
         }
-      }
-    } else if (biome === 'urban') {
-      // Street trees along village approaches
-      for (const side of [-1, 1]) {
+      } else if (biome === 'urban') {
         if (rand() < 0.68) continue;
         if (!place(side * (halfW + 3.0 + rand() * 4.5), 1.4)) continue;
         oaks.push({
@@ -707,6 +719,7 @@ function buildBrabantScenery(
   // Alternating young plantings in the gaps between mature avenue trees.
   const saplings: TreeItem[] = [];
   for (let s = Math.max(startS, WARMUP_BGT_MAX_S) + 8; s < endS; s += 16) {
+    if (paardseheide(s) || rouwven(s)) continue;
     sampleRoute(route, s, sample);
     if (Math.abs(sample.ele - sample.ground) > 0.15 || isOnDeck(ROUTE_STRUCTURES, s, 5)) continue;
     const side = Math.floor(s / 240) % 2 ? 1 : -1;
@@ -756,8 +769,8 @@ function buildBrabantScenery(
   addChunkedInstanced(group, oaks, foliage.oakCanopyGeo, foliage.oakLeafMat, 21, true, (t, i, inst, d) => {
     d.position.set(t.x, t.y, t.z);
     d.rotation.set(t.leanX, t.tint * Math.PI * 2, t.leanZ);
-    const spread = t.scale * (1.25 + 0.48 * t.tint);
-    d.scale.set(spread, t.scale * 1.15, spread);
+    const spread = t.scale * (1.42 + 0.55 * t.tint);
+    d.scale.set(spread, t.scale * 1.15, spread * (0.88 + 0.22 * Math.sin(t.s)));
     d.updateMatrix();
     inst.setMatrixAt(i, d.matrix);
     color.setHSL(0.24 + t.tint * 0.07, 0.31, 0.31 + t.tint * 0.12);
@@ -821,15 +834,17 @@ function buildBrabantScenery(
 
   // Route-wide chunked roadside grass & Brabant yellow-wildflower verge tufts (softens road-to-terrain edges)
   const vergeTufts: Array<{ s: number; x: number; y: number; z: number; scale: number; yaw: number; tint: number }> = [];
-  for (let s = Math.max(startS, WARMUP_BGT_MAX_S); s <= endS; s += 14) {
+  const grassRand = mulberry32(9137);
+  for (let s = Math.max(startS, WARMUP_BGT_MAX_S); s <= endS; s += 2.4) {
     if (isOnDeck(ROUTE_STRUCTURES, s, 4)) continue;
     if (roadSegmentAt(ROAD_PROFILE, s).curbs) continue;
     sampleRoute(route, s, sample);
     if (Math.abs(sample.ele - sample.ground) > 0.55) continue;
     const halfW = smoothRoadHalfWidthAt(ROAD_PROFILE, s);
     for (const side of [-1, 1]) {
-      if (rand() < 0.25) continue;
-      const lat = side * (halfW + 0.45 + rand() * 1.4);
+      const lush = rouwven(s) || Math.sin(s * 0.09 + side) + 0.6 * Math.cos(s * 0.17) > 0;
+      if (!lush && grassRand() < 0.54) continue;
+      const lat = side * (halfW + 0.46 + grassRand() * 0.88);
       routeToWorld(sample, lat, world);
       if (water.isWater(world.x, world.z, 0.5) || network.isNearRoad(world.x, world.z, 0.4)) continue;
       vergeTufts.push({
@@ -837,9 +852,9 @@ function buildBrabantScenery(
         x: world.x,
         y: vergeHeight(sample.ele, sample.ground, Math.abs(lat)),
         z: world.z,
-        scale: 0.65 + rand() * 0.6,
-        yaw: rand() * Math.PI,
-        tint: rand(),
+        scale: (lush ? 1 : 0.64) * (0.78 + grassRand() * 0.54),
+        yaw: -sample.heading + Math.PI / 2 + (grassRand() - 0.5) * 0.8,
+        tint: grassRand(),
       });
     }
   }
@@ -874,16 +889,16 @@ function buildBrabantScenery(
 
     const tuftMat = new THREE.MeshLambertMaterial({
       map: createGrassTuftTexture(true),
-      alphaTest: 0.35,
+      alphaTest: 0.48,
       side: THREE.DoubleSide,
     });
     addChunkedInstanced(group, vergeTufts, tuftGeo, tuftMat, 4, false, (t, i, inst, d) => {
       d.position.set(t.x, t.y - 0.03, t.z);
       d.rotation.set(0, t.yaw, 0);
-      d.scale.set(t.scale * 1.45, t.scale * 0.63, t.scale);
+      d.scale.set(t.scale * 3.4, t.scale * (rouwven(t.s) ? 1.17 : 0.63), t.scale * 0.74);
       d.updateMatrix();
       inst.setMatrixAt(i, d.matrix);
-      color.setHSL(0.24 + t.tint * 0.06, 0.34, 0.36 + t.tint * 0.10);
+      color.setHSL(0.16 + t.tint * 0.08, 0.32, 0.69 + t.tint * 0.15);
       inst.setColorAt(i, color);
     });
 
@@ -942,7 +957,7 @@ function buildBrabantScenery(
     }
     hedgeGeo.computeVertexNormals();
     addChunkedInstanced(group, hedges, hedgeGeo, hedgeMat, 10, false, (hg, i, inst, d) => {
-      d.position.set(hg.x, hg.y + 0.81 * hg.height - 0.16, hg.z);
+      d.position.set(hg.x, hg.y + 0.81 * hg.height - 0.29, hg.z);
       d.rotation.set(0, hg.rot, 0);
       d.scale.set(1, hg.height, hg.lenScale);
       d.updateMatrix();
@@ -1111,7 +1126,7 @@ function buildBrabantScenery(
     const raised = Math.abs(sample.ele - sample.ground) > 0.4;
 
     if ((biome === 'farmland' || biome === 'heath') && !raised) {
-      if (s % 168 < 24) {
+      if (s % 168 < 24 && !rouwven(s) && !paardseheide(s)) {
         const side: -1 | 1 = (Math.floor(s / 168) % 2 === 0 ? 1 : -1);
         const lat = side * (halfW + 1.35);
         routeToWorld(sample, lat, world);
@@ -1170,8 +1185,10 @@ function buildBrabantScenery(
   for (let s = Math.max(startS, WARMUP_BGT_MAX_S); s < endS; s += 11.2) {
     const side = Math.floor(s / 180) % 3 - 1;
     if (!side || roadsideBiome(s, side) !== 'farmland' || isOnDeck(ROUTE_STRUCTURES, s, 8)) continue;
+    if (paardseheide(s) || rouwven(s)) continue;
     sampleRoute(route, s, sample);
     if (sample.radius < 150 || Math.abs(sample.ele - sample.ground) > 0.15) continue;
+    if (gardenAt(side, smoothRoadHalfWidthAt(ROAD_PROFILE, s))) continue;
     routeToWorld(sample, side * 9, world);
     if (network.isNearRoad(world.x, world.z, 6) || water.isWater(world.x, world.z, 6) || nearBuilding(world.x, world.z, 6)) continue;
     pasturePosts.push({ s, x: world.x, y: sample.ground - 0.1, z: world.z, h: sample.heading });

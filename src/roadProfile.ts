@@ -105,6 +105,7 @@ export type RoadMaterialKey =
   | 'fietspad_grey'
   | 'asphalt_rural60'
   | 'asphalt_lane'
+  | 'asphalt_sandy'
   | 'asphalt_regional80'
   | 'asphalt_cyclelane'
   | 'asphalt_urban'
@@ -120,6 +121,8 @@ export function routeSurfaceAt(seg: RoadSegment, s: number): RoadSurface {
 
 export function roadMaterialKey(seg: RoadSegment): RoadMaterialKey {
   if (seg.surface === 'fietspad') {
+    // Stroomkesberg: the path left of the marked motor road is grey and unmarked.
+    if (seg.s0 < 44305 && seg.s1 > 44305) return 'asphalt_sandy';
     // The separate Eindhovensedijk path alongside the road to the A58 has grey paving.
     return seg.s0 < 8500 && seg.s1 > 8500 ? 'fietspad_grey' : 'fietspad';
   }
@@ -131,6 +134,8 @@ export function roadMaterialKey(seg: RoadSegment): RoadMaterialKey {
   if (seg.marking === 'cyclelane') return 'asphalt_cyclelane';
   if (seg.marking === 'urban') return 'asphalt_urban';
   // Kampsesteeg and Heikesestraat: narrow country lanes have no painted edge lines.
-  if (seg.marking === 'rural60' && !seg.curbs && seg.width <= 4.5) return 'asphalt_lane';
+  if (seg.marking === 'rural60' && !seg.curbs && seg.width <= 4.5) {
+    return seg.width <= 3.5 ? 'asphalt_sandy' : 'asphalt_lane';
+  }
   return 'asphalt_rural60';
 }

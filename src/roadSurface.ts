@@ -297,6 +297,7 @@ const MATERIAL_KEYS: readonly RoadMaterialKey[] = [
   'fietspad_grey',
   'asphalt_rural60',
   'asphalt_lane',
+  'asphalt_sandy',
   'asphalt_regional80',
   'asphalt_cyclelane',
   'asphalt_urban',
@@ -370,6 +371,24 @@ export function createRoadMaterialPalette(maxAnisotropy: number): RoadMaterialPa
     }
   });
 
+  const sandyMap = makeAlbedo((ctx) => {
+    paintAsphaltBase(ctx, size, [104, 100, 92], 106);
+    const rand = mulberry32(125);
+    for (const side of [-1, 1]) {
+      for (let y = 0; y < size; y++) {
+        const phase = y * 2 * Math.PI / size;
+        const edge = 33 + 7 * Math.sin(phase * 2 + side) + 4 * Math.cos(phase * 5) + rand() * 6;
+        const x = side < 0 ? 0 : size;
+        ctx.fillStyle = 'rgba(157,133,96,0.60)';
+        ctx.fillRect(x, y, -side * edge, 1);
+        for (let i = 0; i < 18; i++) {
+          ctx.fillStyle = rand() < 0.5 ? '#73664c' : '#ad9b77';
+          ctx.fillRect(x - side * rand() * (edge + 9), y, 1 + rand() * 2, 1);
+        }
+      }
+    }
+  });
+
   // 2. Dutch 80 km/h regional road: darker asphalt, solid edge lines + double white center line
   const regional80Map = makeAlbedo((ctx) => {
     paintAsphaltBase(ctx, size, [46, 50, 56], 202);
@@ -382,9 +401,9 @@ export function createRoadMaterialPalette(maxAnisotropy: number): RoadMaterialPa
 
   // 3. Dutch road with red fietsstrook shoulders + dashed inner lines
   const cyclelaneMap = makeAlbedo((ctx) => {
-    paintAsphaltBase(ctx, size, [52, 56, 62], 303);
+    paintAsphaltBase(ctx, size, [84, 82, 78], 303);
     // Red-oxide cycle lanes on both sides
-    ctx.fillStyle = 'rgba(143, 77, 69, 0.74)';
+    ctx.fillStyle = 'rgba(151, 91, 80, 0.65)';
     ctx.fillRect(0, 0, 122, size);
     ctx.fillRect(size - 122, 0, 122, size);
     drawDashedLine(ctx, 122, 7, size, 64, 64, '#deddd5');
@@ -442,6 +461,7 @@ export function createRoadMaterialPalette(maxAnisotropy: number): RoadMaterialPa
     fietspad_grey: makeMat(greyPathMap, sharedAsphalt.normal, sharedAsphalt.roughness, 1, 0.31),
     asphalt_rural60: makeMat(rural60Map, sharedAsphalt.normal, sharedAsphalt.roughness, 0.96, 0.38),
     asphalt_lane: makeMat(laneMap, sharedAsphalt.normal, sharedAsphalt.roughness, 0.98, 0.32),
+    asphalt_sandy: makeMat(sandyMap, sharedAsphalt.normal, sharedAsphalt.roughness, 1, 0.32),
     asphalt_regional80: makeMat(regional80Map, sharedAsphalt.normal, sharedAsphalt.roughness, 0.86, 0.65),
     asphalt_cyclelane: makeMat(cyclelaneMap, sharedAsphalt.normal, sharedAsphalt.roughness, 0.9, 0.7),
     asphalt_urban: makeMat(urbanMap, sharedAsphalt.normal, sharedAsphalt.roughness, 0.92, 0.7),
@@ -553,8 +573,8 @@ function buildAdaptiveStations(route: Route, startS: number, endS: number): Arra
     const seg = roadSegmentAt(ROAD_PROFILE, s);
     let matKey = roadMaterialKey(seg);
     // Rouwven and the airport approach have red fietssuggestiestroken on both sides.
-    if ((biomeAt(ROUTE_ENV, s) === 'airport' || s >= 53480) &&
-        (matKey === 'asphalt_rural60' || matKey === 'asphalt_lane')) {
+    if ((biomeAt(ROUTE_ENV, s) === 'airport' || s >= 53390) &&
+        (matKey === 'asphalt_rural60' || matKey === 'asphalt_lane' || matKey === 'asphalt_sandy')) {
       matKey = 'asphalt_cyclelane';
     }
     // The Achterste Heistraat farm frontage is unmarked asphalt, not the adjacent brick intersection.
@@ -813,6 +833,7 @@ function addRoadChunk(
   // Low grassy drainage banks share the verge draw call. Break the strip at crossings and real waterways.
   for (const side of [-1, 1]) {
     let previous = -1;
+    let previousGround = 0;
     for (const st of stations) {
       const cos = Math.cos(st.heading);
       const sin = Math.sin(st.heading);
@@ -821,7 +842,7 @@ function addRoadChunk(
       if (st.curbs || roadsideBiome(st.s, side) !== 'farmland' || Math.abs(st.ground - st.ele) > 0.05 ||
           isOnDeck(ROUTE_STRUCTURES, st.s, 8) || ROAD_NETWORK.isNearRoad(cx, cz, 3.5) || water.isWater(cx, cz, 3.5)) {
         if (previous >= 0) {
-          for (let k = 0; k < bankProfile.length; k++) vergePos[(previous + k) * 3 + 1] = st.ground + TERRAIN_OFFSET_M;
+          for (let k = 0; k < bankProfile.length; k++) vergePos[(previous + k) * 3 + 1] = previousGround + TERRAIN_OFFSET_M;
         }
         previous = -1;
         continue;
@@ -845,6 +866,7 @@ function addRoadChunk(
         }
       }
       previous = base;
+      previousGround = st.ground;
     }
   }
 

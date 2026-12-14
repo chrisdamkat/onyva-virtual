@@ -48,7 +48,11 @@ export function roadsideBiome(s: number, side: number): BiomeType {
   if ((s >= 20475 && s < 20600) || (s >= 21750 && s < 21875) || (s >= 30240 && s < 30360)) {
     return side < 0 ? 'forest' : 'farmland';
   }
-  if (s >= 24710 && s < 24800) return side < 0 ? 'farmland' : 'urban';
+  if (s >= 24765 && s < 24875) return 'urban';
+  if ((s >= 24710 && s < 24765) || (s >= 15535 && s < 15625)) return side < 0 ? 'farmland' : 'urban';
+  if (s >= 36630 && s < 36900) return 'farmland';
+  if (s >= 44275 && s < 44400) return side < 0 ? 'forest' : 'farmland';
+  if (s >= 53390 && s < 53565) return side < 0 ? 'farmland' : 'urban';
   return biomeAt(ROUTE_ENV, s);
 }
 

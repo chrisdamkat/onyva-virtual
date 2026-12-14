@@ -7,6 +7,26 @@ import { buildRoute, sampleRoute, type GpxPoint } from './route.ts';
 import { isOnDeck } from './structureMeshes.ts';
 import { ROUTE_STRUCTURES, VIADUCT_CLEARANCE_M, VIADUCT_DECK_M, applyStructures, rampLength, type RouteStructure } from './structures.ts';
 import { RouteHeightField, VERGE_INNER_M, VERGE_OUTER_M, vergeHeight } from './terrain.ts';
+import { gableSlopes } from './warmupBgt.ts';
+
+describe('mapped farm roofs', () => {
+  it('preserves a recessed footprint and joins both slopes at the same ridge', () => {
+    const outline = [[0, 0], [15, 0], [15, 8], [4, 8], [4, 6], [0, 6]]
+      .map(([x, y]) => new THREE.Vector2(x, y).rotateAround(new THREE.Vector2(), 0.63));
+    const roof = gableSlopes(outline, false)!;
+    const area = roof.slopes.reduce((sum, slope) => sum + Math.abs(THREE.ShapeUtils.area(slope)), 0);
+    expect(area).toBeCloseTo(112);
+    const ridge = roof.slopes[0].filter(p => roof.slopes[1].some(q => q.equals(p)));
+    expect(ridge).toHaveLength(2);
+    expect(roof.height(ridge[0])).toBeCloseTo(roof.height(ridge[1]));
+    expect(roof.height(ridge[0])).toBeGreaterThan(roof.height(outline[0]));
+  });
+
+  it('does not bridge a courtyard that splits the ridge', () => {
+    const outline = [[0, 0], [20, 0], [20, 8], [11, 8], [11, 2], [9, 2], [9, 8], [0, 8]];
+    expect(gableSlopes(outline.map(([x, y]) => new THREE.Vector2(x, y)), true)).toBeNull();
+  });
+});
 
 function straightRoute(lengthKm: number, ele: (km: number) => number) {
   const pts: GpxPoint[] = [];

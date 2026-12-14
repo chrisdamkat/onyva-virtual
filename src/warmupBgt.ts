@@ -257,6 +257,42 @@ export function buildWarmupBgtScenery(
   return group;
 }
 
+/** Split a mostly rectangular footprint into two roof slopes without roofing over recesses. */
+export function gableSlopes(contour: THREE.Vector2[], hall: boolean) {
+  let axis = new THREE.Vector2();
+  for (let i = 0; i < contour.length; i++) {
+    const edge = contour[(i + 1) % contour.length].clone().sub(contour[i]);
+    if (edge.lengthSq() > axis.lengthSq()) axis = edge;
+  }
+  axis.normalize();
+  const cross = new THREE.Vector2(-axis.y, axis.x);
+  const along = contour.map(p => p.dot(axis));
+  const across = contour.map(p => p.dot(cross));
+  const length = Math.max(...along) - Math.min(...along);
+  const width = Math.max(...across) - Math.min(...across);
+  if (width < 1 || Math.abs(THREE.ShapeUtils.area(contour)) < 0.74 * length * width) return null;
+  const mid = Math.min(...across) + width / 2;
+  const rise = Math.min(3.6, width * (hall ? 0.18 : 0.39));
+  const height = (p: THREE.Vector2) => rise * Math.max(0, 1 - 2 * Math.abs(p.dot(cross) - mid) / width);
+  const slopes: THREE.Vector2[][] = [[], []];
+  let crossings = 0;
+  for (let i = 0; i < contour.length; i++) {
+    const j = (i + 1) % contour.length;
+    const a = across[i] - mid;
+    const b = across[j] - mid;
+    if (Math.abs(a) < 0.001) return null;
+    slopes[a < 0 ? 0 : 1].push(contour[i]);
+    if (a * b < 0) {
+      const ridge = contour[i].clone().lerp(contour[j], a / (a - b));
+      slopes[0].push(ridge);
+      slopes[1].push(ridge);
+      crossings++;
+    }
+  }
+  // Multiple disconnected pieces on one side need a different roof structure.
+  return crossings === 2 ? { slopes, height, axis, cross } : null;
+}
+
 function addBuildings(
   group: THREE.Group,
   batch: RawBgtBuilding[],
@@ -303,17 +339,19 @@ function addBuildings(
     const station = ni * route.step;
     const rural = station > WARMUP_BGT_MAX_S && biomeAt(ROUTE_ENV, station) !== 'urban';
     const hall = bldg.h >= 9;
-    const eaves = rural ? (hall ? 4.6 : Math.min(3.7, bldg.h)) : bldg.h;
+    // The two-storey house beyond the driveways at 7 Lopensestraat.
+    const lopenseHouse = Math.hypot(cx + 7497, cz + 8683) < 3;
+    const eaves = rural && !lopenseHouse ? (hall ? 4.6 : Math.min(3.7, bldg.h)) : bldg.h;
     const eaveY = groundY + eaves;
     const plaster = Math.abs(station - 24755) < 15 && bldg.h === 7.4;
-    const wallColorHex = plaster ? 0xfff8ee : brickPalette[Math.floor(rand() * brickPalette.length)];
+    const wallColorHex = plaster ? 0xfff8ee : lopenseHouse ? 0xbba58d : brickPalette[Math.floor(rand() * brickPalette.length)];
     tmpCol.setHex(wallColorHex);
 
     // Extrude footprint perimeter walls with metric facade UVs (3.2 m wide x 3.0 m floor height)
     for (let i = 0; i < contour.length; i++) {
       const j = (i + 1) % contour.length;
       const edgeLen = Math.hypot(contour[j].x - contour[i].x, contour[j].y - contour[i].y);
-      const uLen = Math.max(1, Math.round(edgeLen / (hall ? 26 : 4.6)));
+      const uLen = Math.max(1, Math.round(edgeLen / (hall ? 26 : 5.4)));
       const vLen = hall ? 1 : Math.round(eaves / 3.0);
       const positions = hall ? shedPos : wallPos;
       const wb = positions.length / 3;
@@ -323,7 +361,9 @@ function addBuildings(
         contour[j].x, eaveY, contour[j].y,
         contour[i].x, eaveY, contour[i].y,
       );
-      (hall ? shedUv : wallUv).push(0, 0, uLen, 0, uLen, vLen, 0, vLen);
+      // Small returns are brickwork or plain siding, not compressed pairs of windows or doors.
+      const u = edgeLen < (hall ? 8 : 2.8) ? (hall ? 0.06 : 0.09) : uLen;
+      (hall ? shedUv : wallUv).push(0, 0, u, 0, u, vLen, 0, vLen);
       (hall ? shedIdx : wallIdx).push(wb, wb + 1, wb + 2, wb, wb + 2, wb + 3);
       if (hall) continue;
       for (let k = 0; k < 4; k++) {
@@ -332,28 +372,39 @@ function addBuildings(
       }
     }
 
-    // Gables on rectangles, hipped roofs where the centre sees every edge, flat roofs otherwise.
-    const roofColorHex = hall || plaster ? 0x505963 : roofPalette[Math.floor(rand() * roofPalette.length)];
+    const roofColorHex = hall || plaster ? 0x505963 : lopenseHouse ? 0x994f39 : roofPalette[Math.floor(rand() * roofPalette.length)];
     tmpCol.setHex(roofColorHex);
     const winding = Math.sign(THREE.ShapeUtils.area(contour));
-    if (contour.length === 4 && contour.every((p, i) => {
-      const prev = contour[(i + 3) % 4];
-      const next = contour[(i + 1) % 4];
-      return Math.abs((prev.x - p.x) * (next.x - p.x) + (prev.y - p.y) * (next.y - p.y)) <
-        0.12 * p.distanceTo(prev) * p.distanceTo(next);
-    })) {
-      const [a, b, c, d] = contour;
-      const shortFirst = a.distanceTo(b) < b.distanceTo(c);
-      const [p, q, r, t] = shortFirst ? [a, b, c, d] : [b, c, d, a];
-      const rise = Math.min(3.6, p.distanceTo(q) * (hall ? 0.18 : 0.43));
-      const base = roofPos.length / 3;
-      for (const pt of [p, q, r, t, p.clone().lerp(q, 0.5), r.clone().lerp(t, 0.5)]) {
-        const ridge = roofPos.length / 3 >= base + 4;
-        roofPos.push(pt.x, eaveY + (ridge ? rise : 0), pt.y);
-        roofUv.push(pt.x / 2.4, pt.y / 2.4);
-        roofCol.push(tmpCol.r, tmpCol.g, tmpCol.b);
+    const gable = rural || contour.length === 4 ? gableSlopes(contour, hall) : null;
+    if (gable) {
+      const brick = new THREE.Color(wallColorHex);
+      for (const slope of gable.slopes) {
+        const base = roofPos.length / 3;
+        for (const pt of slope) {
+          roofPos.push(pt.x, eaveY + gable.height(pt), pt.y);
+          roofUv.push(pt.dot(gable.axis) / 2.4, pt.dot(gable.cross) / 2.4);
+          roofCol.push(tmpCol.r, tmpCol.g, tmpCol.b);
+        }
+        for (const [a, b, c] of THREE.ShapeUtils.triangulateShape(slope, [])) {
+          roofIdx.push(base + a, base + c, base + b);
+        }
+        for (let i = 0; i < slope.length; i++) {
+          const p = slope[i], q = slope[(i + 1) % slope.length];
+          if (!contour.includes(p) && !contour.includes(q)) continue;
+          const hp = gable.height(p), hq = gable.height(q);
+          if (Math.max(hp, hq) < 0.001) continue;
+          const pos = hall ? shedPos : wallPos;
+          const idx = hall ? shedIdx : wallIdx;
+          const w = pos.length / 3;
+          pos.push(p.x, eaveY, p.y, q.x, eaveY, q.y, q.x, eaveY + hq, q.y, p.x, eaveY + hp, p.y);
+          // Sample only unbroken brick below the sills or corrugation above the shed doors.
+          const v = hall ? 0.74 : 0.02;
+          (hall ? shedUv : wallUv).push(0, v, 1, v, 1, v + hq * 0.06, 0, v + hp * 0.06);
+          if (hq > 0.001) idx.push(w, w + 1, w + 2);
+          if (hp > 0.001) idx.push(w, w + 2, w + 3);
+          if (!hall) for (let k = 0; k < 4; k++) wallCol.push(brick.r, brick.g, brick.b);
+        }
       }
-      for (const k of [0, 1, 4, 2, 3, 5, 1, 2, 5, 1, 5, 4, 3, 0, 4, 3, 4, 5]) roofIdx.push(base + k);
     } else if ((rural || !hall) && contour.length <= 12 && contour.every((p, i) => {
       const q = contour[(i + 1) % contour.length];
       return ((q.x - p.x) * (cz - p.y) - (q.y - p.y) * (cx - p.x)) * winding >= 0;
