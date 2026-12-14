@@ -130,6 +130,8 @@ export function routeMaterialAt(seg: RoadSegment, s: number): RoadMaterialKey {
   if (s < 100) return 'asphalt_urban';
   if (s < 1211) return 'park_path';
   if (s >= 3260 && s <= 3420) return 'underpass';
+  if (s >= 43970 && s < 44270) return 'asphalt_urban';
+  if (s >= 36440 && s < 36630) return 'asphalt_sandy';
   if (s >= 4270 && s <= 4480) return 'fietspad_grey';
   if (s >= 9740 && s < 10090) return 'asphalt_urban';
   if ((s >= 11355 && s < 11420) || (s >= 27765 && s <= 27820)) return 'asphalt_urban';

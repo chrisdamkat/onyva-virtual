@@ -195,6 +195,10 @@ function applyFoliageWindShader(mat: THREE.MeshLambertMaterial, amp: number, cac
         #ifdef USE_INSTANCING
           instOrigin = vec3(instanceMatrix[3][0], instanceMatrix[3][1], instanceMatrix[3][2]);
         #endif
+        // Vary the crown by tree, not by card, so neighbouring planes stay joined.
+        float shape = sin(dot(instOrigin.xz, vec2(0.63, 1.77)));
+        transformed.y += shape * windH * (position.x * 0.32 + position.z * 0.16);
+        transformed.x += shape * windH * windH * 0.65;
         float phase = uWindTime * 1.45 + instOrigin.x * 0.17 + instOrigin.z * 0.13 + position.x * 0.4;
         transformed.x += sin(phase) * ${amp.toFixed(3)} * windH * windH;
         transformed.z += cos(phase * 0.83) * ${(amp * 0.65).toFixed(3)} * windH * windH;`,
@@ -487,7 +491,15 @@ export function getFoliageResources(): FoliageResources {
   b2.rotateZ(-0.42);
   b2.rotateY(0.9);
   b2.translate(0.46, 4.85, -0.18);
-  const oakTrunkGeo = mergeTexturedGeometries([mainStem, b1, b2]);
+  const limbs = [mainStem, b1, b2];
+  for (const [x, y, z, base] of [[1.9, 4.5, 0.42, 2.7], [-1.6, 4.2, -1.05, 2.9], [0.1, 5.2, 1.7, 3.5]]) {
+    const axis = new THREE.Vector3(x, y - base, z);
+    const limb = new THREE.CylinderGeometry(0.035, 0.115, axis.length(), 4, 1, true);
+    limb.applyQuaternion(new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), axis.normalize()));
+    limb.translate(x / 2, (y + base) / 2, z / 2);
+    limbs.push(limb);
+  }
+  const oakTrunkGeo = mergeTexturedGeometries(limbs);
 
   // Smaller outer sprays break up the silhouette of the central canopy.
   const oakPlanes: THREE.BufferGeometry[] = [];
@@ -527,7 +539,7 @@ export function getFoliageResources(): FoliageResources {
     const cols = new Float32Array(pAttr.count * 3);
     for (let i = 0; i < pAttr.count; i++) {
       const h = Math.max(0, Math.min(1, (pAttr.getY(i) - 3.2) / 5.4));
-      const ao = 0.54 + h * 0.58;
+      const ao = 0.39 + h * 0.68;
       cols[i * 3] = ao * (0.96 + h * 0.08);
       cols[i * 3 + 1] = ao;
       cols[i * 3 + 2] = ao * 0.92;
@@ -826,6 +838,46 @@ function createG11SignTexture(): THREE.CanvasTexture {
   ctx.stroke();
 
   const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+/** A repeating stand of maize with arching leaves and sparse tassels. */
+export function createMaizeTexture(): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 512;
+  canvas.height = 192;
+  const ctx = canvas.getContext('2d')!;
+  const rand = mulberry32(4517);
+  for (let i = 0; i < 52; i++) {
+    const x = rand() * 512;
+    const tip = 12 + rand() * 35;
+    ctx.strokeStyle = i < 26 ? '#536c2f' : '#94a348';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(x, 192);
+    ctx.lineTo(x, tip);
+    ctx.stroke();
+    if (rand() < 0.42) {
+      ctx.strokeStyle = '#c8b976';
+      ctx.beginPath();
+      ctx.moveTo(x, tip);
+      ctx.lineTo(x + 3, tip - 11);
+      ctx.stroke();
+    }
+    for (let j = 0; j < 10; j++) {
+      const y = 188 - (188 - tip) * j / 11;
+      const dx = (j % 2 ? 1 : -1) * (17 + rand() * 28);
+      const lift = 24 + rand() * 38;
+      ctx.fillStyle = i < 26 ? '#384c21' : j < 4 ? '#4a6125' : rand() < 0.5 ? '#829d39' : '#a1af51';
+      ctx.beginPath();
+      ctx.moveTo(x, y);
+      ctx.quadraticCurveTo(x + dx / 2, y - lift, x + dx, y - lift * 0.4);
+      ctx.quadraticCurveTo(x + dx / 2, y - lift + 16, x, y);
+      ctx.fill();
+    }
+  }
+  const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
   return tex;
 }

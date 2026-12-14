@@ -44,6 +44,7 @@ export function biomeAt(env: RouteEnvironment, s: number): BiomeType {
 
 /** Street View shows a field opposite a wooded bank on these otherwise single-biome stretches. */
 export function roadsideBiome(s: number, side: number): BiomeType {
+  if (s >= 43970 && s < 44270) return 'forest';
   if (s >= 17650 && s < 17925) return side < 0 ? 'farmland' : 'forest';
   if ((s >= 20475 && s < 20600) || (s >= 21750 && s < 21875) || (s >= 30240 && s < 30360)) {
     return side < 0 ? 'forest' : 'farmland';

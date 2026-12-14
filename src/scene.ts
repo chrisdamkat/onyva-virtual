@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { AerialTerrainLayer } from './aerialTerrain.ts';
+import { fieldAt } from './fields.ts';
 import { ROUTE_ENV, biomeAt, roadsideBiome, type BiomeType } from './environment.ts';
 import { buildOnyvaRoadsideBanners } from './onyvaBanners.ts';
 import {
@@ -12,6 +13,7 @@ import {
   createHedgeTexture,
   createHorizonTreeline,
   createKnooppuntSignTexture,
+  createMaizeTexture,
   createSkyDome,
   getFoliageResources,
 } from './environmentPolish.ts';
@@ -563,7 +565,7 @@ function buildBrabantScenery(
       routeToWorld(sample, offset, world);
       world.y = sample.ground;
       return !network.isNearRoad(world.x, world.z, margin) && !water.isWater(world.x, world.z, 2.2) &&
-        !nearBuilding(world.x, world.z, margin);
+        !nearBuilding(world.x, world.z, margin) && !fieldAt(world.x, world.z);
     };
 
     for (const side of [-1, 1]) {
@@ -602,7 +604,8 @@ function buildBrabantScenery(
       routeToWorld(sample, offset, world);
       const ni = heightField.nearestIndex(world.x, world.z);
       if (ni < 0 || Math.hypot(route.x[ni] - world.x, route.z[ni] - world.z) < 19) continue;
-      if (network.isNearRoad(world.x, world.z, 14) || water.isWater(world.x, world.z, 14) || nearBuilding(world.x, world.z, 14)) continue;
+      if (network.isNearRoad(world.x, world.z, 14) || water.isWater(world.x, world.z, 14) ||
+          nearBuilding(world.x, world.z, 14) || fieldAt(world.x, world.z)) continue;
       edges.push({
         s, x: world.x, y: route.groundEle[ni] - 1, z: world.z,
         yaw: -sample.heading + Math.PI / 2 + (edgeRand() - 0.5) * 0.45,
@@ -618,7 +621,7 @@ function buildBrabantScenery(
     }
     for (const side of [-1, 1]) {
       const biome = roadsideBiome(s, side);
-      if (paardseheide(s) || rouwven(s) || (s >= 24765 && s < 24875)) {
+      if (paardseheide(s) || rouwven(s) || (s >= 24765 && s < 24875) || (s >= 36440 && s < 36585)) {
         if (paardseheide(s) && side < 0) continue;
         if (place(side * (halfW + 1.65 + rand() * 0.55), 1.2)) {
           oaks.push({ s, x: world.x, y: world.y - 0.1, z: world.z, scale: 1.34 + rand() * 0.38,
@@ -631,7 +634,7 @@ function buildBrabantScenery(
             x: world.x,
             y: world.y,
             z: world.z,
-            scale: 0.95 + rand() * 0.45,
+            scale: 1.19 + rand() * 0.52,
             tint: rand(),
             leanX: (rand() - 0.5) * 0.08,
             leanZ: (rand() - 0.5) * 0.08,
@@ -736,13 +739,14 @@ function buildBrabantScenery(
   // Alternating young plantings in the gaps between mature avenue trees.
   const saplings: TreeItem[] = [];
   for (let s = Math.max(startS, WARMUP_BGT_MAX_S) + 8; s < endS; s += 16) {
-    if (paardseheide(s) || rouwven(s)) continue;
+    if (paardseheide(s) || rouwven(s) || (s >= 36440 && s < 36585)) continue;
     sampleRoute(route, s, sample);
     if (Math.abs(sample.ele - sample.ground) > 0.15 || isOnDeck(ROUTE_STRUCTURES, s, 5)) continue;
     const side = Math.floor(s / 240) % 2 ? 1 : -1;
     if (roadsideBiome(s, side) !== 'farmland' || roadSegmentAt(ROAD_PROFILE, s).curbs) continue;
     routeToWorld(sample, side * (smoothRoadHalfWidthAt(ROAD_PROFILE, s) + 1.8), world);
-    if (network.isNearRoad(world.x, world.z, 1.1) || water.isWater(world.x, world.z, 1.2) || nearBuilding(world.x, world.z, 1)) continue;
+    if (network.isNearRoad(world.x, world.z, 1.1) || water.isWater(world.x, world.z, 1.2) ||
+        nearBuilding(world.x, world.z, 1) || fieldAt(world.x, world.z)) continue;
     saplings.push({
       s, x: world.x, y: sample.ground - 0.09, z: world.z,
       scale: 0.42 + edgeRand() * 0.14, tint: edgeRand(), leanX: 0, leanZ: 0,
@@ -761,6 +765,63 @@ function buildBrabantScenery(
     });
     birches.push(...saplings);
   }
+
+  // Fill the gaps between mature trees with staggered saplings and low forest-floor cover.
+  const woodRand = mulberry32(478);
+  for (let s = Math.max(startS, WARMUP_BGT_MAX_S) + 8; s < endS; s += 8) {
+    sampleRoute(route, s, sample);
+    if (Math.abs(sample.ele - sample.ground) > 0.15 || sample.radius < 60) continue;
+    for (const side of [-1, 1]) {
+      if (roadsideBiome(s, side) !== 'forest') continue;
+      for (const offset of [4.25, 8, 14, 22]) {
+        routeToWorld(sample, side * (offset + woodRand() * offset * 0.34), world);
+        if (fieldAt(world.x, world.z) || nearBuilding(world.x, world.z, 2) ||
+            network.isNearRoad(world.x, world.z, 1.4) || water.isWater(world.x, world.z, 1)) continue;
+        const spot = { s, x: world.x, y: sample.ground - 0.16, z: world.z };
+        if (offset >= 8 && woodRand() > 0.45) {
+          const trees = woodRand() > 0.45 ? birches : pines;
+          trees.push({ ...spot, scale: 0.76 + woodRand() * 0.7, tint: woodRand(),
+            leanX: (woodRand() - 0.5) * 0.16, leanZ: (woodRand() - 0.5) * 0.16 });
+        } else {
+          shrubs.push({ ...spot, scaleX: offset === 4.25 ? 0.95 : 2.35, scaleY: 0.22 + woodRand() * offset * 0.1,
+            yaw: woodRand() * Math.PI, tint: woodRand() });
+        }
+      }
+    }
+  }
+
+  const crops = [];
+  const cropRand = mulberry32(812);
+  for (let s = Math.max(startS, WARMUP_BGT_MAX_S); s < endS; s += 4) {
+    sampleRoute(route, s, sample);
+    if (Math.abs(sample.ele - sample.ground) > 0.2 || sample.radius < 85) continue;
+    for (const side of [-1, 1]) {
+      for (const offset of [9, 13, 19, 28, 41, 60]) {
+        routeToWorld(sample, side * (offset + cropRand() * 1.6), world);
+        const { x, z } = world;
+        const field = fieldAt(x, z);
+        if (field?.crop !== 'maize' || nearBuilding(x, z, 3) ||
+            network.isNearRoad(x, z, 3) || water.isWater(x, z, 3)) continue;
+        const yaw = -sample.heading + Math.PI / 2 + (cropRand() - 0.5) * 0.85;
+        const dx = 2.8 * Math.cos(yaw);
+        const dz = -2.8 * Math.sin(yaw);
+        if (fieldAt(x - dx, z - dz) !== field || fieldAt(x + dx, z + dz) !== field) continue;
+        const ground = heightField.terrainAt(x, z, heightField.nearestIndex(x, z), sample.ground);
+        crops.push({ s, x, z, y: ground - 0.14, yaw,
+          height: 1.8 + cropRand() * 0.5, light: 0.68 + cropRand() * 0.32 });
+      }
+    }
+  }
+  const cropGeo = new THREE.PlaneGeometry(5.6, 1).translate(0, 0.5, 0);
+  const cropMat = new THREE.MeshLambertMaterial({ map: createMaizeTexture(), side: THREE.DoubleSide, alphaTest: 0.42 });
+  addChunkedInstanced(group, crops, cropGeo, cropMat, 4, false, (t, i, inst, d) => {
+    d.position.set(t.x, t.y, t.z);
+    d.rotation.set(0, t.yaw, 0);
+    d.scale.set(1, t.height, 1);
+    d.updateMatrix();
+    inst.setMatrixAt(i, d.matrix);
+    inst.setColorAt(i, color.setScalar(t.light));
+  });
 
   const edgeGeo = new THREE.PlaneGeometry(26, 1);
   edgeGeo.translate(0, 0.5, 0);
@@ -790,7 +851,7 @@ function buildBrabantScenery(
     d.scale.set(spread, t.scale * 1.15, spread * (0.88 + 0.22 * Math.sin(t.s)));
     d.updateMatrix();
     inst.setMatrixAt(i, d.matrix);
-    color.setHSL(0.24 + t.tint * 0.07, 0.31, 0.31 + t.tint * 0.12);
+    color.setHSL(0.235 + t.tint * 0.075, 0.24, 0.245 + t.tint * 0.10);
     inst.setColorAt(i, color);
   });
 
@@ -807,7 +868,7 @@ function buildBrabantScenery(
     d.scale.set(t.scale, t.scale, t.scale);
     d.updateMatrix();
     inst.setMatrixAt(i, d.matrix);
-    color.setHSL(0.33 + t.tint * 0.04, 0.33, 0.27 + t.tint * 0.1);
+    color.setHSL(0.30 + t.tint * 0.04, 0.19, 0.19 + t.tint * 0.10);
     inst.setColorAt(i, color);
   });
 
@@ -846,7 +907,7 @@ function buildBrabantScenery(
     d.updateMatrix();
     inst.setMatrixAt(i, d.matrix);
     color.setHSL(0.24 + sh.tint * 0.07, 0.34, 0.30 + sh.tint * 0.12);
-    if (sh.s < 1211) color.multiplyScalar(0.43);
+    color.multiplyScalar(sh.s < 1211 ? 0.43 : 0.62);
     inst.setColorAt(i, color);
   });
 
@@ -1630,7 +1691,7 @@ export class ChaingangScene {
     );
 
     // Balanced golden-hour sky/ground bounce so directional sun casts crisp volumetric contrast
-    const hemi = new THREE.HemisphereLight(0xdceeff, 0x3d4d2f, 0.72);
+    const hemi = new THREE.HemisphereLight(0xdceeff, 0x534b39, 0.78);
     this.scene.add(hemi);
 
     // Low golden-hour WNW evening sun with player-following shadow frustum (1024px mobile / 2048px desktop)
@@ -2229,9 +2290,9 @@ export class ChaingangScene {
       this.lampPoolMat.visible = this.lampPoolMat.opacity > 0;
     }
 
-    // Snap directional shadow frustum to a 2 m grid around the player to prevent shadow shimmer
-    const sx = Math.round(this.worldPos.x / 2) * 2;
-    const sz = Math.round(this.worldPos.z / 2) * 2;
+    // Bias the same shadow budget towards the visible road, retaining the chase camera behind.
+    const sx = Math.round((this.worldPos.x + 13 * Math.sin(this.sample.heading)) / 2) * 2;
+    const sz = Math.round((this.worldPos.z - 13 * Math.cos(this.sample.heading)) / 2) * 2;
     this.sun.target.position.set(sx, this.worldPos.y, sz);
     this.sun.position.set(sx + this.sunLiveOffset.x, this.worldPos.y + this.sunLiveOffset.y, sz + this.sunLiveOffset.z);
     this.sun.target.updateMatrixWorld();
