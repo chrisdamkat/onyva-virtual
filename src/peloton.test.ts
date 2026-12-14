@@ -4,6 +4,7 @@ import {
   createPelotonSim,
   doublePacelineSlot,
   echelonLateralForOffset,
+  findChaseGroup,
   stepPelotonSim,
 } from './peloton.ts';
 import { buildRoute, type GpxPoint } from './route.ts';
@@ -291,6 +292,46 @@ describe('double paceline & multi-group simulation', () => {
     // Right column (u = 6) drops back clockwise (-1) and advances counter-clockwise (+1)
     expect(doublePacelineSlot(6, 10, -1).isAdvancing).toBe(false);
     expect(doublePacelineSlot(6, 10, 1).isAdvancing).toBe(true);
+  });
+
+  it('chases back on measured watts and follows both columns after rejoining at the tail', () => {
+    const sim = createPelotonSim(makeStraightRoute(), { collectionS: 500, startS: 600, finishS: 12000 },
+      { startGroupId: 1, startTimeSec: 0, wind: { speedMs: 0, fromDeg: 0 } });
+    advanceSimTime(sim, 80);
+    const g = sim.groups[0];
+    sim.ergMode = false;
+    sim.playerTargetPowerW = 0;
+    for (let i = 0; i < 400 && sim.player.groupId !== null; i++) stepPelotonSim(sim, 0.1);
+    expect(sim.player.groupId).toBeNull();
+    expect(findChaseGroup(sim)?.group).toBe(g);
+    expect(findChaseGroup(sim)?.etaSec).toBeNull();
+    sim.playerTargetPowerW = 1100;
+    stepPelotonSim(sim, 0.1);
+    expect(sim.player.powerW).toBe(1100);
+    let closing = false;
+    for (let i = 0; i < 900 && sim.player.groupId === null; i++) {
+      sim.playerTargetPowerW = sim.playerHoldPowerW ?? 0;
+      stepPelotonSim(sim, 0.1);
+      if (findChaseGroup(sim)?.etaSec != null) closing = true;
+    }
+    expect(closing).toBe(true);
+    expect(sim.player.groupId).toBe(1);
+    const slot = () => doublePacelineSlot(sim.player.slotIndex + g.rotationPhase, g.slotCount, g.fastLaneSign);
+    expect(g.leadS + slot().ds).toBeLessThan(g.tailS + 2);
+    const lines = new Set<string>();
+    for (let i = 0; i < 900; i++) {
+      if (sim.playerHoldPowerW !== null) sim.playerTargetPowerW = sim.playerHoldPowerW * 0.95;
+      stepPelotonSim(sim, 0.1);
+      expect(sim.player.powerW).toBe(sim.playerTargetPowerW);
+      if (i > 180) {
+        lines.add(sim.playerLine);
+        expect(Math.abs(sim.player.s - g.leadS - slot().ds)).toBeLessThan(1.5);
+      }
+    }
+    expect(lines.size).toBe(2);
+    sim.playerTargetPowerW = 1000;
+    advanceSimTime(sim, 12);
+    expect(sim.player.s).toBeGreaterThan(g.frontS + 8);
   });
 
   it('computes target hold power in non-ERG power-meter mode so matching it holds position in the pack', () => {
