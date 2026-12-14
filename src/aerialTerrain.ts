@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { roadsideBiome } from './environment.ts';
+import { fieldMask } from './fields.ts';
 import type { Route } from './route.ts';
 import type { WaterIndex } from './structureMeshes.ts';
 import type { RouteHeightField } from './terrain.ts';
@@ -37,6 +38,7 @@ interface CachedTile {
   mesh: THREE.Mesh;
   material: THREE.MeshLambertMaterial;
   texture: THREE.Texture | null;
+  fields: THREE.Texture | null;
   lastUsed: number;
 }
 
@@ -155,6 +157,7 @@ export class AerialTerrainLayer {
         old.mesh.geometry.dispose();
         old.material.dispose();
         old.texture?.dispose();
+        old.fields?.dispose();
         this.cache.delete(old.key);
       }
     }
@@ -170,7 +173,7 @@ export class AerialTerrainLayer {
     const verts = TILE_SEGMENTS + 1;
     const positions = new Float32Array(verts * verts * 3);
     const uvs = new Float32Array(verts * verts * 2);
-    const land = new Float32Array(verts * verts * 2);
+    const land = new Float32Array(verts * verts);
     const indices: number[] = [];
 
     for (let iz = 0; iz < verts; iz++) {
@@ -191,8 +194,7 @@ export class AerialTerrainLayer {
           const heading = this.route.heading[ni];
           const biome = roadsideBiome(ni * this.route.step, dx * Math.cos(heading) + dz * Math.sin(heading));
           const fade = 1 - THREE.MathUtils.smoothstep(Math.hypot(dx, dz), 45, 120);
-          if (biome === 'forest') land[idx * 2] = fade;
-          if (biome === 'farmland' || biome === 'heath') land[idx * 2 + 1] = fade;
+          if (biome === 'forest') land[idx] = fade;
         }
         positions[idx * 3] = x;
         positions[idx * 3 + 1] = ele;
@@ -214,11 +216,12 @@ export class AerialTerrainLayer {
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
     geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
-    geo.setAttribute('land', new THREE.BufferAttribute(land, 2));
+    geo.setAttribute('land', new THREE.BufferAttribute(land, 1));
     geo.setIndex(indices);
     geo.computeVertexNormals();
 
     const detailTex = getTerrainMicroDetailTexture();
+    const fields = fieldMask(x0, z0, x1, z1);
     const material = new THREE.MeshLambertMaterial({
       color: 0xffffff,
       side: THREE.DoubleSide,
@@ -227,33 +230,56 @@ export class AerialTerrainLayer {
       polygonOffsetUnits: 1,
     });
     // Inject close-range high-frequency terrain micro-detail so zoom-17 orthophoto reads crisp near the road
-    material.customProgramCacheKey = () => 'aerial-micro-detail-v1';
+    material.customProgramCacheKey = () => fields ? 'aerial-fields-v2' : 'aerial-woodland-v2';
     material.onBeforeCompile = (shader) => {
+      if (fields) {
+        shader.uniforms.uFields = { value: fields };
+        shader.fragmentShader = '#define BRP_FIELDS\nuniform sampler2D uFields;\n' + shader.fragmentShader;
+      }
       shader.uniforms.uDetailMap = { value: detailTex };
       shader.vertexShader = shader.vertexShader
-        .replace('#include <common>', '#include <common>\nattribute vec2 land;\nvarying vec2 vLand;\nvarying vec3 vAerialWorldPos;')
+        .replace('#include <common>', '#include <common>\nattribute float land;\nvarying float vLand;\nvarying vec3 vAerialWorldPos;')
         .replace(
           '#include <worldpos_vertex>',
           '#include <worldpos_vertex>\nvLand = land;\nvAerialWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;',
         );
       shader.fragmentShader = shader.fragmentShader
-        .replace('#include <common>', '#include <common>\nuniform sampler2D uDetailMap;\nvarying vec2 vLand;\nvarying vec3 vAerialWorldPos;')
+        .replace('#include <common>', '#include <common>\nuniform sampler2D uDetailMap;\nvarying float vLand;\nvarying vec3 vAerialWorldPos;')
         .replace(
           '#include <map_fragment>',
           `#include <map_fragment>
           float dCam = length(cameraPosition - vAerialWorldPos);
-          float detailFade = 1.0 - smoothstep(12.0, 95.0, dCam);
+          float detailFade = 1.0 - smoothstep(28.0, 158.0, dCam);
+          vec2 p = vAerialWorldPos.xz;
+          #ifdef BRP_FIELDS
+            vec4 parcel = texture2D(uFields, vMapUv);
+            vec2 across = (parcel.rg * 255.0 - 128.0) / 127.0;
+            float row = dot(p, across);
+            float footprint = fwidth(row);
+          #endif
           if (detailFade > 0.01) {
-            vec2 p = vAerialWorldPos.xz;
             float patches = texture2D(uDetailMap, p * 0.077).r - 0.5;
             float grain = texture2D(uDetailMap, mat2(0.29, 0.18, -0.18, 0.29) * p).r - 0.5;
             // Suppress baked aerial tree shadows under the 3D canopy, keeping broad field colours.
             vec3 floorTint = mix(vec3(0.078, 0.069, 0.029), vec3(0.076, 0.123, 0.036), clamp(0.5 + patches * 3.0, 0.0, 1.0));
-            diffuseColor.rgb = mix(diffuseColor.rgb, floorTint, 0.78 * vLand.x * detailFade);
-            float rows = sin(dot(p, vec2(0.84, 1.62)));
-            vec3 fieldTint = mix(vec3(0.12, 0.19, 0.047), vec3(0.21, 0.14, 0.072),
-              smoothstep(0.0, 0.09, diffuseColor.r - diffuseColor.g));
-            diffuseColor.rgb = mix(diffuseColor.rgb, fieldTint * (1.0 + 0.08 * rows), 0.64 * vLand.y * detailFade);
+            diffuseColor.rgb = mix(diffuseColor.rgb, floorTint, 0.78 * vLand * detailFade);
+            #ifdef BRP_FIELDS
+              if (parcel.a > 0.1) {
+                float kind = parcel.b * 5.1;
+                vec3 crop = kind < 0.5 ? vec3(0.17, 0.27, 0.060)
+                          : kind < 1.5 ? vec3(0.082, 0.165, 0.032)
+                          : kind < 2.5 ? vec3(0.115, 0.195, 0.044)
+                          : kind < 3.5 ? vec3(0.39, 0.305, 0.114)
+                          : vec3(0.23, 0.147, 0.073);
+                float spacing = kind < 0.5 ? 6.5 : 0.75;
+                float contrast = kind < 0.5 ? 0.085 : 0.36;
+                float ridges = sin(6.283185 * row / spacing) * (1.0 - smoothstep(0.15, 0.65, footprint / spacing));
+                float track = abs(abs(mod(row, 24.0) - 12.0) - 0.92);
+                float ruts = (1.0 - smoothstep(0.12, 0.32, track)) * (1.0 - smoothstep(0.25, 0.85, footprint));
+                crop *= 1.0 + contrast * ridges - ruts * 0.32 + patches * 0.48;
+                diffuseColor.rgb = mix(diffuseColor.rgb, crop, 0.86 * parcel.a * detailFade);
+              }
+            #endif
             float grass = smoothstep(0.0, 0.045, diffuseColor.g - max(diffuseColor.r, diffuseColor.b));
             diffuseColor.rgb *= 1.0 + (patches * 0.65 + grain) * (0.72 + grass * 0.75) * detailFade;
           }`,
@@ -263,7 +289,7 @@ export class AerialTerrainLayer {
     mesh.receiveShadow = true;
     mesh.visible = false;
 
-    const entry: CachedTile = { key, mesh, material, texture: null, lastUsed: this.tick };
+    const entry: CachedTile = { key, mesh, material, fields, texture: null, lastUsed: this.tick };
 
     const url = `${WMTS_BASE}/${ZOOM}/${tx}/${ty}.jpeg`;
     this.loader.load(
