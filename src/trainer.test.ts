@@ -1,5 +1,7 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
+  SmartTrainer,
+  ZwiftClick,
   computeCrankCadenceRpm,
   encodeRequestControl,
   encodeSetSimulationParams,
@@ -10,6 +12,68 @@ import {
 } from './trainer.ts';
 
 describe('Wahoo KICKR CORE / FTMS BLE protocol', () => {
+  it('shifts trainer SIM load once per Click press without changing measured watts', async () => {
+    const writes: Uint8Array[] = [];
+    const hello = vi.fn();
+    const characteristic = () => Object.assign(new EventTarget(), {
+      value: new DataView(new ArrayBuffer(0)),
+      startNotifications: vi.fn(),
+    });
+    const buttons = characteristic();
+    const bike = characteristic();
+    const makeDevice = (chars: Map<string | number, EventTarget>) => Object.assign(new EventTarget(), {
+      gatt: {
+        connected: true,
+        connect() { return this; },
+        disconnect: vi.fn(),
+        getPrimaryService: () => ({ getCharacteristic: (id: string | number) => chars.get(id) }),
+      },
+    });
+    const kickr = makeDevice(new Map([
+      [0x2ad2, bike],
+      [0x2ad9, Object.assign(characteristic(), { writeValueWithResponse: (v: Uint8Array) => writes.push(v) })],
+    ]));
+    const remote = makeDevice(new Map([
+      ['00000002-19ca-4651-86e5-fa29dcdd09d1', buttons],
+      ['00000003-19ca-4651-86e5-fa29dcdd09d1', Object.assign(characteristic(), {
+        properties: { writeWithoutResponse: true }, writeValueWithoutResponse: hello,
+      })],
+      ['00000004-19ca-4651-86e5-fa29dcdd09d1', characteristic()],
+    ]));
+    const requestDevice = vi.fn().mockResolvedValueOnce(kickr).mockResolvedValueOnce(remote);
+    vi.stubGlobal('navigator', { bluetooth: { requestDevice } });
+    try {
+      const trainer = new SmartTrainer();
+      expect(await trainer.connect()).toBe(true);
+      bike.value = new DataView(Uint8Array.of(0x41, 0, 245, 0).buffer);
+      bike.dispatchEvent(new Event('characteristicvaluechanged'));
+      const click = new ZwiftClick(dir => trainer.shift(dir), vi.fn());
+      await click.toggle();
+      expect(hello).toHaveBeenCalledWith(new TextEncoder().encode('RideOn'));
+      const send = (...bytes: number[]) => {
+        buttons.value = new DataView(Uint8Array.from(bytes).buffer);
+        buttons.dispatchEvent(new Event('characteristicvaluechanged'));
+      };
+      send(0x37, 8, 0, 16, 1);
+      send(0x19, 8, 99);
+      send(0x37, 8, 0, 16, 1);
+      expect(trainer.virtualGear).toBe(10);
+      trainer.setSimulationParams(0, 2, 0.004, 0.2, 1000);
+      expect(writes.at(-1)).toEqual(encodeSetSimulationParams(0, 2.5, 0.004, 0.2));
+      expect(trainer.telemetry.powerW).toBe(245);
+      send(0x37, 8, 1, 16, 1);
+      send(0x37, 8, 1, 16, 0);
+      expect(trainer.virtualGear).toBe(9);
+      remote.dispatchEvent(new Event('gattserverdisconnected'));
+      send(0x37, 8, 0, 16, 1);
+      expect(trainer.virtualGear).toBe(9);
+      expect(trainer.isConnected).toBe(true);
+      trainer.disconnect();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('parses FTMS Indoor Bike Data (0x2AD2) with speed, cadence and power', () => {
     // Flags: bit 0 = 0 (speed present), bit 2 = 1 (cadence), bit 6 = 1 (power) -> 0x0044
     const buf = new ArrayBuffer(8);

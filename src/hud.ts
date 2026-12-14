@@ -29,12 +29,14 @@ import {
 } from './physics.ts';
 import { sampleRoute, type RouteSample } from './route.ts';
 import type { CameraMode } from './scene.ts';
-import type { TrainerTelemetry } from './trainer.ts';
+import type { TrainerStatus, TrainerTelemetry } from './trainer.ts';
 
 export interface HudCallbacks {
   onCycleCamera: () => CameraMode;
   onSurgeChange?: (active: boolean) => void;
   onToggleTrainer?: () => void;
+  onToggleClick: () => void;
+  onShift: (direction: 1 | -1) => void;
   onExportActivity?: () => void;
 }
 
@@ -70,6 +72,8 @@ export class ChaingangHud {
   private readonly mobileCamBtn: HTMLButtonElement;
   private readonly mobileMenuBtn: HTMLButtonElement;
   private readonly trainerBtn: HTMLButtonElement;
+  private readonly clickBtn: HTMLButtonElement;
+  private readonly gearEl: HTMLElement;
   private readonly exportBtn: HTMLButtonElement;
   private readonly minimapPanelEl: HTMLElement;
   private readonly radarPanelEl: HTMLElement;
@@ -129,6 +133,7 @@ export class ChaingangHud {
               <button id="btn-cam">Cam: Chase</button>
               <button id="btn-fullscreen" type="button" aria-pressed="false" title="Toggle fullscreen">Fullscreen</button>
               <button id="btn-trainer" title="Connect smart trainer (KICKR / FTMS) or power meter (4iiii / BLE) via Bluetooth">Connect BLE</button>
+              <button id="btn-click" title="Pair original Zwift Click (+/−) for virtual shifting in SIM mode">Pair Click</button>
               <button id="btn-export" disabled title="Export recorded ride as .fit Virtual Ride for Strava / Garmin Connect">Export FIT</button>
             </div>
           </div>
@@ -218,6 +223,7 @@ export class ChaingangHud {
           <div class="panel controls-panel">
             <div class="power-slider-row">
               <button id="btn-ctrl-down" type="button">-5 rpm</button>
+              <output id="hud-gear" hidden></output>
               <input id="rng-control" type="range" min="50" max="120" step="1" value="${sim.playerTargetCadenceRpm}" />
               <button id="btn-ctrl-up" type="button">+5 rpm</button>
               <button id="btn-ctrl-reset" type="button" title="Reset cadence to 90 rpm">90</button>
@@ -280,6 +286,9 @@ export class ChaingangHud {
     this.mobileCamBtn = hud.querySelector('#btn-cam-mobile')!;
     this.mobileMenuBtn = hud.querySelector('#btn-toggle-menu')!;
     this.trainerBtn = hud.querySelector('#btn-trainer')!;
+    this.clickBtn = hud.querySelector('#btn-click')!;
+    this.gearEl = hud.querySelector('#hud-gear')!;
+    this.clickBtn.addEventListener('click', callbacks.onToggleClick);
     this.exportBtn = hud.querySelector('#btn-export')!;
     this.minimapPanelEl = hud.querySelector('.minimap-panel')!;
     this.radarPanelEl = hud.querySelector('.radar-panel')!;
@@ -385,6 +394,7 @@ export class ChaingangHud {
       }
     });
     this.controlDownBtn.addEventListener('click', () => {
+      if (this.trainerConnected) return callbacks.onShift(-1);
       if (sim.ergMode) {
         sim.playerTargetCadenceRpm = Math.max(50, sim.playerTargetCadenceRpm - 5);
         this.controlSlider.value = String(sim.playerTargetCadenceRpm);
@@ -394,6 +404,7 @@ export class ChaingangHud {
       }
     });
     this.controlUpBtn.addEventListener('click', () => {
+      if (this.trainerConnected) return callbacks.onShift(1);
       if (sim.ergMode) {
         sim.playerTargetCadenceRpm = Math.min(120, sim.playerTargetCadenceRpm + 5);
         this.controlSlider.value = String(sim.playerTargetCadenceRpm);
@@ -477,6 +488,13 @@ export class ChaingangHud {
     this.exportBtn.disabled = !enabled;
   }
 
+  public setClickStatus(status: TrainerStatus): void {
+    this.clickBtn.disabled = status === 'connecting' || status === 'unsupported';
+    this.clickBtn.classList.toggle('trainer-connected', status === 'connected');
+    this.clickBtn.textContent = status === 'connected' ? 'Disconnect Click'
+      : status === 'connecting' ? 'Pairing Click…' : 'Pair Click';
+  }
+
   public setTrainerStatus(t: Readonly<TrainerTelemetry>, sim: PelotonSim): void {
     const wasConnected = this.trainerConnected;
     const hadControl = this.trainerHasControl;
@@ -486,6 +504,7 @@ export class ChaingangHud {
     this.mobileMenuBtn.classList.toggle('trainer-connected', this.trainerConnected);
 
     if (t.status === 'unsupported') {
+      this.setClickStatus('unsupported');
       this.trainerBtn.disabled = true;
       this.trainerBtn.textContent = 'BLE N/A';
       this.trainerBtn.title = 'Web Bluetooth requires Chrome or Edge over HTTPS / localhost';
@@ -527,8 +546,17 @@ export class ChaingangHud {
     this.controlResetBtn.hidden = !sim.ergMode || this.trainerConnected;
     this.surgeBtn.hidden = this.trainerConnected;
     this.controlSlider.disabled = this.trainerConnected;
-    this.controlDownBtn.disabled = this.trainerConnected;
-    this.controlUpBtn.disabled = this.trainerConnected;
+    const shifting = this.trainerHasControl && !sim.ergMode;
+    this.controlSlider.hidden = shifting;
+    this.gearEl.hidden = !shifting;
+    this.controlDownBtn.disabled = this.trainerConnected && !shifting;
+    this.controlUpBtn.disabled = this.trainerConnected && !shifting;
+    if (shifting) {
+      this.controlDownBtn.textContent = '− Easier';
+      this.controlUpBtn.textContent = '+ Harder';
+      this.controlHintsEl.innerHTML = 'Shift with Click or <kbd>W</kbd>/<kbd>S</kbd> · Gear 9 = road resistance · Match target watts to hold position';
+      return;
+    }
     if (sim.ergMode && !isPowerMeterOnly) {
       this.controlDownBtn.textContent = '-5 rpm';
       this.controlUpBtn.textContent = '+5 rpm';
@@ -548,13 +576,12 @@ export class ChaingangHud {
       this.controlSlider.value = String(sim.playerTargetPowerW);
       this.controlHintsEl.innerHTML = isPowerMeterOnly
         ? 'Power Meter (no ERG): Match target wattage to hold your position in the pack · <kbd>C</kbd> Camera'
-        : this.trainerConnected
-          ? 'KICKR SIM: Live road grade, headwind &amp; draft sent to trainer · Shift gears naturally · <kbd>C</kbd> Camera'
-          : '<kbd>W</kbd>/<kbd>S</kbd> Power &nbsp;·&nbsp; <kbd>Shift</kbd>/<kbd>Space</kbd> Surge &nbsp;·&nbsp; <kbd>C</kbd> Camera';
+        : '<kbd>W</kbd>/<kbd>S</kbd> Power &nbsp;·&nbsp; <kbd>Shift</kbd>/<kbd>Space</kbd> Surge &nbsp;·&nbsp; <kbd>C</kbd> Camera';
     }
   }
 
-  public update(sim: PelotonSim): void {
+  public update(sim: PelotonSim, gear: number): void {
+    if (!this.gearEl.hidden) this.gearEl.textContent = `Gear ${gear}`;
     const p = sim.player;
     this.clockEl.textContent = formatEventClock(sim.simTimeSec);
 

@@ -58,6 +58,8 @@ interface BleCharacteristic extends EventTarget {
   startNotifications(): Promise<BleCharacteristic>;
   stopNotifications(): Promise<BleCharacteristic>;
   writeValueWithResponse?(value: BufferSource): Promise<void>;
+  writeValueWithoutResponse?(value: BufferSource): Promise<void>;
+  readonly properties?: { writeWithoutResponse: boolean };
   writeValue?(value: BufferSource): Promise<void>;
 }
 
@@ -234,7 +236,108 @@ export function encodeSetSimulationParams(
   return new Uint8Array(buf);
 }
 
+const CLICK_SERVICE = '00000001-19ca-4651-86e5-fa29dcdd09d1';
+const CLICK_BUTTONS = '00000002-19ca-4651-86e5-fa29dcdd09d1';
+const CLICK_COMMAND = '00000003-19ca-4651-86e5-fa29dcdd09d1';
+const CLICK_REPLY = '00000004-19ca-4651-86e5-fa29dcdd09d1';
+
+export class ZwiftClick {
+  private device: BleDevice | null = null;
+  private buttons: BleCharacteristic | null = null;
+  private held = 0;
+  private readonly shift: (direction: 1 | -1) => void;
+  private readonly report: (status: TrainerStatus, error?: string) => void;
+  private status: TrainerStatus = 'disconnected';
+
+  constructor(shift: ZwiftClick['shift'], report: ZwiftClick['report']) {
+    this.shift = shift;
+    this.report = report;
+  }
+
+  public async toggle(): Promise<void> {
+    if (this.status === 'connecting') return;
+    if (this.device) {
+      this.disconnect();
+      return;
+    }
+    const bt = getBluetooth();
+    if (!bt) return this.report('unsupported', 'Web Bluetooth unavailable');
+    this.status = 'connecting';
+    this.report(this.status);
+    try {
+      const device = await bt.requestDevice({
+        filters: [{ namePrefix: 'Zwift Click' }, { services: [CLICK_SERVICE] }],
+        optionalServices: [CLICK_SERVICE],
+      });
+      this.device = device;
+      if (!device.gatt) throw new Error('Click GATT unavailable');
+      const server = await device.gatt.connect();
+      const service = await server.getPrimaryService(CLICK_SERVICE);
+      this.buttons = await service.getCharacteristic(CLICK_BUTTONS);
+      const reply = await service.getCharacteristic(CLICK_REPLY);
+      const command = await service.getCharacteristic(CLICK_COMMAND);
+      await this.buttons.startNotifications();
+      await reply.startNotifications();
+      const hello = new TextEncoder().encode('RideOn');
+      if (command.properties?.writeWithoutResponse && command.writeValueWithoutResponse) {
+        await command.writeValueWithoutResponse(hello);
+      } else if (command.writeValueWithResponse) {
+        await command.writeValueWithResponse(hello);
+      } else {
+        throw new Error('Click command characteristic is not writable');
+      }
+      if (!server.connected) throw new Error('Click disconnected during pairing');
+      device.addEventListener('gattserverdisconnected', this.onDisconnect);
+      this.buttons.addEventListener('characteristicvaluechanged', this.onButtons);
+      this.status = 'connected';
+      this.report(this.status);
+    } catch (error) {
+      const cancelled = !this.device && error instanceof DOMException && error.name === 'NotFoundError';
+      this.disconnect(cancelled ? undefined : error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  private readonly onDisconnect = () => this.disconnect('Click disconnected');
+
+  private disconnect(error?: string): void {
+    this.device?.removeEventListener('gattserverdisconnected', this.onDisconnect);
+    this.buttons?.removeEventListener('characteristicvaluechanged', this.onButtons);
+    if (this.device?.gatt?.connected) this.device.gatt.disconnect();
+    this.device = null;
+    this.buttons = null;
+    this.held = 0;
+    this.status = 'disconnected';
+    this.report(this.status, error);
+  }
+
+  private readonly onButtons = (): void => {
+    const data = this.buttons?.value;
+    if (!data || data.byteLength < 5 || data.getUint8(0) !== 0x37 ||
+        data.getUint8(1) !== 0x08 || data.getUint8(3) !== 0x10) return;
+    // Original Click reports two active-low buttons, repeating the state while held.
+    const plus = data.getUint8(2);
+    const minus = data.getUint8(4);
+    if (plus > 1 || minus > 1) return;
+    const direction = minus - plus;
+    if (direction !== this.held && (direction === 1 || direction === -1)) this.shift(direction);
+    this.held = direction;
+  };
+}
+
+export const NEUTRAL_GEAR = 9;
+
 export class SmartTrainer {
+  private gear = NEUTRAL_GEAR;
+
+  public get virtualGear(): number {
+    return this.gear;
+  }
+
+  public shift(direction: 1 | -1): void {
+    if (!this.isConnected || !this.state.hasControl) return;
+    this.gear = Math.max(1, Math.min(17, this.gear + direction));
+  }
+
   private readonly state: TrainerTelemetry = {
     status: isWebBluetoothSupported() ? 'disconnected' : 'unsupported',
     deviceName: null,
@@ -420,6 +523,8 @@ export class SmartTrainer {
     nowMs = performance.now(),
   ): void {
     if (!this.isConnected || !this.state.hasControl || !this.controlPoint) return;
+    // Approximate a gear change on a single Cog with a trainer-only grade offset.
+    gradePct += (this.gear - NEUTRAL_GEAR) * 0.5;
     const key = `${Math.round(windSpeedMs * 2)}|${Math.round(gradePct * 10)}|${Math.round(cwKgPerM * 50)}`;
     if (key === this.lastSimKey && nowMs - this.lastCommandAtMs < 2500) return;
     if (nowMs - this.lastCommandAtMs < 650) return;
@@ -501,6 +606,7 @@ export class SmartTrainer {
   };
 
   private cleanupRefs(): void {
+    this.gear = NEUTRAL_GEAR;
     if (this.device) {
       this.device.removeEventListener('gattserverdisconnected', this.onDisconnected);
       this.device = null;
