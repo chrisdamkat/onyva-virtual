@@ -103,7 +103,7 @@ export interface PelotonSim {
   playerTargetCadenceRpm: number;
   /** Latest computed ERG base wattage before cadence modulation. */
   playerErgBaseW: number;
-  /** Smoothed target power (W) required to hold position in the current pack (null during assembly/finish/solo). */
+  /** Power guidance for rotation, chasing or matching an approaching group. */
   playerHoldPowerW: number | null;
   /** Manual power target when ergMode is false. */
   playerTargetPowerW: number;
@@ -811,7 +811,7 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
         const latErr = targetLat - p.lateral;
         p.lateral += Math.sign(latErr) * Math.min(Math.abs(latErr), 1.8 * dt);
       } else {
-        // Active cadence modulation (>93 rpm or <87 rpm) or manual/power-meter mode: full open-loop physics
+        // Active cadence modulation or measured power outside neutral ERG.
         const clampedAccel = Math.max(0, Math.min(0.35, currentGroup.accel));
         const accelFeedforwardW =
           clampedAccel > 0
@@ -820,25 +820,17 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
             : 0;
 
         // Target power to hold position in the current group (accounts for speed, grade, wind, draft & corner braking)
+        const chase = findChaseGroup(sim);
         let rawHoldW: number;
-        if (currentGroup.accel < -0.45 && p.speed > currentGroup.speed - 0.5) {
+        if (chase) {
+          rawHoldW = chasePower(sim, chase, _sample);
+        } else if (currentGroup.accel < -0.45 && p.speed > currentGroup.speed - 0.5) {
           rawHoldW = 0;
         } else {
           const smoothGroupAccel = Math.max(-0.55, Math.min(0.55, currentGroup.accel));
-          rawHoldW = Math.max(
-            0,
-            Math.min(
-              850,
-              requiredPowerWithAccel(
-                currentGroup.speed,
-                smoothGroupAccel,
-                _sample.grade,
-                _sample.heading,
-                sim.wind,
-                p.draftReduction,
-                DEFAULT_RIDER_AERO,
-              ),
-            ),
+          rawHoldW = requiredPowerWithAccel(
+            currentGroup.speed, smoothGroupAccel, _sample.grade, _sample.heading,
+            sim.wind, p.draftReduction, DEFAULT_RIDER_AERO,
           );
         }
         const holdAlpha = Math.min(1, dt / 0.5);
@@ -889,6 +881,13 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
           p.powerW = sim.playerTargetPowerW;
         }
 
+        const assist = !sim.ergMode && !chase && p.powerW > 0 &&
+          p.s <= currentGroup.frontS + REJOIN_GAP_M &&
+          Math.abs(p.powerW - sim.playerHoldPowerW) <= sim.playerHoldPowerW * 0.1;
+        if (assist) {
+          sim.playerLine = slot.isAdvancing ? 'fast' : 'slow';
+          targetLat = slot.lateral;
+        }
         const latErr = targetLat - p.lateral;
         p.lateral += Math.sign(latErr) * Math.min(Math.abs(latErr), 1.8 * dt);
 
@@ -903,6 +902,12 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
           dt,
           DEFAULT_RIDER_AERO,
         );
+        // Correct small positioning errors without replacing measured watts or towing a distant rider.
+        if (assist) {
+          const closing = Math.max(-1, Math.min(1, (slotTargetS - p.s) * 0.8));
+          const correction = Math.max(-1.2, Math.min(0.6, (slotDesiredV + closing - p.speed) * 2));
+          p.speed = Math.max(0, p.speed + correction * dt);
+        }
         // Still apply corner braking when approaching a tight bend with the pack
         if (currentGroup.accel < -0.4 && p.speed > currentGroup.speed + 0.4) {
           const brakeDecel = Math.min(3.0, -currentGroup.accel + (p.speed - currentGroup.speed) * 1.0);
@@ -915,8 +920,11 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
       if (p.phase === 'finished') {
         sim.playerHoldPowerW = null;
       } else {
+        const chase = findChaseGroup(sim);
         const approaching = findApproachingGroup(sim);
-        if (approaching && approaching.gapM < 150) {
+        if (chase) {
+          sim.playerHoldPowerW = chasePower(sim, chase, _sample);
+        } else if (approaching && approaching.gapM < 150) {
           const matchSpeed = approaching.group.launched
             ? approaching.group.speed
             : approaching.group.config.targetKmh / 3.6;
@@ -1016,7 +1024,7 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
           p.groupId = null;
           reindexGroupSlots(sim, droppedGroupId);
           sim.notice = {
-            text: `Dropped from ${droppedFrom}! Match speed to latch onto a slower group.`,
+            text: `Dropped from ${droppedFrom}! Chase back or match a following group.`,
             timeSec: sim.simTimeSec,
           };
         }
@@ -1028,8 +1036,12 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
           const speedMatched = Math.abs(p.speed - g.speed) <= REJOIN_MAX_SPEED_DIFF_MS;
           if (inWindow && speedMatched) {
             p.groupId = g.config.id;
-            p.slotIndex = g.slotCount; // append cleanly to the tail of the group
+            // Insert at the rear turnaround, which moves through the indices as the group rotates.
+            const count = g.slotCount + 1;
+            const rear = Math.round(count - 0.625 - g.rotationPhase);
+            p.slotIndex = ((rear % count) + count) % count - 0.5;
             reindexGroupSlots(sim, g.config.id);
+            sim.playerHoldPowerW = null;
             sim.playerLine = 'slow';
             sim.notice = {
               text: `Latched onto ${g.config.name} (${g.config.targetKmh} km/h)!`,
@@ -1120,6 +1132,31 @@ export function skipToMainSegment(sim: PelotonSim): void {
     text: 'Approaching Main Segment Start — get ready to rotate!',
     timeSec: sim.simTimeSec,
   };
+}
+
+export function findChaseGroup(sim: PelotonSim) {
+  const p = sim.player;
+  if (sim.ergMode || p.phase === 'finished' || p.phase === 'assembly') return null;
+  let group: GroupState | null = null;
+  for (const g of sim.groups) {
+    if (!g.launched || g.phase === 'finished' || (p.groupId !== null && g.config.id !== p.groupId)) continue;
+    if (g.tailS - p.s <= REJOIN_GAP_M || (group && g.tailS >= group.tailS)) continue;
+    group = g;
+  }
+  if (!group) return null;
+  const gapM = group.tailS - p.s;
+  const following = findApproachingGroup(sim);
+  if (following?.group.launched && following.etaSec !== null && following.gapM < Math.min(150, gapM)) return null;
+  const closing = p.speed - group.speed;
+  return { group, gapM, etaSec: closing > 0.2 ? gapM / closing : null };
+}
+
+function chasePower(sim: PelotonSim, chase: { group: GroupState; gapM: number }, sample: RouteSample): number {
+  // Aim above pack pace, tapering the speed advantage as the rear wheel approaches.
+  const speed = chase.group.speed + Math.max(0.6, Math.min(1.5, chase.gapM / 25));
+  const accel = Math.max(0, Math.min(0.25, (speed - sim.player.speed) / 8));
+  return requiredPowerWithAccel(speed, accel, sample.grade, sample.heading, sim.wind,
+    sim.player.draftReduction, DEFAULT_RIDER_AERO);
 }
 
 /** Find the next slower group behind a dropped solo player, with ETA in seconds. */

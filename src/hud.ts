@@ -15,6 +15,7 @@ import {
   NEUTRAL_CADENCE_RPM,
   advanceSimTime,
   findApproachingGroup,
+  findChaseGroup,
   formatEventClock,
   selectStartGroup,
   setGroupTargetSpeed,
@@ -47,6 +48,8 @@ export class ChaingangHud {
   private readonly noticeEl: HTMLElement;
   private readonly powerValEl: HTMLElement;
   private readonly targetPowerRowEl: HTMLElement;
+  private readonly targetLabelEl: HTMLElement;
+  private readonly chaseEl: HTMLElement;
   private readonly targetPowerValEl: HTMLElement;
   private readonly powerDeltaEl: HTMLElement;
   private readonly wkgValEl: HTMLElement;
@@ -179,7 +182,7 @@ export class ChaingangHud {
             <div>
               <div class="metric-val"><span id="hud-power">0</span><span class="metric-unit">W</span></div>
               <div class="power-target-row" id="hud-target-power-row" hidden>
-                <span class="power-target-label">Target</span>
+                <span class="power-target-label" id="hud-target-label">Target</span>
                 <span class="power-target-val" id="hud-target-power">0</span><span class="metric-unit">W</span>
                 <span class="power-delta" id="hud-power-delta"></span>
               </div>
@@ -191,6 +194,7 @@ export class ChaingangHud {
             </div>
           </div>
 
+          <div id="hud-chase" class="metric-sub" hidden></div>
           <div class="draft-box">
             <div class="draft-header">
               <span id="hud-draft-label">IN THE WIND</span>
@@ -261,6 +265,8 @@ export class ChaingangHud {
     this.noticeEl = hud.querySelector('#hud-notice')!;
     this.powerValEl = hud.querySelector('#hud-power')!;
     this.targetPowerRowEl = hud.querySelector('#hud-target-power-row')!;
+    this.targetLabelEl = hud.querySelector('#hud-target-label')!;
+    this.chaseEl = hud.querySelector('#hud-chase')!;
     this.targetPowerValEl = hud.querySelector('#hud-target-power')!;
     this.powerDeltaEl = hud.querySelector('#hud-power-delta')!;
     this.wkgValEl = hud.querySelector('#hud-wkg')!;
@@ -554,7 +560,7 @@ export class ChaingangHud {
     if (shifting) {
       this.controlDownBtn.textContent = '− Easier';
       this.controlUpBtn.textContent = '+ Harder';
-      this.controlHintsEl.innerHTML = 'Shift with Click or <kbd>W</kbd>/<kbd>S</kbd> · Gear 9 = road resistance · Match target watts to hold position';
+      this.controlHintsEl.innerHTML = 'Shift with Click or <kbd>W</kbd>/<kbd>S</kbd> · Gear 9 = road resistance · Ride within ±10% of target to rotate';
       return;
     }
     if (sim.ergMode && !isPowerMeterOnly) {
@@ -575,7 +581,7 @@ export class ChaingangHud {
       this.controlSlider.step = '5';
       this.controlSlider.value = String(sim.playerTargetPowerW);
       this.controlHintsEl.innerHTML = isPowerMeterOnly
-        ? 'Power Meter (no ERG): Match target wattage to hold your position in the pack · <kbd>C</kbd> Camera'
+        ? 'Power meter · Ride within ±10% of target to rotate with the pack · <kbd>C</kbd> Camera'
         : '<kbd>W</kbd>/<kbd>S</kbd> Power &nbsp;·&nbsp; <kbd>Shift</kbd>/<kbd>Space</kbd> Surge &nbsp;·&nbsp; <kbd>C</kbd> Camera';
     }
   }
@@ -599,7 +605,17 @@ export class ChaingangHud {
     this.startGroupSelect.disabled = p.phase !== 'assembly';
 
     // Group badge
-    if (p.groupId !== null) {
+    const chase = findChaseGroup(sim);
+    this.chaseEl.hidden = !chase;
+    this.targetLabelEl.textContent = chase ? 'Chase' : 'Target';
+    if (chase) {
+      const eta = chase.etaSec === null ? 'Not closing' : `Catch ~${Math.ceil(chase.etaSec)}s`;
+      this.groupBadgeEl.textContent = `${chase.group.config.name} · ${Math.round(chase.gapM)} m ahead`;
+      this.groupBadgeEl.className = 'badge badge-solo';
+      this.groupBadgeEl.style.background = '';
+      this.groupBadgeEl.style.color = '';
+      this.chaseEl.textContent = `Group ${(chase.group.speed * 3.6).toFixed(1)} km/h · ${eta}`;
+    } else if (p.groupId !== null) {
       const g = sim.groups[p.groupId - 1];
       const echelonTag = g.echelonStrength > 0.35 ? ' · Echelon' : '';
       this.groupBadgeEl.textContent = `${g.config.name} · ~${g.config.targetKmh} km/h${echelonTag}`;
@@ -646,11 +662,12 @@ export class ChaingangHud {
       this.targetPowerValEl.textContent = String(targetW);
       const sign = deltaW >= 0 ? '+' : '';
       this.powerDeltaEl.textContent = `${sign}${deltaW}W`;
-      if (Math.abs(deltaW) <= 12) {
+      const toleranceW = chase ? 12 : targetW * 0.1;
+      if (Math.abs(deltaW) <= toleranceW) {
         this.powerDeltaEl.style.color = '#4ade80';
       } else if (deltaW < -35) {
         this.powerDeltaEl.style.color = '#f87171';
-      } else if (deltaW < -12) {
+      } else if (deltaW < 0) {
         this.powerDeltaEl.style.color = '#fbbf24';
       } else {
         this.powerDeltaEl.style.color = '#38bdf8';
