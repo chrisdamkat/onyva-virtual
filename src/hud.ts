@@ -31,6 +31,7 @@ import {
 import { sampleRoute, type RouteSample } from './route.ts';
 import type { CameraMode } from './scene.ts';
 import type { TrainerStatus, TrainerTelemetry } from './trainer.ts';
+import { PowerCoach, powerCue } from './powerCoach.ts';
 
 export interface HudCallbacks {
   onCycleCamera: () => CameraMode;
@@ -52,6 +53,10 @@ export class ChaingangHud {
   private readonly chaseEl: HTMLElement;
   private readonly targetPowerValEl: HTMLElement;
   private readonly powerDeltaEl: HTMLElement;
+  private readonly coach = new PowerCoach();
+  private readonly coachEl: HTMLElement;
+  private readonly gaugeEl: HTMLElement;
+  private readonly arrowEl: HTMLElement;
   private readonly wkgValEl: HTMLElement;
   private readonly speedValEl: HTMLElement;
   private readonly cadenceValEl: HTMLElement;
@@ -173,6 +178,7 @@ export class ChaingangHud {
         </div>
         <div class="notice-wrap">
           <div class="notice-banner" id="hud-notice"></div>
+          <div id="hud-coach"></div>
         </div>
       </div>
 
@@ -180,7 +186,7 @@ export class ChaingangHud {
         <div class="panel telemetry-panel">
           <div class="primary-metrics">
             <div>
-              <div class="metric-val"><span id="hud-power">0</span><span class="metric-unit">W</span></div>
+              <div class="metric-val"><span id="hud-power">0</span><span class="metric-unit">W</span><span id="hud-power-arrow"></span></div>
               <div class="power-target-row" id="hud-target-power-row" hidden>
                 <span class="power-target-label" id="hud-target-label">Target</span>
                 <span class="power-target-val" id="hud-target-power">0</span><span class="metric-unit">W</span>
@@ -194,6 +200,7 @@ export class ChaingangHud {
             </div>
           </div>
 
+          <div id="hud-power-gauge" title="Live power · Green zone is within 10% of target" hidden></div>
           <div id="hud-chase" class="metric-sub" hidden></div>
           <div class="draft-box">
             <div class="draft-header">
@@ -269,6 +276,9 @@ export class ChaingangHud {
     this.chaseEl = hud.querySelector('#hud-chase')!;
     this.targetPowerValEl = hud.querySelector('#hud-target-power')!;
     this.powerDeltaEl = hud.querySelector('#hud-power-delta')!;
+    this.coachEl = hud.querySelector('#hud-coach')!;
+    this.gaugeEl = hud.querySelector('#hud-power-gauge')!;
+    this.arrowEl = hud.querySelector('#hud-power-arrow')!;
     this.wkgValEl = hud.querySelector('#hud-wkg')!;
     this.speedValEl = hud.querySelector('#hud-speed')!;
     this.cadenceValEl = hud.querySelector('#hud-cadence')!;
@@ -662,19 +672,29 @@ export class ChaingangHud {
       this.targetPowerValEl.textContent = String(targetW);
       const sign = deltaW >= 0 ? '+' : '';
       this.powerDeltaEl.textContent = `${sign}${deltaW}W`;
-      const toleranceW = chase ? 12 : targetW * 0.1;
-      if (Math.abs(deltaW) <= toleranceW) {
-        this.powerDeltaEl.style.color = '#4ade80';
-      } else if (deltaW < -35) {
-        this.powerDeltaEl.style.color = '#f87171';
-      } else if (deltaW < 0) {
-        this.powerDeltaEl.style.color = '#fbbf24';
-      } else {
-        this.powerDeltaEl.style.color = '#38bdf8';
+      const live = powerCue(inputW, targetW);
+      this.arrowEl.textContent = live === 'COAST' ? '' : live;
+      this.arrowEl.dataset.cue = this.powerDeltaEl.dataset.cue = live;
+      this.gaugeEl.hidden = targetW === 0;
+      if (targetW > 0) {
+        const position = Math.max(0, Math.min(100, 50 + 100 * deltaW / targetW));
+        this.gaugeEl.style.setProperty('--marker', `${position}%`);
+      }
+      const { cue, adjustment } = this.coach.update(sim.simTimeSec, p.powerW, targetW);
+      this.coachEl.classList.toggle('visible', !!cue);
+      if (cue) {
+        this.coachEl.dataset.cue = cue;
+        const action = adjustment > 0 ? 'MORE POWER' : 'EASE OFF';
+        this.coachEl.textContent = cue === 'COAST' ? cue
+          : `${cue} ${action} · ${adjustment > 0 ? '+' : ''}${adjustment} W`;
       }
       this.wkgValEl.textContent = `${(p.powerW / riderKg).toFixed(2)} W/kg`;
     } else {
       this.targetPowerRowEl.hidden = true;
+      this.coach.reset();
+      this.coachEl.classList.remove('visible');
+      this.gaugeEl.hidden = true;
+      this.arrowEl.textContent = '';
       if (sim.ergMode && p.phase !== 'assembly') {
         const cadDiff = sim.playerTargetCadenceRpm - NEUTRAL_CADENCE_RPM;
         const cadSign = cadDiff >= 0 ? '+' : '';

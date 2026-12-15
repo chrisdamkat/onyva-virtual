@@ -281,6 +281,8 @@ On the identical 54.20\,km route, simulated duration matches reality within 12\,
 \section{Limitations and Future Work}
 Current limitations include spatially uniform ambient wind (neglecting local forest wind-sheltering), homogeneous rider mass and $C_d A_0$ across virtual teammates, and deterministic rotation cadence. Web Bluetooth supports Wahoo KICKR (FTMS \texttt{0x1826}) and 4iiii crank power meters (CPS \texttt{0x1818}). Heart-rate straps (HRS \texttt{0x180D}) remain planned.
 
+With ERG off, the live power gauge marks the target band ($\pm10\%$) in green. Arrows indicate the direction of correction, doubling beyond a 25\% deviation. The central coaching cue compares a two-second rolling average with the current target and shows the requested change in watts after 0.35\,s of sustained deviation. A zero target prompts coasting immediately.
+
 For a single Zwift Cog, pair the KICKR CORE via \emph{Connect BLE}, switch from ERG to \emph{SIM: ROAD}, and pair the original two-button remote via \emph{Pair Click}. The Click, W/S keys and on-screen controls adjust virtual gears 1--17. Each step offsets only the trainer's FTMS simulation grade by 0.5 percentage points relative to neutral gear 9. This approximates shifting rather than changing a native trainer gear ratio. Measured watts drive the rider; the route grade and target power calculation are unchanged.
 
 \end{document}
