@@ -196,9 +196,11 @@ export function buildWarmupBgtScenery(
     group.add(mesh);
   }
 
-  // 2. Exact BGT verkeerseiland (traffic islands) with raised curbs and park grass cap
+  // 2. BGT verkeerseiland with raised curbs and paved signal refuges.
   const islandCapPos: number[] = [];
   const islandCapIdx: number[] = [];
+  const refugeIdx: number[] = [];
+  const islandUv: number[] = [];
   const islandWallPos: number[] = [];
   const islandWallIdx: number[] = [];
   const islandH = 0.14;
@@ -210,12 +212,15 @@ export function buildWarmupBgtScenery(
     if (tris.length === 0) continue;
 
     const base = islandCapPos.length / 3;
+    const station = heightField.nearestIndex(contour[0].x, contour[0].y) * route.step;
+    const cap = station >= 2315 && station <= 2351 ? refugeIdx : islandCapIdx;
     const ys = contour.map((pt) => surfaceHeight(pt.x, pt.y, 0, 0));
     for (let i = 0; i < contour.length; i++) {
       islandCapPos.push(contour[i].x, ys[i] + islandH, contour[i].y);
+      islandUv.push(contour[i].x / 3.2, contour[i].y / 3.2);
     }
     for (const [a, b, c] of tris) {
-      islandCapIdx.push(base + a, base + c, base + b);
+      cap.push(base + a, base + c, base + b);
     }
 
     // Curb rim around island perimeter
@@ -232,14 +237,17 @@ export function buildWarmupBgtScenery(
     }
   }
 
-  if (islandCapIdx.length > 0) {
+  if (islandCapIdx.length || refugeIdx.length) {
     const capGeo = new THREE.BufferGeometry();
     capGeo.setAttribute('position', new THREE.Float32BufferAttribute(islandCapPos, 3));
-    capGeo.setIndex(islandCapIdx);
+    capGeo.setAttribute('uv', new THREE.Float32BufferAttribute(islandUv, 2));
+    capGeo.setIndex([...islandCapIdx, ...refugeIdx]);
+    capGeo.addGroup(0, islandCapIdx.length, 0);
+    capGeo.addGroup(islandCapIdx.length, refugeIdx.length, 1);
     capGeo.computeVertexNormals();
     const capMesh = new THREE.Mesh(
       capGeo,
-      new THREE.MeshLambertMaterial({ color: 0x5c8244, side: THREE.DoubleSide }),
+      [new THREE.MeshLambertMaterial({ color: 0x5c8244, side: THREE.DoubleSide }), pavers],
     );
     capMesh.receiveShadow = true;
 

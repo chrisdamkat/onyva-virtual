@@ -3,6 +3,7 @@ import {
   MAX_VISUAL_HALF_WIDTH_M,
   MIN_VISUAL_HALF_WIDTH_M,
   ROAD_PROFILE,
+  junctionLift,
   roadHalfWidthAt,
   roadMaterialKey,
   roadSegmentAt,
@@ -12,6 +13,23 @@ import {
 } from './roadProfile.ts';
 
 describe('ROAD_PROFILE (baked PDOK BGT)', () => {
+  it('does not carry regional road markings onto the Anthony Fokkerweg cycle crossing', () => {
+    const road = roadSegmentAt(ROAD_PROFILE, 2320 - 191.47);
+    expect(routeSurfaceAt(road, 2320)).toBe('fietspad');
+    expect(routeMaterialAt(road, 2320)).toBe('asphalt_urban');
+    expect(routeMaterialAt(road, 2340)).toBe('park_path');
+  });
+
+  it('ramps up and down on both junction tables without lifting adjacent road', () => {
+    for (const [start, end, ramp] of [[23161, 23191, 4], [31119, 31129, 3]]) {
+      expect(junctionLift(start - 1)).toBe(0);
+      expect(junctionLift(start + ramp / 2)).toBeCloseTo(0.04);
+      expect(junctionLift((start + end) / 2)).toBeCloseTo(0.08);
+      expect(junctionLift(end - ramp / 2)).toBeCloseTo(0.04);
+      expect(junctionLift(end + 1)).toBe(0);
+    }
+  });
+
   it('keeps separated paths distinct from adjacent roads and includes both red edge lanes at the finish', () => {
     const profile = { ...ROAD_PROFILE, widths: { ...ROAD_PROFILE.widths!, start: 191.47 } };
     expect(smoothRoadHalfWidthAt(profile, 8500) * 2).toBeCloseTo(3, 1);

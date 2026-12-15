@@ -19,7 +19,7 @@ import {
   getFoliageResources,
 } from './environmentPolish.ts';
 import { ALL_PRO_KITS, createProJerseyTexture, type JerseyPattern } from './kits.ts';
-import { ROAD_PROFILE, roadSegmentAt, routeSurfaceAt, smoothRoadHalfWidthAt } from './roadProfile.ts';
+import { ROAD_PROFILE, junctionLift, roadSegmentAt, routeSurfaceAt, smoothRoadHalfWidthAt } from './roadProfile.ts';
 import {
   buildRealisticRoadAndVerge,
   buildRoadFurniture,
@@ -223,12 +223,17 @@ function buildJunctions(network: RoadNetwork, route: Route, startS: number, endS
   const b1Signs: Array<{ s: number; x: number; y: number; z: number; rot: number }> = [];
   for (const j of network.junctions) {
     if (j.s < startS || j.s > endS || j.kind === RoadKind.Foot || isOnDeck(ROUTE_STRUCTURES, j.s, 2)) continue;
+    if (j.s >= 2300 && j.s <= 2340) continue; // Signal-controlled crossing, not a yield.
     sampleRoute(route, j.s, sample);
     // Never paint give-way shark teeth or mount junction signs on elevated bridge ramps or underpass cuttings
     if (Math.abs(sample.ele - sample.ground) > 0.45) continue;
     const sides: Array<-1 | 1> = j.side === 0 ? [-1, 1] : [j.side];
+    const unmarkedTable = j.name === 'Brandsbeemdseweg' && Math.abs(j.s - 23176) < 5;
     const span = j.kind === RoadKind.Major ? 3.2 : j.kind === RoadKind.Cycle ? 1.3 : 1.9;
     for (const side of sides) {
+      if (unmarkedTable && side < 0) continue;
+      if (j.name) group.add(createRoadsideSign(route, j.s - 7, j.name, '#1e3a8a', '#ffffff', side, true));
+      if (unmarkedTable) continue;
       for (let d = -span; d <= span + 0.01; d += 0.65) {
         sampleRoute(route, j.s + d, sample);
         const lateral = side * (smoothRoadHalfWidthAt(ROAD_PROFILE, j.s + d) + 0.95);
@@ -237,9 +242,6 @@ function buildJunctions(network: RoadNetwork, route: Route, startS: number, endS
         const y = vergeHeight(sample.ele, sample.ground, Math.abs(lateral) + 0.27) + 0.05;
         // Teeth point away from the main road, toward the yielding side-road traffic
         teeth.push({ s: j.s + d, x: world.x, y, z: world.z, rot: -sample.heading + side * (Math.PI / 2) });
-      }
-      if (j.name) {
-        group.add(createRoadsideSign(route, j.s - 7, j.name, '#1e3a8a', '#ffffff', side, true));
       }
     }
     // Iconic Dutch yellow-diamond B1 priority road sign ahead of major intersections
@@ -826,6 +828,7 @@ function buildBrabantScenery(
   const vergeTufts: Array<{ s: number; x: number; y: number; z: number; scale: number; yaw: number; tint: number }> = [];
   const grassRand = mulberry32(9137);
   for (let s = Math.max(startS, WARMUP_BGT_MAX_S); s <= endS; s += 2.4) {
+    if (s >= 23169 && s <= 23183) continue;
     if (isOnDeck(ROUTE_STRUCTURES, s, 4)) continue;
     if (roadSegmentAt(ROAD_PROFILE, s).curbs) continue;
     sampleRoute(route, s, sample);
@@ -967,6 +970,7 @@ function buildBrabantScenery(
   const airportFencePosts: Array<{ s: number; x: number; y: number; z: number; h: number }> = [];
 
   for (let s = startS; s <= endS; s += 45) {
+    if (s >= 23169 && s <= 23184) continue;
     if (isOnDeck(ROUTE_STRUCTURES, s, 4)) continue;
     const segment = roadSegmentAt(ROAD_PROFILE, s);
     if (segment.curbs || routeSurfaceAt(segment, s) === 'fietspad' || segment.width < 5 || s < 1211) continue;
@@ -996,6 +1000,12 @@ function buildBrabantScenery(
   );
 
   // White concrete Dutch bermblokken (verge stones) along tight rural curves (matching Broekeindsedijk Street View)
+  for (const s of [23166, 23169]) {
+    if (s < startS || s > endS) continue;
+    sampleRoute(route, s, sample);
+    routeToWorld(sample, smoothRoadHalfWidthAt(ROAD_PROFILE, s) + 0.42, world);
+    bermblokken.push({ s, x: world.x, y: sample.ele, z: world.z, h: sample.heading });
+  }
   for (let s = Math.max(startS, WARMUP_BGT_MAX_S); s <= endS; s += 8) {
     if (isOnDeck(ROUTE_STRUCTURES, s, 4)) continue;
     if (roadSegmentAt(ROAD_PROFILE, s).curbs) continue;
@@ -1928,7 +1938,7 @@ export class ChaingangScene {
 
       const yaw = -this.sample.heading;
       const x = this.worldPos.x;
-      const y = this.worldPos.y;
+      const y = this.worldPos.y + junctionLift(renderS);
       const z = this.worldPos.z;
 
       // Per-rider physical proportions (height 1.66–1.94 m, build breadth 0.85–1.19, posture tuck)
@@ -2274,7 +2284,7 @@ export class ChaingangScene {
 
     // Anchor longitudinally to the exact interpolated road point (eliminates v/k trailing lag & dt jitter)
     const anchorX = this.sample.x + Math.cos(this.sample.heading) * this.camLateral;
-    const anchorY = this.sample.ele;
+    const anchorY = this.sample.ele + junctionLift(pRenderS);
     const anchorZ = this.sample.z + Math.sin(this.sample.heading) * this.camLateral;
 
     const fx = Math.sin(this.camHeading);

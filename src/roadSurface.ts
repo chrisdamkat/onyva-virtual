@@ -3,6 +3,8 @@ import type { Driveways } from './roadside.ts';
 import { ROUTE_ENV, biomeAt, roadsideBiome, type BiomeType } from './environment.ts';
 import {
   ROAD_PROFILE,
+  junctionLift,
+  junctionTables,
   roadSegmentAt,
   routeMaterialAt,
   smoothRoadHalfWidthAt,
@@ -275,6 +277,7 @@ export interface RoadMaterialPalette {
 }
 
 const MATERIAL_KEYS: readonly RoadMaterialKey[] = [
+  'red_table',
   'fietspad_grey',
   'park_path',
   'underpass',
@@ -450,6 +453,8 @@ export function createRoadMaterialPalette(maxAnisotropy: number): RoadMaterialPa
   });
 
   const matMap: Record<RoadMaterialKey, THREE.MeshStandardMaterial> = {
+    red_table: makeMat(makeAlbedo(ctx => paintAsphaltBase(ctx, size, [143, 94, 79], 509)),
+      sharedAsphalt.normal, sharedAsphalt.roughness, 0.96, 0.4),
     park_path: makeMat(parkMap, sharedAsphalt.normal, sharedAsphalt.roughness, 0.98, 0.28),
     underpass: makeMat(underpassMap, sharedAsphalt.normal, sharedAsphalt.roughness, 1, 0.3),
     fietspad_grey: makeMat(greyPathMap, sharedAsphalt.normal, sharedAsphalt.roughness, 1, 0.31),
@@ -576,17 +581,19 @@ function buildAdaptiveStations(route: Route, startS: number, endS: number): Arra
       s,
       x: cx,
       z: cz,
-      ele: sample.ele,
+      ele: sample.ele + junctionLift(s),
       ground: sample.ground,
       heading: sample.heading,
       halfW: smoothRoadHalfWidthAt(ROAD_PROFILE, s),
       matKey,
-      curbs: seg.curbs,
+      curbs: seg.curbs && !(s >= 2295 && s <= 2350),
     });
     // Finer sampling in corners, near structures, or at surface transitions
     const ds = sample.radius < 120 ? 1.5 : sample.radius < 300 ? 2.5 : 5.0;
     if (s === sEnd) break;
-    s = Math.min(sEnd, s + ds);
+    const detailed = (s >= 2290 && s < 2370) ||
+      junctionTables.some(t => s >= t.start - 8 && s <= t.end + 3);
+    s = Math.min(sEnd, detailed ? (Math.floor(s * 2) + 1) / 2 : s + ds);
   }
 
   // Recompute smooth tangents directly from the spline positions so cross-sections stay orthogonal
@@ -680,6 +687,8 @@ function addRoadChunk(
 
   // Bucketed road triangle indices per material key -> clean multi-material BufferGeometry
   const matBuckets: number[][] = palette.materials.map(() => []);
+  const paint: number[] = [];
+  const crossing: number[] = [], cycleLink: number[] = [], tableLink: number[] = [];
 
   // Urban curbs geometry arrays (only emitted on curbed, non-deck stretches)
   const curbPos: number[] = [];
@@ -751,6 +760,25 @@ function addRoadChunk(
     if (i < count - 1) {
       const next = stations[i + 1];
       const midS = (st.s + next.s) * 0.5;
+      // The baked side roads stop short of the GPX. Join their edges to the ribbon
+      // rather than letting aerial imagery or grass show through the crossing.
+      const motor = midS >= 2304 && midS < 2336.5;
+      const cycle = midS >= 2336.5 && midS < 2339.5;
+      const table = midS >= 23170 && midS < 23182;
+      if (motor || cycle || table) {
+        for (const side of [-1, 1]) {
+          if (cycle && side < 0) continue;
+          const apron = motor ? crossing : table ? tableLink : cycleLink;
+          for (const corner of side > 0 ? [0, 1, 2, 1, 3, 2] : [0, 2, 1, 1, 2, 3]) {
+            const row = corner >= 2 ? next : st;
+            const reach = table ? 2.6 - Math.max(0, Math.abs(row.s - 23176) - 3) * 0.8 : 1.9;
+            const outer = corner % 2 !== 0;
+            const lat = side * (row.halfW + (outer ? reach : -0.02));
+            apron.push(row.x + Math.cos(row.heading) * lat,
+              outer ? row.ground - 0.055 : row.ele - 0.035, row.z + Math.sin(row.heading) * lat);
+          }
+        }
+      }
       // Run the ribbon under the oblique plaza edges; only omit the grass shoulders.
       const inOpenSquare = openIntersectionS !== undefined && Math.abs(midS - openIntersectionS - 6) < 14;
       const bucket = matBuckets[palette.indexByKey[st.matKey]];
@@ -768,7 +796,7 @@ function addRoadChunk(
         for (let q = 0; q < 3; q++) {
           vergeIdx.push(vb + q, vb + q + 1, vn + q, vb + q + 1, vn + q + 1, vn + q);
         }
-      } else if (!onDeck && !inOpenSquare) {
+      } else if (!onDeck && !inOpenSquare && !(midS >= 2300 && midS < 2346) && !table) {
         // Soft alpha-feathered grassy berm shoulder on flat stretches (starts outside curb on curbed urban segments)
         const cosN = Math.cos(next.heading);
         const sinN = Math.sin(next.heading);
@@ -916,6 +944,75 @@ function addRoadChunk(
     const mesh = new THREE.Mesh(geo, palette.materials[palette.indexByKey.gravel]);
     mesh.receiveShadow = true;
     container.add(mesh);
+  }
+
+  for (const [positions, material] of [
+    [crossing, palette.sideMaterials[RoadKind.Paved]],
+    [cycleLink, palette.sideMaterials[RoadKind.Cycle]],
+    [tableLink, palette.materials[palette.indexByKey.red_table]],
+  ] as const) {
+    if (!positions.length) continue;
+    const geo = new THREE.BufferGeometry();
+    const uv: number[] = [];
+    for (let i = 0; i < positions.length; i += 3) {
+      if (positions === tableLink) uv.push(0.5 + (positions[i] - positions[0]) / 18, positions[i + 2] / 12);
+      else uv.push(positions[i] / 5, positions[i + 2] / 5);
+    }
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    geo.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+    geo.computeVertexNormals();
+    const mesh = new THREE.Mesh(geo, material);
+    mesh.receiveShadow = true;
+    container.add(mesh);
+  }
+
+  // Interpolate paint directly on the cambered ribbon, including the sloping ramps.
+  function stripe(i: number, left: number, right: number, from = 0, to = 1) {
+    const edge = (row: number, u: number) => {
+      const c = u < -0.55 ? 0 : u < 0 ? 1 : u < 0.55 ? 2 : 3;
+      const k = (row * COLS + c) * 3;
+      return new THREE.Vector3().fromArray(roadPos, k).lerp(
+        new THREE.Vector3().fromArray(roadPos, k + 3), (u - CROSS_LAT[c]) / (CROSS_LAT[c + 1] - CROSS_LAT[c]));
+    };
+    for (let u = left; u < right;) {
+      const v = Math.min(right, CROSS_LAT.find(x => x > u) ?? 1);
+      const a = edge(i, u), b = edge(i, v), c = edge(i + 1, u), d = edge(i + 1, v);
+      const p = a.clone().lerp(c, from), q = b.clone().lerp(d, from);
+      a.lerp(c, to);
+      b.lerp(d, to);
+      for (const point of [p, q, a, q, b, a]) paint.push(point.x, point.y + 0.005, point.z);
+      u = v;
+    }
+  }
+  for (let i = 0; i < count - 1; i++) {
+    const { s, halfW } = stations[i];
+    if (s === 2301) stripe(i, 0, 0.96, 0, 0.6);
+    if (s === 2339) stripe(i, -0.96, 0, 0, 0.6);
+    if (s >= 2304 && s < 2336.5 && s % 1 === 0) {
+      stripe(i, -0.99, -0.88);
+      stripe(i, 0.88, 0.99);
+    }
+    for (const { start, end, ramp } of junctionTables) {
+      const entry = s >= start && s < start + ramp;
+      if (!entry && !(s >= end - ramp && s < end)) continue;
+      const distance = entry ? start + ramp - s : s + 0.5 - (end - ramp);
+      if (distance === 0.5) stripe(i, -0.94, 0.94, entry ? 0.7 : 0, entry ? 1 : 0.3);
+      for (let k = 0; k < 15; k++) {
+        if (k % 2 && distance > ramp / 2) continue;
+        const u = (k - 7) * 0.13;
+        stripe(i, u - 0.045 / halfW, u + 0.045 / halfW);
+      }
+    }
+  }
+  if (paint.length) {
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(paint, 3));
+    geo.computeVertexNormals();
+    const markings = new THREE.Mesh(geo, new THREE.MeshLambertMaterial({
+      color: 0xe3dfce, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2,
+    }));
+    markings.receiveShadow = true;
+    container.add(markings);
   }
 
   // Assemble multi-material road BufferGeometry
@@ -1138,12 +1235,98 @@ export function buildTexturedSideRoads(
   return group;
 }
 
-/**
- * Render baked Dutch roadside furniture:
- * 1. Real PDOK BGT streetlamps (lichtmasten) with warm evening luminaire glow
- * 2. Dutch speed humps (drempels) with white piano-key ramp markings
- * 3. Zebra crossings at curbed urban junctions
- */
+function addFokkerwegSignals(group: THREE.Group, route: Route, sample: RouteSample) {
+  const poles: THREE.Matrix4[] = [], boxes: THREE.Matrix4[] = [];
+  const poleColors: number[] = [], boxColors: number[] = [];
+  const part = new THREE.Object3D();
+  const black = 0x191d22, white = 0xebece4;
+  // BGT paal points (June 2026). Heights, arm spans and head orientations inferred from Street View.
+  const signals = [
+    [2301, -1814.88, -1066.79, 0],
+    [2339, -1850, -1082.06, Math.PI],
+    [2315, -1825.61, -1075.78, Math.PI / 2],
+    [2334, -1841.71, -1085.68, -Math.PI / 2],
+    [2320, -1834.19, -1070.48, Math.PI / 2],
+    [2342, -1853.14, -1082.02, Math.PI / 2, 9.6],
+    [2299, -1818.03, -1057.14, -Math.PI / 2, 8],
+    [2349, -1860.4, -1083.72, Math.PI],
+    [2354, -1868.28, -1079.03, Math.PI, 6],
+    [2300, -1814.07, -1065.76, 0, 0, 1],
+    [2341, -1851.4, -1082.89, Math.PI, 0, 1],
+    [2349, -1859.11, -1084.41, Math.PI / 2, 0, 1],
+    [2299, -1816.72, -1057.72, -Math.PI / 2, 0, 1],
+  ];
+  for (const [s, x, z, turn, arm, button] of signals) {
+    sampleRoute(route, s, sample);
+    const yaw = -sample.heading;
+    const radius = arm ? 0.105 : 0.067;
+    const top = arm ? 6.4 : 3.25;
+    function cylinder(y: number, height: number, color: number) {
+      part.position.set(x, sample.ele + y, z);
+      part.rotation.set(0, yaw, 0);
+      part.scale.set(radius, height, radius);
+      part.updateMatrix();
+      poles.push(part.matrix.clone());
+      poleColors.push(color);
+    }
+    function box(dx: number, y: number, depth: number, w: number, h: number, d: number, color: number) {
+      const a = yaw + turn;
+      part.position.set(x + dx * Math.cos(yaw) + depth * Math.sin(a), sample.ele + y,
+        z - dx * Math.sin(yaw) + depth * Math.cos(a));
+      part.rotation.set(0, a, 0);
+      part.scale.set(w, h, d);
+      part.updateMatrix();
+      boxes.push(part.matrix.clone());
+      boxColors.push(color);
+    }
+    for (let i = 0; i < (button ? 6 : 10); i++) cylinder(i * 0.2, 0.2, i % 2 ? white : black);
+    if (button) {
+      box(0, 1.1, 0.05, 0.19, 0.31, 0.18, 0xffbc21);
+      box(0, 1.1, 0.15, 0.105, 0.105, 0.03, black);
+      continue;
+    }
+    cylinder((top + 1.9) / 2, top - 1.9, arm ? white : black);
+    const span = arm ? (turn === -Math.PI / 2 ? arm : -arm) : 0;
+    if (arm) {
+      part.position.set(x + span / 2 * Math.cos(yaw), sample.ele + top, z - span / 2 * Math.sin(yaw));
+      part.rotation.set(0, yaw, 0);
+      part.scale.set(arm, 0.14, 0.14);
+      part.updateMatrix();
+      boxes.push(part.matrix.clone());
+      boxColors.push(white);
+    }
+    for (const dx of arm ? [span * 0.47, span * 0.94] : [0]) {
+      const y = top - 0.54;
+      box(dx, y, 0.16, 0.39, 1.02, 0.25, black);
+      box(dx, y, 0.28, 0.43, 1.06, 0.025, white);
+      box(dx, y, 0.30, 0.38, 1.01, 0.025, black);
+      for (let i = 0; i < 3; i++) {
+        const level = y + (1 - i) * 0.31;
+        box(dx, level + 0.13, 0.41, 0.29, 0.035, 0.22, black);
+        part.position.set(x + dx * Math.cos(yaw) + 0.33 * Math.sin(yaw + turn), sample.ele + level,
+          z - dx * Math.sin(yaw) + 0.33 * Math.cos(yaw + turn));
+        part.rotation.set(Math.PI / 2, yaw + turn, 0, 'YXZ');
+        part.scale.set(0.108, 0.035, 0.108);
+        part.updateMatrix();
+        poles.push(part.matrix.clone());
+        poleColors.push(i === (turn === 0 || turn === Math.PI ? 2 : 0) ? (i === 2 ? 0x28f79a : 0xff3022) : 0x303639);
+      }
+    }
+  }
+  const material = new THREE.MeshLambertMaterial();
+  function batch(geometry: THREE.BufferGeometry, matrices: THREE.Matrix4[], colors: number[]) {
+    const mesh = new THREE.InstancedMesh(geometry, material, matrices.length);
+    matrices.forEach((matrix, i) => {
+      mesh.setMatrixAt(i, matrix);
+      mesh.setColorAt(i, new THREE.Color(colors[i]));
+    });
+    mesh.castShadow = true;
+    group.add(mesh);
+  }
+  batch(new THREE.CylinderGeometry(1, 1, 1, 10), poles, poleColors);
+  batch(new THREE.BoxGeometry(), boxes, boxColors);
+}
+
 export function buildRoadFurniture(
   route: Route,
   profile: RouteRoadProfile,
@@ -1154,6 +1337,8 @@ export function buildRoadFurniture(
   const sample: RouteSample = { x: 0, z: 0, ele: 0, ground: 0, heading: 0, grade: 0, radius: 10000 };
   const world = { x: 0, y: 0, z: 0 };
   const dummy = new THREE.Object3D();
+
+  if (startS <= 2320 && endS >= 2320) addFokkerwegSignals(group, route, sample);
 
   // 1. Real BGT streetlamps
   const lamps = profile.lamps.filter((l) => l.s >= startS && l.s <= endS);

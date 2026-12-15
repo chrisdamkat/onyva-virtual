@@ -1146,6 +1146,7 @@ export function buildMicroProps(
   for (let s = Math.max(0, collectionS - 80); s <= Math.min(endS, warmupEndS); s += s >= 120 && s < 190 ? 0.55 : 6.5) {
     if (isOnDeck(ROUTE_STRUCTURES, s, 3)) continue;
     if (Math.abs(s - collectionS - 6) < 14) continue;
+    if (s >= 2295 && s <= 2352) continue;
     sampleRoute(route, s, sample);
     if (Math.abs(sample.ele - sample.ground) > 0.2) continue;
     const hw = smoothRoadHalfWidthAt(ROAD_PROFILE, s);
