@@ -4,7 +4,8 @@ import { computeViaductBannerPlacement, createDrapedBannerGeometry } from './ony
 import { RoadKind, RoadNetwork } from './roads.ts';
 import { buildTexturedSideRoads } from './roadSurface.ts';
 import { buildRoute, sampleRoute, type GpxPoint } from './route.ts';
-import { isOnDeck } from './structureMeshes.ts';
+import { WaterIndex, isOnDeck } from './structureMeshes.ts';
+import { Driveways } from './roadside.ts';
 import { ROUTE_STRUCTURES, VIADUCT_CLEARANCE_M, VIADUCT_DECK_M, applyStructures, rampLength, type RouteStructure } from './structures.ts';
 import { RouteHeightField, VERGE_INNER_M, VERGE_OUTER_M, vergeHeight } from './terrain.ts';
 import { gableSlopes } from './warmupBgt.ts';
@@ -36,6 +37,22 @@ function straightRoute(lengthKm: number, ele: (km: number) => number) {
   }
   return buildRoute(pts, 5);
 }
+
+describe('roadside entrances', () => {
+  it('opens the Pallande driveway on the right without clearing the opposite verge', () => {
+    const route = straightRoute(0.1, () => 16);
+    for (let i = 0; i < route.x.length; i++) {
+      route.x[i] = -7209;
+      route.z[i] = -7020 - i * route.step;
+    }
+    const heights = new RouteHeightField(route);
+    const drives = new Driveways(route, heights, new WaterIndex([], heights, 16));
+    expect(drives.overlaps(31, 1, 0)).toBe(true);
+    expect(drives.overlaps(31, -1, 0)).toBe(false);
+    expect(drives.overlaps(28, 1, 0)).toBe(false);
+    expect(drives.overlaps(28, 1, 3)).toBe(true);
+  });
+});
 
 describe('bridge and underpass elevation profiles', () => {
   it('raises the road onto a canal bridge with ramps while the ground stays flat', () => {

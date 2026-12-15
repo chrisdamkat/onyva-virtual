@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { AerialTerrainLayer } from './aerialTerrain.ts';
 import { fieldAt } from './fields.ts';
+import { canopyTrees, Driveways, hasCanopySurvey } from './roadside.ts';
 import { ROUTE_ENV, biomeAt, roadsideBiome, type BiomeType } from './environment.ts';
 import { buildOnyvaRoadsideBanners } from './onyvaBanners.ts';
 import {
@@ -511,6 +512,7 @@ function buildBrabantScenery(
   network: RoadNetwork,
   water: WaterIndex,
   heightField: RouteHeightField,
+  drives: Driveways,
 ): THREE.Group {
   const group = new THREE.Group();
   const rand = mulberry32(1900);
@@ -580,7 +582,7 @@ function buildBrabantScenery(
           const z = world.z - along * Math.cos(sample.heading);
           return !network.isNearRoad(x, z, 2) && !water.isWater(x, z, 2) && !nearBuilding(x, z, 2);
         });
-        if (clear && place(offset, 1.2)) {
+        if (clear && !drives.overlaps(s, side, len / 2) && place(offset, 1.2)) {
           hedges.push({
             s, x: world.x, y: world.y, z: world.z, rot: -sample.heading, lenScale: len / 15.8,
             copper: gardenRand() < 0.12, height: lowGarden ? 0.44 : 0.6 + gardenRand() * 0.4,
@@ -619,6 +621,7 @@ function buildBrabantScenery(
     }
     for (const side of [-1, 1]) {
       const biome = roadsideBiome(s, side);
+      if (hasCanopySurvey(s) || drives.overlaps(s, side, 1.5)) continue;
       if (paardseheide(s) || rouwven(s) || (s >= 24765 && s < 24875) || (s >= 36440 && s < 36585)) {
         if (paardseheide(s) && side < 0) continue;
         if (place(side * (halfW + 1.65 + rand() * 0.55), 1.2)) {
@@ -731,6 +734,26 @@ function buildBrabantScenery(
     }
   }
 
+  // AHN gives crown peaks, not trunk centres. Keep a clear edge even for overhanging crowns.
+  const crownRand = mulberry32(819);
+  for (const [x, z, height] of canopyTrees) {
+    const i = heightField.nearestIndex(x, z);
+    if (i < 0) continue;
+    const h = route.heading[i];
+    const s = i * route.step + (x - route.x[i]) * Math.sin(h) - (z - route.z[i]) * Math.cos(h);
+    if (s < startS || s > endS || isOnDeck(ROUTE_STRUCTURES, s, 4)) continue;
+    sampleRoute(route, s, sample);
+    const lat = (x - sample.x) * Math.cos(h) + (z - sample.z) * Math.sin(h);
+    const side = Math.sign(lat);
+    const offset = Math.max(smoothRoadHalfWidthAt(ROAD_PROFILE, s) + 1.1, Math.abs(lat));
+    routeToWorld(sample, side * offset, world);
+    if (drives.overlaps(s, side, 0.8) || nearBuilding(world.x, world.z, 1) ||
+        network.isNearRoad(world.x, world.z, 0.65) || water.isWater(world.x, world.z, 0.7)) continue;
+    oaks.push({ s, x: world.x, y: sample.ground - 0.14, z: world.z,
+      scale: Math.min(2.1, height / 10), tint: crownRand(),
+      leanX: (crownRand() - 0.5) * 0.09, leanZ: (crownRand() - 0.5) * 0.09 });
+  }
+
   const color = new THREE.Color();
   const foliage = getFoliageResources();
 
@@ -741,6 +764,7 @@ function buildBrabantScenery(
     sampleRoute(route, s, sample);
     if (Math.abs(sample.ele - sample.ground) > 0.15 || isOnDeck(ROUTE_STRUCTURES, s, 5)) continue;
     const side = Math.floor(s / 240) % 2 ? 1 : -1;
+    if (hasCanopySurvey(s) || drives.overlaps(s, side, 1)) continue;
     if (roadsideBiome(s, side) !== 'farmland' || roadSegmentAt(ROAD_PROFILE, s).curbs) continue;
     routeToWorld(sample, side * (smoothRoadHalfWidthAt(ROAD_PROFILE, s) + 1.8), world);
     if (network.isNearRoad(world.x, world.z, 1.1) || water.isWater(world.x, world.z, 1.2) ||
@@ -772,6 +796,7 @@ function buildBrabantScenery(
     for (const side of [-1, 1]) {
       if (roadsideBiome(s, side) !== 'forest') continue;
       for (const offset of [4.25, 8, 14, 22]) {
+        if (offset < 10 && (hasCanopySurvey(s) || drives.overlaps(s, side, 2))) continue;
         routeToWorld(sample, side * (offset + woodRand() * offset * 0.34), world);
         if (fieldAt(world.x, world.z) || nearBuilding(world.x, world.z, 2) ||
             network.isNearRoad(world.x, world.z, 1.4) || water.isWater(world.x, world.z, 1)) continue;
@@ -919,6 +944,7 @@ function buildBrabantScenery(
     if (Math.abs(sample.ele - sample.ground) > 0.55) continue;
     const halfW = smoothRoadHalfWidthAt(ROAD_PROFILE, s);
     for (const side of [-1, 1]) {
+      if (drives.overlaps(s, side, 1)) continue;
       const lush = rouwven(s) || Math.sin(s * 0.09 + side) + 0.6 * Math.cos(s * 0.17) > 0;
       if (!lush && grassRand() < 0.54) continue;
       const lat = side * (halfW + 0.46 + grassRand() * 0.88);
@@ -1020,7 +1046,7 @@ function buildBrabantScenery(
     }
   }
 
-  // Continuous trimmed Dutch hedges (Scherpenering airport right verge + village garden frontages)
+  // Trimmed hedges along village gardens and unsurveyed airport verges.
   if (hedges.length > 0) {
     const hedgeMat = new THREE.MeshLambertMaterial({ map: createHedgeTexture(), emissive: 0x141905 });
     const hedgeGeo = new THREE.BoxGeometry(1.15, 1.65, 15.8, 1, 3, 4);
@@ -1059,6 +1085,7 @@ function buildBrabantScenery(
     sampleRoute(route, s, sample);
     const halfW = smoothRoadHalfWidthAt(ROAD_PROFILE, s);
     for (const side of [-1, 1]) {
+      if (drives.overlaps(s, side, 0.5)) continue;
       const lateral = side * (halfW + 0.65);
       routeToWorld(sample, lateral, world);
       posts.push({ s, x: world.x, y: vergeHeight(sample.ele, sample.ground, lateral), z: world.z, h: sample.heading });
@@ -1086,8 +1113,10 @@ function buildBrabantScenery(
     if (roadSegmentAt(ROAD_PROFILE, s).curbs) continue;
     sampleRoute(route, s, sample);
     if (sample.radius > 140 || Math.abs(sample.ele - sample.ground) > 0.45) continue;
+    if (Math.abs(s - 11955) < 80 || Math.abs(s - 31105) < 80) continue;
     const halfW = smoothRoadHalfWidthAt(ROAD_PROFILE, s);
     for (const side of [-1, 1]) {
+      if (drives.overlaps(s, side, 0.5)) continue;
       const lat = side * (halfW + 0.36);
       routeToWorld(sample, lat, world);
       if (network.isNearRoad(world.x, world.z, 0.35)) continue;
@@ -1202,7 +1231,13 @@ function buildBrabantScenery(
     const halfW = smoothRoadHalfWidthAt(ROAD_PROFILE, s);
     const raised = Math.abs(sample.ele - sample.ground) > 0.4;
 
-    if ((biome === 'farmland' || biome === 'heath') && !raised) {
+    if (roadsideBiome(s, -1) === 'airport' && !raised) {
+      const lat = -(halfW + 5.8);
+      routeToWorld(sample, lat, world);
+      if (!network.isNearRoad(world.x, world.z, 1.2)) {
+        airportFencePosts.push({ s, x: world.x, y: sample.ground, z: world.z, h: sample.heading });
+      }
+    } else if ((biome === 'farmland' || biome === 'heath') && !raised) {
       if (s % 168 < 24 && !rouwven(s) && !paardseheide(s)) {
         const side: -1 | 1 = (Math.floor(s / 168) % 2 === 0 ? 1 : -1);
         const lat = side * (halfW + 1.35);
@@ -1210,12 +1245,6 @@ function buildBrabantScenery(
         if (!network.isNearRoad(world.x, world.z, 0.8)) {
           duikers.push({ s, x: world.x, y: vergeHeight(sample.ele, sample.ground, lat), z: world.z, h: sample.heading, side });
         }
-      }
-    } else if (biome === 'airport' && !raised) {
-      const lat = -(halfW + 5.8);
-      routeToWorld(sample, lat, world);
-      if (!network.isNearRoad(world.x, world.z, 1.2)) {
-        airportFencePosts.push({ s, x: world.x, y: sample.ground, z: world.z, h: sample.heading });
       }
     }
   }
@@ -1261,6 +1290,7 @@ function buildBrabantScenery(
   // Fence selected pasture boundaries rather than placing isolated panels on both sides of every field.
   for (let s = Math.max(startS, WARMUP_BGT_MAX_S); s < endS; s += 11.2) {
     const side = Math.floor(s / 180) % 3 - 1;
+    if (drives.overlaps(s, side, 5.6)) continue;
     if (!side || roadsideBiome(s, side) !== 'farmland' || isOnDeck(ROUTE_STRUCTURES, s, 8)) continue;
     if (paardseheide(s) || rouwven(s)) continue;
     sampleRoute(route, s, sample);
@@ -1739,6 +1769,7 @@ export class ChaingangScene {
       return BIOME_GROUND[ni >= 0 ? biomeAt(ROUTE_ENV, ni * route.step) : 'farmland'];
     };
     const roadPalette = createRoadMaterialPalette(this.renderer.capabilities.getMaxAnisotropy());
+    const drives = new Driveways(route, heightField, water);
     this.scene.add(
       buildRealisticRoadAndVerge(
         route,
@@ -1749,6 +1780,7 @@ export class ChaingangScene {
         GRASS_UV_TILE_M,
         roadPalette,
         water,
+        drives,
         waypoints.collectionS,
       ),
     );
@@ -1767,7 +1799,7 @@ export class ChaingangScene {
     this.lampHaloMat = (furniture.userData.lampHaloMat as THREE.MeshBasicMaterial | undefined) ?? null;
     this.lampPoolMat = (furniture.userData.lampPoolMat as THREE.MeshBasicMaterial | undefined) ?? null;
     this.scene.add(buildMicroProps(route, waypoints.collectionS, WARMUP_BGT_MAX_S, maxS, heightField, water));
-    this.scene.add(buildBrabantScenery(route, minS, maxS, ROAD_NETWORK, water, heightField));
+    this.scene.add(buildBrabantScenery(route, minS, maxS, ROAD_NETWORK, water, heightField, drives));
     this.scene.add(
       buildOnyvaRoadsideBanners(route, waypoints.collectionS, waypoints.startS, minS, maxS, ROAD_NETWORK, water),
     );

@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import type { Driveways } from './roadside.ts';
 import { ROUTE_ENV, biomeAt, roadsideBiome, type BiomeType } from './environment.ts';
 import {
   ROAD_PROFILE,
@@ -143,7 +144,7 @@ function buildKlinkersMaps(
   const rctx = rCanvas.getContext('2d')!;
 
   // Sand joints background (warm Dutch paving sand)
-  ctx.fillStyle = '#9a9285';
+  ctx.fillStyle = '#726557';
   ctx.fillRect(0, 0, size, size);
   rctx.fillStyle = '#e8e8e8';
   rctx.fillRect(0, 0, size, size);
@@ -151,51 +152,32 @@ function buildKlinkersMaps(
   const heights = new Float32Array(size * size);
   heights.fill(0.18);
 
-  // Dutch running-bond betonklinkers
+  // Interlocking 2:1 herringbone. Wrap boundary bricks across the tile seam.
   const rows = 32;
-  const cols = 16;
-  const bh = size / rows;
-  const bw = size / cols;
-  const gap = 2;
-
-  for (let row = 0; row < rows; row++) {
-    const offset = (row % 2) * (bw * 0.5);
-    for (let col = -1; col <= cols; col++) {
-      const bx = col * bw + offset;
-      const by = row * bh;
-      // Warm light-grey / weathered beige Dutch betonklinkers
-      const pick = rand();
-      let r: number;
-      let g: number;
-      let b: number;
-      if (pick < 0.55) {
-        const v = 152 + Math.floor(rand() * 24);
-        r = v + 6;
-        g = v + 2;
-        b = v - 6;
-      } else if (pick < 0.85) {
-        const v = 144 + Math.floor(rand() * 22);
-        r = v + 12;
-        g = v + 4;
-        b = v - 8;
-      } else {
-        const v = 132 + Math.floor(rand() * 20);
-        r = v + 4;
-        g = v + 2;
-        b = v - 2;
-      }
-      ctx.fillStyle = `rgb(${r},${g},${b})`;
+  const unit = size / rows;
+  const gap = 1.5;
+  const shades = Array.from({ length: rows * rows }, () => rand());
+  for (let row = -1; row < rows; row++) {
+    for (let col = -1; col < rows; col++) {
+      const phase = (col - row + rows) % 4;
+      if (phase !== 0 && phase !== 3) continue;
+      const bx = col * unit, by = row * unit;
+      const bw = phase === 0 ? 2 * unit : unit;
+      const bh = phase === 0 ? unit : 2 * unit;
+      const shade = shades[((row + rows) % rows) * rows + (col + rows) % rows];
+      const v = 115 + Math.floor(shade * 33);
+      ctx.fillStyle = `rgb(${v + 17},${v + 4},${v - 8})`;
       ctx.fillRect(bx + gap * 0.5, by + gap * 0.5, bw - gap, bh - gap);
 
-      const rv = 175 + Math.floor(rand() * 45);
+      const rv = 175 + Math.floor(shade * 45);
       rctx.fillStyle = `rgb(${rv},${rv},${rv})`;
       rctx.fillRect(bx + gap * 0.5, by + gap * 0.5, bw - gap, bh - gap);
 
-      const x0 = Math.max(0, Math.floor(bx + gap * 0.5));
-      const x1 = Math.min(size, Math.ceil(bx + bw - gap * 0.5));
-      const y0 = Math.max(0, Math.floor(by + gap * 0.5));
-      const y1 = Math.min(size, Math.ceil(by + bh - gap * 0.5));
-      const brickH = 0.72 + rand() * 0.25;
+      const x0 = Math.max(0, bx + 1);
+      const x1 = Math.min(size, bx + bw - 1);
+      const y0 = Math.max(0, by + 1);
+      const y1 = Math.min(size, by + bh - 1);
+      const brickH = 0.72 + shade * 0.25;
       for (let py = y0; py < y1; py++) {
         for (let px = x0; px < x1; px++) {
           heights[py * size + px] = brickH;
@@ -633,6 +615,7 @@ export function buildRealisticRoadAndVerge(
   grassUvTileM: number,
   palette: RoadMaterialPalette,
   water: WaterIndex,
+  drives: Driveways,
   openIntersectionS?: number,
 ): THREE.Group {
   const container = new THREE.Group();
@@ -649,7 +632,7 @@ export function buildRealisticRoadAndVerge(
     let last = first + 1;
     while (last < stations.length - 1 && stations[last].s - stations[first].s < 2000) last++;
     addRoadChunk(container, stations.slice(first, last + 1), groundMaterial, biomeGround, grassUvTileM,
-      palette, bermMat, curbMat, water, openIntersectionS);
+      palette, bermMat, curbMat, water, drives, openIntersectionS);
     first = last;
   }
   return container;
@@ -665,6 +648,7 @@ function addRoadChunk(
   bermMat: THREE.Material,
   curbMat: THREE.Material,
   water: WaterIndex,
+  drives: Driveways,
   openIntersectionS?: number,
 ): void {
   const count = stations.length;
@@ -675,8 +659,11 @@ function addRoadChunk(
   const CROSS_CROWN = [-0.035, 0.005, 0.025, 0.005, -0.035];
   const COLS = 5;
 
-  const roadPos = new Float32Array(count * COLS * 3);
-  const roadUv = new Float32Array(count * COLS * 2);
+  const seams = stations.filter((st, i) => i > 0 &&
+    (st.matKey === 'klinkers') !== (stations[i - 1].matKey === 'klinkers')).length;
+  const roadPos = new Float32Array((count + seams) * COLS * 3);
+  const roadUv = new Float32Array((count + seams) * COLS * 2);
+  let seamIndex = count;
   const roadColor = stations.some(st => st.matKey === 'underpass') ? new Float32Array(roadPos.length).fill(1) : null;
   const tunnel = roadColor && ROUTE_STRUCTURES.find(st => st.type === 'underpass' && st.s0 < 3420 && st.s1 > 3260);
 
@@ -720,6 +707,8 @@ function addRoadChunk(
       roadColor.fill(shade, i * COLS * 3, (i + 1) * COLS * 3);
     }
 
+    const bricks = st.matKey === 'klinkers';
+    const seam = i > 0 && bricks !== (stations[i - 1].matKey === 'klinkers');
     for (let c = 0; c < COLS; c++) {
       const lat = CROSS_LAT[c] * st.halfW;
       const vi = (i * COLS + c) * 3;
@@ -728,9 +717,18 @@ function addRoadChunk(
       roadPos[vi + 2] = st.z + sinH * lat;
 
       const ui = (i * COLS + c) * 2;
-      roadUv[ui] = CROSS_U[c];
-      roadUv[ui + 1] = vCoord;
+      const brickU = (lat + st.s) / (3.2 * Math.SQRT2);
+      const brickV = (st.s - lat) / (3.2 * Math.SQRT2);
+      roadUv[ui] = bricks ? brickU : CROSS_U[c];
+      roadUv[ui + 1] = bricks ? brickV : vCoord;
+      if (seam) {
+        const v = seamIndex * COLS + c;
+        roadPos.set(roadPos.subarray(vi, vi + 3), v * 3);
+        roadUv[v * 2] = bricks ? CROSS_U[c] : brickU;
+        roadUv[v * 2 + 1] = bricks ? vCoord : brickV;
+      }
     }
+    if (seam) seamIndex++;
 
     // Verge cross-section starts at st.halfW and slopes out to VERGE_OUTER_M
     const ox = cosH * VERGE_OUTER_M;
@@ -757,7 +755,7 @@ function addRoadChunk(
       const inOpenSquare = openIntersectionS !== undefined && Math.abs(midS - openIntersectionS - 6) < 14;
       const bucket = matBuckets[palette.indexByKey[st.matKey]];
       const a0 = i * COLS;
-      const b0 = (i + 1) * COLS;
+      const b0 = ((next.matKey === 'klinkers') !== bricks ? seamIndex : i + 1) * COLS;
       for (let c = 0; c < COLS - 1; c++) {
         bucket.push(a0 + c, a0 + c + 1, b0 + c, a0 + c + 1, b0 + c + 1, b0 + c);
       }
@@ -857,7 +855,7 @@ function addRoadChunk(
       const sin = Math.sin(st.heading);
       const cx = st.x + side * cos * (st.halfW + 3.7);
       const cz = st.z + side * sin * (st.halfW + 3.7);
-      if (st.curbs || roadsideBiome(st.s, side) !== 'farmland' || Math.abs(st.ground - st.ele) > 0.05 ||
+      if (st.curbs || drives.overlaps(st.s, side, 2.5) || roadsideBiome(st.s, side) !== 'farmland' || Math.abs(st.ground - st.ele) > 0.05 ||
           isOnDeck(ROUTE_STRUCTURES, st.s, 8) || ROAD_NETWORK.isNearRoad(cx, cz, 3.5) || water.isWater(cx, cz, 3.5)) {
         if (previous >= 0) {
           for (let k = 0; k < bankProfile.length; k++) vergePos[(previous + k) * 3 + 1] = previousGround + TERRAIN_OFFSET_M;
@@ -886,6 +884,38 @@ function addRoadChunk(
       previous = base;
       previousGround = st.ground;
     }
+  }
+
+  // Flared gravel aprons cross the grass shoulder, sloping from the camber to the terrain.
+  const apronPos: number[] = [], apronUv: number[] = [], apronIdx: number[] = [];
+  for (const drive of drives.items) {
+    if (drive.s < stations[0].s || drive.s >= stations[count - 1].s) continue;
+    const i = stations.findIndex(st => st.s > drive.s);
+    const a = stations[i - 1], b = stations[i];
+    const t = (drive.s - a.s) / (b.s - a.s);
+    const base = apronPos.length / 3;
+    const cos = Math.cos(a.heading), sin = Math.sin(a.heading);
+    for (const outer of [false, true]) {
+      const lat = drive.side * (a.halfW + t * (b.halfW - a.halfW) + (outer ? drive.depth : -0.06));
+      for (const end of [-1, 1]) {
+        const along = end * (drive.width / 2 + (outer ? 0 : 0.7));
+        apronPos.push(a.x + t * (b.x - a.x) + cos * lat + sin * along,
+          a.ele + (t + along / (b.s - a.s)) * (b.ele - a.ele) - (outer ? 0.11 : 0.025),
+          a.z + t * (b.z - a.z) + sin * lat - cos * along);
+        apronUv.push(end < 0 ? 0 : 1, outer ? drive.depth / 5 : 0);
+      }
+    }
+    apronIdx.push(base, base + 1, base + 2, base + 1, base + 3, base + 2);
+  }
+  if (apronIdx.length) {
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(apronPos, 3));
+    geo.setAttribute('uv', new THREE.Float32BufferAttribute(apronUv, 2));
+    geo.setIndex(apronIdx);
+    geo.computeVertexNormals();
+    const mesh = new THREE.Mesh(geo, palette.materials[palette.indexByKey.gravel]);
+    mesh.receiveShadow = true;
+    container.add(mesh);
   }
 
   // Assemble multi-material road BufferGeometry
