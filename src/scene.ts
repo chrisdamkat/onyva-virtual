@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { AerialTerrainLayer } from './aerialTerrain.ts';
 import { fieldAt } from './fields.ts';
-import { canopyTrees, Driveways, hasCanopySurvey } from './roadside.ts';
+import { canopyTrees, Driveways } from './roadside.ts';
 import { ROUTE_ENV, biomeAt, roadsideBiome, type BiomeType } from './environment.ts';
 import { buildOnyvaRoadsideBanners } from './onyvaBanners.ts';
 import {
@@ -66,18 +66,15 @@ function createGrassTexture(): THREE.CanvasTexture {
   ctx.fillStyle = '#f2f2f2';
   ctx.fillRect(0, 0, 256, 256);
 
-  // Subtle mowing / pasture stripes
-  ctx.fillStyle = '#e4e4e4';
-  for (let i = 0; i < 256; i += 32) {
-    ctx.fillRect(0, i, 256, 16);
-  }
-
   const rand = mulberry32(99);
-  for (let i = 0; i < 2200; i++) {
+  for (let i = 0; i < 8500; i++) {
     const x = rand() * 256;
     const y = rand() * 256;
-    ctx.fillStyle = rand() > 0.5 ? 'rgba(255,255,255,0.35)' : 'rgba(150,150,150,0.25)';
-    ctx.fillRect(x, y, 3, 3);
+    ctx.strokeStyle = rand() > 0.52 ? 'rgba(255,255,245,0.64)' : 'rgba(110,104,82,0.33)';
+    ctx.beginPath();
+    ctx.moveTo(x, y);
+    ctx.lineTo(x + rand() * 4 - 2, y + rand() * 4);
+    ctx.stroke();
   }
 
   const tex = new THREE.CanvasTexture(canvas);
@@ -88,7 +85,7 @@ function createGrassTexture(): THREE.CanvasTexture {
   return tex;
 }
 
-const GRASS_UV_TILE_M = 22;
+const GRASS_UV_TILE_M = 9;
 
 const BIOME_GROUND: Record<BiomeType, THREE.Color> = {
   forest: new THREE.Color(0x3f5434),
@@ -620,29 +617,9 @@ function buildBrabantScenery(
       }
     }
     for (const side of [-1, 1]) {
-      const biome = roadsideBiome(s, side);
-      if (hasCanopySurvey(s) || drives.overlaps(s, side, 1.5)) continue;
-      if (paardseheide(s) || rouwven(s) || (s >= 24765 && s < 24875) || (s >= 36440 && s < 36585)) {
-        if (paardseheide(s) && side < 0) continue;
-        if (place(side * (halfW + 1.65 + rand() * 0.55), 1.2)) {
-          oaks.push({ s, x: world.x, y: world.y - 0.1, z: world.z, scale: 1.34 + rand() * 0.38,
-            tint: rand(), leanX: (rand() - 0.5) * 0.06, leanZ: (rand() - 0.5) * 0.06 });
-        }
-      } else if (biome === 'forest') {
-        if (rand() > 0.14 && place(side * (halfW + 2.8 + rand() * 1.4), 1.4)) {
-          oaks.push({
-            s,
-            x: world.x,
-            y: world.y,
-            z: world.z,
-            scale: 1.19 + rand() * 0.52,
-            tint: rand(),
-            leanX: (rand() - 0.5) * 0.08,
-            leanZ: (rand() - 0.5) * 0.08,
-          });
-        }
+      if (roadsideBiome(s, side) === 'forest') {
         // Undergrowth / shrub bank right behind the verge so trunks never float over empty sky
-        if (rand() > 0.15 && place(side * (halfW + 3.6 + rand() * 3.8), 1.1)) {
+        if (!drives.overlaps(s, side, 2) && rand() > 0.15 && place(side * (halfW + 3.6 + rand() * 3.8), 1.1)) {
           shrubs.push({
             s,
             x: world.x,
@@ -671,65 +648,6 @@ function buildBrabantScenery(
           else if (rand() < 0.28) birches.push(item);
           else oaks.push(item);
         }
-      } else if (biome === 'airport') {
-        if (place(side * (halfW + 2.4 + rand() * 0.7), 1.3)) {
-          oaks.push({
-            s,
-            x: world.x,
-            y: world.y,
-            z: world.z,
-            scale: 0.95 + rand() * 0.35,
-            tint: rand(),
-            leanX: (rand() - 0.5) * 0.05,
-            leanZ: (rand() - 0.5) * 0.05,
-          });
-        }
-        if (side > 0 && place(halfW + 5.0, 1.0)) {
-          hedges.push({ s, x: world.x, y: world.y, z: world.z, rot: -sample.heading,
-            lenScale: 1.05, copper: false, height: 1 });
-        }
-      } else if (biome === 'farmland' || biome === 'heath') {
-        if (rand() < 0.58) continue;
-        const closeAvenue = rand() < 0.55;
-        const offset = side * (closeAvenue ? halfW + 2.6 + rand() * 1.6 : halfW + 8 + rand() * 20);
-        if (!place(offset, 1.5)) continue;
-        const item: TreeItem = {
-          s,
-          x: world.x,
-          y: world.y,
-          z: world.z,
-          scale: 0.82 + rand() * 0.65,
-          tint: rand(),
-          leanX: (rand() - 0.5) * 0.09,
-          leanZ: (rand() - 0.5) * 0.09,
-        };
-        if (rand() < 0.18) birches.push(item);
-        else oaks.push(item);
-        if (rand() < 0.32 && place(side * (halfW + 4.2 + rand() * 4), 1.2)) {
-          shrubs.push({
-            s,
-            x: world.x,
-            y: world.y,
-            z: world.z,
-            scaleX: 0.8 + rand() * 0.6,
-            scaleY: 0.65 + rand() * 0.45,
-            yaw: rand() * Math.PI * 2,
-            tint: rand(),
-          });
-        }
-      } else if (biome === 'urban') {
-        if (rand() < 0.68) continue;
-        if (!place(side * (halfW + 3.0 + rand() * 4.5), 1.4)) continue;
-        oaks.push({
-          s,
-          x: world.x,
-          y: world.y,
-          z: world.z,
-          scale: 0.72 + rand() * 0.42,
-          tint: rand(),
-          leanX: (rand() - 0.5) * 0.05,
-          leanZ: (rand() - 0.5) * 0.05,
-        });
       }
     }
   }
@@ -741,52 +659,23 @@ function buildBrabantScenery(
     if (i < 0) continue;
     const h = route.heading[i];
     const s = i * route.step + (x - route.x[i]) * Math.sin(h) - (z - route.z[i]) * Math.cos(h);
-    if (s < startS || s > endS || isOnDeck(ROUTE_STRUCTURES, s, 4)) continue;
+    if (s < Math.max(startS, WARMUP_BGT_MAX_S) || s > endS || isOnDeck(ROUTE_STRUCTURES, s, 4)) continue;
     sampleRoute(route, s, sample);
+    if (Math.abs(sample.ground - sample.ele) > 0.4) continue;
     const lat = (x - sample.x) * Math.cos(h) + (z - sample.z) * Math.sin(h);
     const side = Math.sign(lat);
     const offset = Math.max(smoothRoadHalfWidthAt(ROAD_PROFILE, s) + 1.1, Math.abs(lat));
     routeToWorld(sample, side * offset, world);
     if (drives.overlaps(s, side, 0.8) || nearBuilding(world.x, world.z, 1) ||
         network.isNearRoad(world.x, world.z, 0.65) || water.isWater(world.x, world.z, 0.7)) continue;
-    oaks.push({ s, x: world.x, y: sample.ground - 0.14, z: world.z,
+    const trees = height < 8 ? birches : oaks;
+    trees.push({ s, x: world.x, y: sample.ground - 0.14, z: world.z,
       scale: Math.min(2.1, height / 10), tint: crownRand(),
       leanX: (crownRand() - 0.5) * 0.09, leanZ: (crownRand() - 0.5) * 0.09 });
   }
 
   const color = new THREE.Color();
   const foliage = getFoliageResources();
-
-  // Alternating young plantings in the gaps between mature avenue trees.
-  const saplings: TreeItem[] = [];
-  for (let s = Math.max(startS, WARMUP_BGT_MAX_S) + 8; s < endS; s += 16) {
-    if (paardseheide(s) || rouwven(s) || (s >= 36440 && s < 36585)) continue;
-    sampleRoute(route, s, sample);
-    if (Math.abs(sample.ele - sample.ground) > 0.15 || isOnDeck(ROUTE_STRUCTURES, s, 5)) continue;
-    const side = Math.floor(s / 240) % 2 ? 1 : -1;
-    if (hasCanopySurvey(s) || drives.overlaps(s, side, 1)) continue;
-    if (roadsideBiome(s, side) !== 'farmland' || roadSegmentAt(ROAD_PROFILE, s).curbs) continue;
-    routeToWorld(sample, side * (smoothRoadHalfWidthAt(ROAD_PROFILE, s) + 1.8), world);
-    if (network.isNearRoad(world.x, world.z, 1.1) || water.isWater(world.x, world.z, 1.2) ||
-        nearBuilding(world.x, world.z, 1) || fieldAt(world.x, world.z)) continue;
-    saplings.push({
-      s, x: world.x, y: sample.ground - 0.09, z: world.z,
-      scale: 0.42 + edgeRand() * 0.14, tint: edgeRand(), leanX: 0, leanZ: 0,
-    });
-  }
-  if (saplings.length) {
-    const stakes = [-0.34, 0.34].map(x => new THREE.CylinderGeometry(0.035, 0.04, 1.8, 5).translate(x, 0.8, 0));
-    const tie = new THREE.BoxGeometry(0.77, 0.08, 0.045).translate(0, 1.47, 0);
-    const support = mergeGeometriesSimple([...stakes, tie]);
-    addChunkedInstanced(group, saplings, support, new THREE.MeshLambertMaterial({ color: 0x9d8059 }), 3, false, (t, i, inst, d) => {
-      d.position.set(t.x, t.y, t.z);
-      d.rotation.set(0, t.tint * Math.PI, 0);
-      d.scale.setScalar(1);
-      d.updateMatrix();
-      inst.setMatrixAt(i, d.matrix);
-    });
-    birches.push(...saplings);
-  }
 
   // Fill the gaps between mature trees with staggered saplings and low forest-floor cover.
   const woodRand = mulberry32(478);
@@ -795,18 +684,17 @@ function buildBrabantScenery(
     if (Math.abs(sample.ele - sample.ground) > 0.15 || sample.radius < 60) continue;
     for (const side of [-1, 1]) {
       if (roadsideBiome(s, side) !== 'forest') continue;
-      for (const offset of [4.25, 8, 14, 22]) {
-        if (offset < 10 && (hasCanopySurvey(s) || drives.overlaps(s, side, 2))) continue;
+      for (const offset of [14, 22]) {
         routeToWorld(sample, side * (offset + woodRand() * offset * 0.34), world);
         if (fieldAt(world.x, world.z) || nearBuilding(world.x, world.z, 2) ||
             network.isNearRoad(world.x, world.z, 1.4) || water.isWater(world.x, world.z, 1)) continue;
         const spot = { s, x: world.x, y: sample.ground - 0.16, z: world.z };
-        if (offset >= 8 && woodRand() > 0.45) {
+        if (woodRand() > 0.45) {
           const trees = woodRand() > 0.45 ? birches : pines;
           trees.push({ ...spot, scale: 0.76 + woodRand() * 0.7, tint: woodRand(),
             leanX: (woodRand() - 0.5) * 0.16, leanZ: (woodRand() - 0.5) * 0.16 });
         } else {
-          shrubs.push({ ...spot, scaleX: offset === 4.25 ? 0.95 : 2.35, scaleY: 0.22 + woodRand() * offset * 0.1,
+          shrubs.push({ ...spot, scaleX: 2.35, scaleY: 0.22 + woodRand() * offset * 0.1,
             yaw: woodRand() * Math.PI, tint: woodRand() });
         }
       }
@@ -1046,7 +934,7 @@ function buildBrabantScenery(
     }
   }
 
-  // Trimmed hedges along village gardens and unsurveyed airport verges.
+  // Trimmed hedges along village gardens.
   if (hedges.length > 0) {
     const hedgeMat = new THREE.MeshLambertMaterial({ map: createHedgeTexture(), emissive: 0x141905 });
     const hedgeGeo = new THREE.BoxGeometry(1.15, 1.65, 15.8, 1, 3, 4);

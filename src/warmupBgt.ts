@@ -4,6 +4,7 @@ import routeBuildings from './data/onyva27-buildings.json';
 import { biomeAt, ROUTE_ENV } from './environment.ts';
 import { createDutchBuildingMaterials, createFarmShedTexture, getFoliageResources } from './environmentPolish.ts';
 import { RoadKind } from './roads.ts';
+import { nearbyCrownHeight } from './roadside.ts';
 import type { RoadMaterialPalette } from './roadSurface.ts';
 import type { Route } from './route.ts';
 import type { RouteHeightField } from './terrain.ts';
@@ -367,28 +368,48 @@ function addBuildings(
       pallande || mousten ? 0x765849 : brickPalette[Math.floor(rand() * brickPalette.length)];
     tmpCol.setHex(wallColorHex);
 
-    // Extrude footprint perimeter walls with metric facade UVs (3.2 m wide x 3.0 m floor height)
+    // Pick one full-width bay on the frontage nearest the route, never an upper floor.
+    let frontage = -1;
+    let closest = Infinity;
+    if (!hall && ni >= 0 && bldg.h > 3.2) {
+      for (let i = 0; i < contour.length; i++) {
+        const p = contour[i], q = contour[(i + 1) % contour.length];
+        if (p.distanceTo(q) < 4) continue;
+        const d = Math.hypot((p.x + q.x) / 2 - route.x[ni], (p.y + q.y) / 2 - route.z[ni]);
+        if (d < closest) {
+          closest = d;
+          frontage = i;
+        }
+      }
+    }
+
     for (let i = 0; i < contour.length; i++) {
-      const j = (i + 1) % contour.length;
-      const edgeLen = Math.hypot(contour[j].x - contour[i].x, contour[j].y - contour[i].y);
+      const p = contour[i], q = contour[(i + 1) % contour.length];
+      const edgeLen = p.distanceTo(q);
       const uLen = Math.max(1, Math.round(edgeLen / (hall ? 26 : 5.4)));
       const vLen = hall ? 1 : Math.round(eaves / 3.0);
-      const positions = hall ? shedPos : wallPos;
-      const wb = positions.length / 3;
-      positions.push(
-        contour[i].x, groundY, contour[i].y,
-        contour[j].x, groundY, contour[j].y,
-        contour[j].x, eaveY, contour[j].y,
-        contour[i].x, eaveY, contour[i].y,
-      );
-      // Small returns are brickwork or plain siding, not compressed pairs of windows or doors.
       const u = edgeLen < (hall ? 8 : 2.8) ? (hall ? 0.06 : 0.09) : uLen;
-      (hall ? shedUv : wallUv).push(0, 0, u, 0, u, vLen, 0, vLen);
-      (hall ? shedIdx : wallIdx).push(wb, wb + 1, wb + 2, wb, wb + 2, wb + 3);
-      if (hall) continue;
-      for (let k = 0; k < 4; k++) {
-        const shade = k < 2 ? 0.86 : 1.0;
-        wallCol.push(tmpCol.r * shade, tmpCol.g * shade, tmpCol.b * shade);
+      for (let floor = 0; floor < vLen; floor++) {
+        const bottom = groundY + floor * eaves / vLen;
+        const top = groundY + (floor + 1) * eaves / vLen;
+        const door = floor === 0 && i === frontage;
+        const split = door && u > 1 ? p.clone().lerp(q, 1 / u) : q;
+        for (let bay = 0; bay < (split === q ? 1 : 2); bay++) {
+          const a = bay ? split : p, b = bay ? q : split;
+          const positions = hall ? shedPos : wallPos;
+          const wb = positions.length / 3;
+          positions.push(a.x, bottom, a.y, b.x, bottom, b.y, b.x, top, b.y, a.x, top, a.y);
+          const v = door && !bay ? 0.5 : 0;
+          const endV = hall ? 1 : v + 0.5;
+          const repeat = bay ? u - 1 : door ? 1 : u;
+          (hall ? shedUv : wallUv).push(0, v, repeat, v, repeat, endV, 0, endV);
+          (hall ? shedIdx : wallIdx).push(wb, wb + 1, wb + 2, wb, wb + 2, wb + 3);
+          if (hall) continue;
+          for (let k = 0; k < 4; k++) {
+            const shade = k < 2 && floor === 0 ? 0.74 : k >= 2 && floor === vLen - 1 ? 0.78 : 1;
+            wallCol.push(tmpCol.r * shade, tmpCol.g * shade, tmpCol.b * shade);
+          }
+        }
       }
     }
 
@@ -423,7 +444,8 @@ function addBuildings(
           pos.push(p.x, eaveY, p.y, q.x, eaveY, q.y, q.x, eaveY + hq, q.y, p.x, eaveY + hp, p.y);
           // Sample only unbroken brick below the sills or corrugation above the shed doors.
           const v = hall ? 0.74 : 0.02;
-          (hall ? shedUv : wallUv).push(0, v, 1, v, 1, v + hq * 0.06, 0, v + hp * 0.06);
+          const scale = hall ? 0.06 : 0.03;
+          (hall ? shedUv : wallUv).push(0, v, 1, v, 1, v + hq * scale, 0, v + hp * scale);
           if (hq > 0.001) idx.push(w, w + 1, w + 2);
           if (hp > 0.001) idx.push(w, w + 2, w + 3);
           if (!hall) for (let k = 0; k < 4; k++) wallCol.push(brick.r, brick.g, brick.b);
@@ -538,12 +560,16 @@ function addTreeCell(
       const [x, z, scale] = deciduous[i];
       const y = heightField.heightAt(x, z, fallbackEle);
       const yaw = rand() * Math.PI * 2;
-      const s = scale * (0.95 + rand() * 0.25);
+      const natural = scale * (0.95 + rand() * 0.25);
+      const height = nearbyCrownHeight(x, z);
+      const s = height === undefined ? natural : THREE.MathUtils.clamp(height / 10, 0.7, 2.1);
 
       dummy.position.set(x, y, z);
       dummy.rotation.set(0, yaw, 0);
       const park = heightField.nearestIndex(x, z) * route.step < 1211;
-      dummy.scale.set(s, s * (0.92 + rand() * 0.2) * (park ? 1.28 : 1), s);
+      const variation = 0.92 + rand() * 0.2;
+      const vertical = height === undefined ? s * variation * (park ? 1.28 : 1) : s * 1.1;
+      dummy.scale.set(s, vertical, s);
       dummy.updateMatrix();
       trunks.setMatrixAt(i, dummy.matrix);
       if (park) {

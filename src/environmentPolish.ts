@@ -752,7 +752,35 @@ export function createDutchBuildingMaterials(): {
     wctx.fillRect(wx, wy + wh * 0.38, ww, 4);
   }
 
-  const wallTex = new THREE.CanvasTexture(wc);
+  // Two atlas rows: windows and a ground-floor entrance. Store trim in the alpha
+  // channel so painted frames and glass don't inherit the brick tint.
+  const atlas = document.createElement('canvas');
+  atlas.width = size;
+  atlas.height = size * 2;
+  const facade = atlas.getContext('2d')!;
+  facade.drawImage(wc, 0, 0);
+  facade.drawImage(wc, 0, size);
+  facade.fillStyle = '#f1eee0';
+  facade.fillRect(148, 50, 84, 206);
+  facade.fillStyle = '#253e3d';
+  facade.fillRect(155, 57, 70, 199);
+  facade.fillStyle = '#96a9af';
+  facade.fillRect(162, 64, 56, 28);
+  for (const x of [163, 191]) {
+    facade.fillStyle = '#192f32';
+    facade.fillRect(x, 103, 25, 124);
+    facade.fillStyle = '#344e49';
+    facade.fillRect(x + 2, 105, 21, 120);
+  }
+  facade.fillStyle = '#c0aa71';
+  facade.fillRect(162, 155, 13, 4);
+  facade.fillRect(175, 189, 30, 5);
+  facade.globalCompositeOperation = 'destination-out';
+  facade.fillStyle = 'rgba(0,0,0,0.875)';
+  for (const y of [0, size]) facade.fillRect(26, y + 48, 102, 124);
+  facade.fillRect(148, 50, 84, 206);
+  facade.fillRect(154, size + 48, 72, 124);
+  const wallTex = new THREE.CanvasTexture(atlas);
   wallTex.wrapS = THREE.RepeatWrapping;
   wallTex.wrapT = THREE.RepeatWrapping;
   wallTex.colorSpace = THREE.SRGBColorSpace;
@@ -780,14 +808,15 @@ export function createDutchBuildingMaterials(): {
   roofTex.colorSpace = THREE.SRGBColorSpace;
   roofTex.anisotropy = 4;
 
+  const wallMat = new THREE.MeshStandardMaterial({
+    map: wallTex, vertexColors: true, roughness: 0.88, metalness: 0.04, side: THREE.DoubleSide,
+  });
+  wallMat.onBeforeCompile = shader => {
+    shader.fragmentShader = shader.fragmentShader.replace('#include <color_fragment>',
+      'diffuseColor.rgb *= mix(vec3(0.87), vColor.rgb, diffuseColor.a); diffuseColor.a = 1.0;');
+  };
   return {
-    wallMat: new THREE.MeshStandardMaterial({
-      map: wallTex,
-      vertexColors: true,
-      roughness: 0.88,
-      metalness: 0.04,
-      side: THREE.DoubleSide,
-    }),
+    wallMat,
     roofMat: new THREE.MeshStandardMaterial({
       map: roofTex,
       vertexColors: true,
@@ -1525,7 +1554,22 @@ export function createFarmShedTexture(): THREE.CanvasTexture {
     ctx.fillRect(x + 4, 43, 122, 85);
     ctx.fillStyle = '#1f2922';
     for (let y = 50; y < 128; y += 8) ctx.fillRect(x + 4, y, 122, 2);
+    for (let i = 0; i < 5; i++) {
+      ctx.fillStyle = '#172426';
+      ctx.fillRect(x + 9 + i * 23, 64, 20, 10);
+      ctx.fillStyle = '#758688';
+      ctx.fillRect(x + 11 + i * 23, 65, 16, 5);
+    }
   }
+  ctx.fillStyle = 'rgba(12,20,24,0.48)';
+  ctx.fillRect(0, 0, 512, 8);
+  ctx.fillRect(0, 123, 512, 5);
+  ctx.fillStyle = '#d3d0bd';
+  ctx.fillRect(205, 87, 30, 41);
+  ctx.fillStyle = '#354338';
+  ctx.fillRect(207, 89, 26, 39);
+  ctx.fillStyle = '#7e9497';
+  ctx.fillRect(210, 92, 20, 11);
   const tex = new THREE.CanvasTexture(c);
   tex.wrapS = THREE.RepeatWrapping;
   tex.colorSpace = THREE.SRGBColorSpace;

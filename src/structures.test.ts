@@ -5,10 +5,18 @@ import { RoadKind, RoadNetwork } from './roads.ts';
 import { buildTexturedSideRoads } from './roadSurface.ts';
 import { buildRoute, sampleRoute, type GpxPoint } from './route.ts';
 import { WaterIndex, isOnDeck } from './structureMeshes.ts';
-import { Driveways } from './roadside.ts';
+import { canopyTrees, Driveways, nearbyCrownHeight } from './roadside.ts';
 import { ROUTE_STRUCTURES, VIADUCT_CLEARANCE_M, VIADUCT_DECK_M, applyStructures, rampLength, type RouteStructure } from './structures.ts';
 import { RouteHeightField, VERGE_INNER_M, VERGE_OUTER_M, vergeHeight } from './terrain.ts';
 import { gableSlopes } from './warmupBgt.ts';
+
+it('matches displaced trunks to nearby survey crowns but not across an open gap', () => {
+  for (const [x, z, height] of canopyTrees) {
+    expect(nearbyCrownHeight(x + 1, z - 1)).toBe(height);
+  }
+  const [west, z] = canopyTrees[0];
+  expect(nearbyCrownHeight(west - 3, z + 3)).toBeUndefined();
+});
 
 describe('mapped farm roofs', () => {
   it('preserves a recessed footprint and joins both slopes at the same ridge', () => {
