@@ -21,6 +21,7 @@ import {
   setGroupTargetSpeed,
   skipToMainSegment,
   skipToPlayerRollout,
+  doublePacelineSlot,
   type PelotonSim,
 } from './peloton.ts';
 import {
@@ -29,6 +30,7 @@ import {
   computeApparentWind,
 } from './physics.ts';
 import { sampleRoute, type RouteSample } from './route.ts';
+import { ROAD_PROFILE, smoothRoadHalfWidthAt } from './roadProfile.ts';
 import type { CameraMode } from './scene.ts';
 import type { TrainerStatus, TrainerTelemetry } from './trainer.ts';
 
@@ -50,6 +52,7 @@ export class ChaingangHud {
   private readonly targetPowerRowEl: HTMLElement;
   private readonly targetLabelEl: HTMLElement;
   private readonly chaseEl: HTMLElement;
+  private readonly slotPositionEl: HTMLElement;
   private readonly targetPowerValEl: HTMLElement;
   private readonly powerDeltaEl: HTMLElement;
   private readonly wkgValEl: HTMLElement;
@@ -195,6 +198,7 @@ export class ChaingangHud {
           </div>
 
           <div id="hud-chase" class="metric-sub" hidden></div>
+          <div id="hud-slot-position" class="metric-sub slot-position" hidden></div>
           <div class="draft-box">
             <div class="draft-header">
               <span id="hud-draft-label">IN THE WIND</span>
@@ -254,6 +258,7 @@ export class ChaingangHud {
         <div class="panel radar-panel">
           <div class="radar-title">Paceline Radar</div>
           <canvas id="radar-canvas" width="136" height="220"></canvas>
+          <div class="radar-legend"><span>× You</span><span>□ Slot</span></div>
         </div>
       </div>
     `;
@@ -267,6 +272,7 @@ export class ChaingangHud {
     this.targetPowerRowEl = hud.querySelector('#hud-target-power-row')!;
     this.targetLabelEl = hud.querySelector('#hud-target-label')!;
     this.chaseEl = hud.querySelector('#hud-chase')!;
+    this.slotPositionEl = hud.querySelector('#hud-slot-position')!;
     this.targetPowerValEl = hud.querySelector('#hud-target-power')!;
     this.powerDeltaEl = hud.querySelector('#hud-power-delta')!;
     this.wkgValEl = hud.querySelector('#hud-wkg')!;
@@ -643,6 +649,26 @@ export class ChaingangHud {
       this.groupBadgeEl.style.color = '';
     }
 
+    const positionGroup = p.groupId !== null ? sim.groups[p.groupId - 1] : null;
+    if (positionGroup?.launched && p.phase !== 'finished') {
+      const slot = doublePacelineSlot(
+        p.slotIndex + positionGroup.rotationPhase,
+        positionGroup.slotCount,
+        positionGroup.fastLaneSign,
+        positionGroup.wakeSlope,
+        positionGroup.echelonStrength,
+        smoothRoadHalfWidthAt(ROAD_PROFILE, p.s),
+      );
+      const gapM = p.s - (positionGroup.leadS + slot.ds);
+      this.slotPositionEl.hidden = false;
+      this.slotPositionEl.textContent =
+        Math.abs(gapM) < 0.5
+          ? 'On your group slot'
+          : `${Math.round(Math.abs(gapM))} m ${gapM > 0 ? 'ahead of' : 'behind'} your group slot`;
+    } else {
+      this.slotPositionEl.hidden = true;
+    }
+
     // Notice banner (show for 6 seconds)
     if (sim.notice && sim.simTimeSec - sim.notice.timeSec < 6.5) {
       this.noticeEl.textContent = sim.notice.text;
@@ -839,25 +865,50 @@ export class ChaingangHud {
       const rx = cx0 + (r.lateral - centerLat) * pxPerMeterLat;
       const ry = cy0 - ds * pxPerMeterLong;
 
-      if (r.isPlayer) {
-        ctx.fillStyle = '#38bdf8';
-        ctx.beginPath();
-        ctx.arc(rx, ry, 5.4, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.strokeStyle = '#ffffff';
-        ctx.lineWidth = 1.8;
-        ctx.stroke();
-      } else {
-        const dotR = 3.4 + (r.aeroScale - 0.8) * 3.8;
-        ctx.fillStyle = r.kit.jerseyCss;
-        ctx.beginPath();
-        ctx.arc(rx, ry, dotR, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.strokeStyle = 'rgba(248, 250, 252, 0.45)';
-        ctx.lineWidth = 0.8;
-        ctx.stroke();
-      }
+      if (r.isPlayer) continue;
+
+      const dotR = 3.4 + (r.aeroScale - 0.8) * 3.8;
+      ctx.fillStyle = r.kit.jerseyCss;
+      ctx.beginPath();
+      ctx.arc(rx, ry, dotR, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(248, 250, 252, 0.45)';
+      ctx.lineWidth = 0.8;
+      ctx.stroke();
     }
+
+    if (grp) {
+      const slot = grp.launched
+        ? doublePacelineSlot(
+            p.slotIndex + grp.rotationPhase,
+            grp.slotCount,
+            grp.fastLaneSign,
+            grp.wakeSlope,
+            grp.echelonStrength,
+            smoothRoadHalfWidthAt(ROAD_PROFILE, p.s),
+          )
+        : doublePacelineSlot(p.slotIndex, grp.slotCount, grp.fastLaneSign);
+      const targetX = cx0 + (slot.lateral - centerLat) * pxPerMeterLat;
+      const targetY = cy0 - (grp.leadS + slot.ds - centerS) * pxPerMeterLong;
+
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.8)';
+      ctx.fillRect(targetX - 5, targetY - 5, 10, 10);
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 1.8;
+      ctx.strokeRect(targetX - 5, targetY - 5, 10, 10);
+    }
+
+    const playerX = cx0 + (p.lateral - centerLat) * pxPerMeterLat;
+    const playerY = cy0 - (p.s - centerS) * pxPerMeterLong;
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 2.4;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(playerX - 5, playerY);
+    ctx.lineTo(playerX + 5, playerY);
+    ctx.moveTo(playerX, playerY - 5);
+    ctx.lineTo(playerX, playerY + 5);
+    ctx.stroke();
   }
 
   private buildMinimapPaths(sim: PelotonSim): void {
