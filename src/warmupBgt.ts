@@ -330,7 +330,7 @@ function addBuildings(
   const shedUv: number[] = [];
   const shedIdx: number[] = [];
   // Warm Brabant brick & stucco tints (multiplied onto the neutral brick+window facade texture)
-  const brickPalette = [0xb06852, 0xc27c60, 0x9c5a4a, 0xc99678, 0xd4c2aa, 0xa89888];
+  const brickPalette = [0x966851, 0xb48972, 0x82594b, 0xae8065, 0xd4c2aa, 0xa89888];
   const roofPalette = [0x4c566a, 0x5c6878, 0xa8523a, 0x8a4636, 0x434f60];
   const tmpCol = new THREE.Color();
 
@@ -356,10 +356,15 @@ function addBuildings(
     const hall = bldg.h >= 9;
     // The two-storey house beyond the driveways at 7 Lopensestraat.
     const lopenseHouse = Math.hypot(cx + 7497, cz + 8683) < 3;
-    const eaves = rural && !lopenseHouse ? (hall ? 4.6 : Math.min(3.7, bldg.h)) : bldg.h;
+    const heersdijk = Math.hypot(cx + 7446, cz + 5488) < 2 && contour.length === 14;
+    const pallande = Math.hypot(cx + 7179, cz + 7052) < 2;
+    const mousten = Math.hypot(cx + 11196, cz + 6541) < 2;
+    const farm = heersdijk || pallande || mousten;
+    const eaves = farm ? 3.25 : rural && !lopenseHouse ? (hall ? 4.6 : Math.min(3.7, bldg.h)) : bldg.h;
     const eaveY = groundY + eaves;
-    const plaster = Math.abs(station - 24755) < 15 && bldg.h === 7.4;
-    const wallColorHex = plaster ? 0xfff8ee : lopenseHouse ? 0xbba58d : brickPalette[Math.floor(rand() * brickPalette.length)];
+    const plaster = heersdijk || (Math.abs(station - 24755) < 15 && bldg.h === 7.4);
+    const wallColorHex = plaster ? 0xfff8ee : lopenseHouse ? 0xbba58d :
+      pallande || mousten ? 0x765849 : brickPalette[Math.floor(rand() * brickPalette.length)];
     tmpCol.setHex(wallColorHex);
 
     // Extrude footprint perimeter walls with metric facade UVs (3.2 m wide x 3.0 m floor height)
@@ -387,13 +392,17 @@ function addBuildings(
       }
     }
 
-    const roofColorHex = hall || plaster ? 0x505963 : lopenseHouse ? 0x994f39 : roofPalette[Math.floor(rand() * roofPalette.length)];
+    const roofColorHex = farm ? 0x49443e : hall || plaster ? 0x505963 : lopenseHouse ? 0x994f39 : roofPalette[Math.floor(rand() * roofPalette.length)];
     tmpCol.setHex(roofColorHex);
     const winding = Math.sign(THREE.ShapeUtils.area(contour));
-    const gable = rural || contour.length === 4 ? gableSlopes(contour, hall) : null;
-    if (gable) {
+    // Heersdijk's two rear wings cross the main ridge; split along surveyed recesses.
+    const outlines = heersdijk
+      ? [contour.slice(0, 6), contour.slice(6, 10), [contour[0], contour[5], contour[6], ...contour.slice(9)]]
+      : [contour];
+    const gables = rural || farm || contour.length === 4 ? outlines.map(outline => gableSlopes(outline, hall)) : [];
+    if (gables.length && gables.every(gable => gable !== null)) {
       const brick = new THREE.Color(wallColorHex);
-      for (const slope of gable.slopes) {
+      for (const gable of gables) for (const slope of gable.slopes) {
         const base = roofPos.length / 3;
         for (const pt of slope) {
           roofPos.push(pt.x, eaveY + gable.height(pt), pt.y);
