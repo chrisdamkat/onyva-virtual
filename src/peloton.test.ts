@@ -294,6 +294,42 @@ describe('double paceline & multi-group simulation', () => {
     expect(doublePacelineSlot(6, 10, 1).isAdvancing).toBe(true);
   });
 
+  it('opens the nearest gap in either column and moves it across index zero without shuffling AI order', () => {
+    const sim = createPelotonSim(makeStraightRoute(), { collectionS: 500, startS: 600, finishS: 12000 },
+      { startTimeSec: 0, wind: { speedMs: 0, fromDeg: 0 } });
+    sim.ergMode = false;
+    sim.playerTargetPowerW = 0;
+    advanceSimTime(sim, 80);
+    const g = sim.groups[0];
+    const p = sim.player;
+    expect(p.groupId).toBeNull();
+    g.rotationPhase = 2;
+    const aiOrder = () => sim.riders.filter(r => !r.isPlayer && r.groupId === 1)
+      .sort((a, b) => a.slotIndex - b.slotIndex).map(r => r.id);
+    const before = aiOrder();
+    const moveTo = (index: number) => {
+      const pos = doublePacelineSlot(index + g.rotationPhase, 10, g.fastLaneSign);
+      p.s = g.leadS + pos.ds;
+      p.lateral = pos.lateral;
+      p.speed = g.speed;
+      const s = p.s;
+      stepPelotonSim(sim, 1 / 60);
+      expect(p.groupId).toBe(1);
+      expect(p.slotIndex).toBe(index);
+      expect(Math.abs(p.s - s)).toBeLessThan(0.3);
+      const indices = sim.riders.filter(r => r.groupId === 1).map(r => r.slotIndex);
+      expect(indices.sort((a, b) => a - b)).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    };
+    moveTo(9);
+    moveTo(0);
+    expect(aiOrder()).toEqual([...before.slice(1), before[0]]);
+    moveTo(5);
+    const next = doublePacelineSlot(6 + g.rotationPhase, 10, g.fastLaneSign);
+    p.s += (g.leadS + next.ds - p.s) * 0.55;
+    stepPelotonSim(sim, 1 / 60);
+    expect(p.slotIndex).toBe(5);
+  });
+
   it('chases back on measured watts and follows both columns after rejoining at the tail', () => {
     const sim = createPelotonSim(makeStraightRoute(), { collectionS: 500, startS: 600, finishS: 12000 },
       { startGroupId: 1, startTimeSec: 0, wind: { speedMs: 0, fromDeg: 0 } });

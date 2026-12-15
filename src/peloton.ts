@@ -36,7 +36,7 @@ export interface RiderState {
   name: string;
   isPlayer: boolean;
   groupId: number | null; // null = solo (dropped)
-  slotIndex: number; // 0..9 within group for AI paceline rotation
+  slotIndex: number; // 0..slotCount-1 within the rotating group
   /** Rider standing height in metres (1.66–1.94 m). */
   heightM: number;
   /** Shoulder/torso breadth multiplier relative to average (0.86–1.18). */
@@ -321,6 +321,54 @@ function reindexGroupSlots(sim: PelotonSim, groupId: number): void {
     members[i].slotIndex = i;
   }
   g.rotationPhase = ((g.rotationPhase % g.slotCount) + g.slotCount) % g.slotCount;
+}
+
+function playerSlot(g: GroupState, index: number, count: number, halfWidth: number) {
+  return doublePacelineSlot(index + g.rotationPhase, count, g.fastLaneSign,
+    g.wakeSlope, g.echelonStrength, halfWidth);
+}
+
+function openPlayerSlot(sim: PelotonSim, g: GroupState) {
+  const p = sim.player;
+  const joining = p.groupId === null;
+  const count = g.slotCount + (joining ? 1 : 0);
+  const halfWidth = smoothRoadHalfWidthAt(ROAD_PROFILE, p.s);
+  const distance = (slot: ReturnType<typeof doublePacelineSlot>) =>
+    Math.hypot(g.leadS + slot.ds - p.s, slot.lateral - p.lateral);
+  let index = joining ? 0 : p.slotIndex;
+  let slot = playerSlot(g, index, count, halfWidth);
+  const currentDistance = distance(slot);
+  if (!joining && (sim.ergMode || currentDistance < 1.3 ||
+      p.s < g.tailS - REJOIN_GAP_M || p.s > g.frontS + REJOIN_GAP_M)) return slot;
+
+  // Compare both columns in the expanded formation. Keep the current gap on near ties.
+  let best = joining ? currentDistance : currentDistance - 0.8;
+  for (let i = 0; i < count; i++) {
+    const candidate = playerSlot(g, i, count, halfWidth);
+    const d = distance(candidate);
+    if (d < best) {
+      index = i;
+      slot = candidate;
+      best = d;
+    }
+  }
+  if (joining) {
+    p.groupId = g.config.id;
+    p.slotIndex = index - 0.5;
+    reindexGroupSlots(sim, g.config.id);
+  } else if (index !== p.slotIndex) {
+    // Move the gap along the shorter arc, preserving AI order even across index zero.
+    const forward = (index - p.slotIndex + count) % count;
+    const step = forward <= count / 2 ? 1 : -1;
+    const hops = Math.min(forward, count - forward);
+    for (const r of sim.riders) {
+      if (r.isPlayer || r.groupId !== g.config.id) continue;
+      const offset = ((r.slotIndex - p.slotIndex) * step + count) % count;
+      if (offset <= hops) r.slotIndex = (r.slotIndex - step + count) % count;
+    }
+    p.slotIndex = index;
+  }
+  return slot;
 }
 
 export function createPelotonSim(
@@ -742,14 +790,7 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
     const cadDelta = sim.playerTargetCadenceRpm - NEUTRAL_CADENCE_RPM;
 
     if (currentGroup && currentGroup.phase !== 'finished') {
-      const slot = doublePacelineSlot(
-        p.slotIndex + currentGroup.rotationPhase,
-        currentGroup.slotCount,
-        currentGroup.fastLaneSign,
-        currentGroup.wakeSlope,
-        currentGroup.echelonStrength,
-        smoothRoadHalfWidthAt(ROAD_PROFILE, p.s),
-      );
+      const slot = openPlayerSlot(sim, currentGroup);
       const speedScale = Math.min(1, Math.max(0, (currentGroup.speed - 2.5) / 4.0));
       const baseRotRate =
         currentGroup.phase === 'chaingang'
@@ -1035,14 +1076,9 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
           const inWindow = p.s >= g.tailS - REJOIN_GAP_M && p.s <= g.frontS + REJOIN_GAP_M;
           const speedMatched = Math.abs(p.speed - g.speed) <= REJOIN_MAX_SPEED_DIFF_MS;
           if (inWindow && speedMatched) {
-            p.groupId = g.config.id;
-            // Insert at the rear turnaround, which moves through the indices as the group rotates.
-            const count = g.slotCount + 1;
-            const rear = Math.round(count - 0.625 - g.rotationPhase);
-            p.slotIndex = ((rear % count) + count) % count - 0.5;
-            reindexGroupSlots(sim, g.config.id);
+            const slot = openPlayerSlot(sim, g);
             sim.playerHoldPowerW = null;
-            sim.playerLine = 'slow';
+            sim.playerLine = slot.isAdvancing ? 'fast' : 'slow';
             sim.notice = {
               text: `Latched onto ${g.config.name} (${g.config.targetKmh} km/h)!`,
               timeSec: sim.simTimeSec,
