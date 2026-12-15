@@ -103,7 +103,7 @@ export interface PelotonSim {
   playerTargetCadenceRpm: number;
   /** Latest computed ERG base wattage before cadence modulation. */
   playerErgBaseW: number;
-  /** Power guidance for rotation, chasing or matching an approaching group. */
+  /** Non-ERG power guidance for holding group pace/position or chasing. */
   playerHoldPowerW: number | null;
   /** Manual power target when ergMode is false. */
   playerTargetPowerW: number;
@@ -197,6 +197,7 @@ const _sample: RouteSample = { x: 0, z: 0, ele: 0, heading: 0, grade: 0, radius:
 const CALM_WIND: WindConfig = { speedMs: 0, fromDeg: 0 };
 const CORNER_LOOKAHEAD_M = [0, 20, 40, 60] as const;
 const CORNER_BRAKE_DECEL = 1.6; // m/s^2 comfortable peloton braking into bends
+const POSITION_CORRECTION_HORIZON_SEC = 5;
 
 /**
  * Compute target lateral position for a rider at `dsBehind >= 0` metres behind the group front.
@@ -828,10 +829,28 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
           rawHoldW = 0;
         } else {
           const smoothGroupAccel = Math.max(-0.55, Math.min(0.55, currentGroup.accel));
-          rawHoldW = requiredPowerWithAccel(
+          const paceHoldW = requiredPowerWithAccel(
             currentGroup.speed, smoothGroupAccel, _sample.grade, _sample.heading,
             sim.wind, p.draftReduction, DEFAULT_RIDER_AERO,
           );
+          if (sim.ergMode) {
+            rawHoldW = paceHoldW;
+          } else {
+            const positionErrorM = slotTargetS - p.s;
+            // Positive error means behind; include slot motion to halve the gap over the response horizon.
+            const correctionAccel =
+              positionErrorM / (POSITION_CORRECTION_HORIZON_SEC * POSITION_CORRECTION_HORIZON_SEC) +
+              (2 * (slotDesiredV - p.speed)) / POSITION_CORRECTION_HORIZON_SEC;
+            const steadyPowerAtPlayerSpeedW = requiredPowerForSpeed(
+              p.speed, _sample.grade, _sample.heading, sim.wind, p.draftReduction, DEFAULT_RIDER_AERO,
+            );
+            const correctionPowerW =
+              requiredPowerWithAccel(
+                p.speed, correctionAccel, _sample.grade, _sample.heading,
+                sim.wind, p.draftReduction, DEFAULT_RIDER_AERO,
+              ) - steadyPowerAtPlayerSpeedW;
+            rawHoldW = Math.max(0, paceHoldW + correctionPowerW);
+          }
         }
         const holdAlpha = Math.min(1, dt / 0.5);
         sim.playerHoldPowerW =
@@ -847,7 +866,7 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
           }
         } else {
           const wantsSurge = sim.ergMode ? cadDelta > 5 : p.speed > currentGroup.speed + 1.1;
-          if (p.s <= currentGroup.tailS + 1.2 || wantsSurge) {
+          if (p.s <= currentGroup.tailS || wantsSurge) {
             sim.playerLine = 'fast';
           }
         }
@@ -881,13 +900,6 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
           p.powerW = sim.playerTargetPowerW;
         }
 
-        const assist = !sim.ergMode && !chase && p.powerW > 0 &&
-          p.s <= currentGroup.frontS + REJOIN_GAP_M &&
-          Math.abs(p.powerW - sim.playerHoldPowerW) <= sim.playerHoldPowerW * 0.1;
-        if (assist) {
-          sim.playerLine = slot.isAdvancing ? 'fast' : 'slow';
-          targetLat = slot.lateral;
-        }
         const latErr = targetLat - p.lateral;
         p.lateral += Math.sign(latErr) * Math.min(Math.abs(latErr), 1.8 * dt);
 
@@ -902,12 +914,6 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
           dt,
           DEFAULT_RIDER_AERO,
         );
-        // Correct small positioning errors without replacing measured watts or towing a distant rider.
-        if (assist) {
-          const closing = Math.max(-1, Math.min(1, (slotTargetS - p.s) * 0.8));
-          const correction = Math.max(-1.2, Math.min(0.6, (slotDesiredV + closing - p.speed) * 2));
-          p.speed = Math.max(0, p.speed + correction * dt);
-        }
         // Still apply corner braking when approaching a tight bend with the pack
         if (currentGroup.accel < -0.4 && p.speed > currentGroup.speed + 0.4) {
           const brakeDecel = Math.min(3.0, -currentGroup.accel + (p.speed - currentGroup.speed) * 1.0);

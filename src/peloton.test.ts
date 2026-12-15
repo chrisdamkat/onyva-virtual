@@ -294,7 +294,7 @@ describe('double paceline & multi-group simulation', () => {
     expect(doublePacelineSlot(6, 10, 1).isAdvancing).toBe(true);
   });
 
-  it('chases back on measured watts and follows both columns after rejoining at the tail', () => {
+  it('chases back on measured watts without locking into a rotating slot after rejoining', () => {
     const sim = createPelotonSim(makeStraightRoute(), { collectionS: 500, startS: 600, finishS: 12000 },
       { startGroupId: 1, startTimeSec: 0, wind: { speedMs: 0, fromDeg: 0 } });
     advanceSimTime(sim, 80);
@@ -318,23 +318,22 @@ describe('double paceline & multi-group simulation', () => {
     expect(sim.player.groupId).toBe(1);
     const slot = () => doublePacelineSlot(sim.player.slotIndex + g.rotationPhase, g.slotCount, g.fastLaneSign);
     expect(g.leadS + slot().ds).toBeLessThan(g.tailS + 2);
-    const lines = new Set<string>();
+    let maxSlotError = 0;
     for (let i = 0; i < 900; i++) {
       if (sim.playerHoldPowerW !== null) sim.playerTargetPowerW = sim.playerHoldPowerW * 0.95;
       stepPelotonSim(sim, 0.1);
       expect(sim.player.powerW).toBe(sim.playerTargetPowerW);
       if (i > 180) {
-        lines.add(sim.playerLine);
-        expect(Math.abs(sim.player.s - g.leadS - slot().ds)).toBeLessThan(1.5);
+        maxSlotError = Math.max(maxSlotError, Math.abs(sim.player.s - g.leadS - slot().ds));
       }
     }
-    expect(lines.size).toBe(2);
+    expect(maxSlotError).toBeGreaterThan(1.5);
     sim.playerTargetPowerW = 1000;
     advanceSimTime(sim, 12);
     expect(sim.player.s).toBeGreaterThan(g.frontS + 8);
   });
 
-  it('computes target hold power in non-ERG power-meter mode so matching it holds position in the pack', () => {
+  it('computes target hold power in non-ERG power-meter mode', () => {
     const route = makeStraightRoute(15);
     const wp = { collectionS: 500, startS: 900, finishS: 12000 };
     const sim = createPelotonSim(route, wp, {
@@ -361,5 +360,47 @@ describe('double paceline & multi-group simulation', () => {
     expect(sim.playerHoldPowerW).not.toBeNull();
     expect(sim.playerHoldPowerW!).toBeGreaterThan(150);
     expect(sim.playerHoldPowerW!).toBeLessThan(500);
+  });
+
+  it('raises the non-ERG target behind the slot and lowers it ahead of the slot', () => {
+    const targetAtSlotError = (errorM: number): number => {
+      const sim = createPelotonSim(makeStraightRoute(), { collectionS: 500, startS: 600, finishS: 12000 },
+        { startGroupId: 1, startTimeSec: 0, wind: { speedMs: 0, fromDeg: 0 } });
+      advanceSimTime(sim, 80);
+
+      const g = sim.groups[0];
+      const slot = doublePacelineSlot(sim.player.slotIndex + g.rotationPhase, g.slotCount, g.fastLaneSign);
+      sim.ergMode = false;
+      sim.playerHoldPowerW = null;
+      sim.player.speed = g.speed;
+      sim.player.lateral = 10;
+      sim.player.s = g.leadS + slot.ds - errorM;
+      stepPelotonSim(sim, 0.1);
+
+      return sim.playerHoldPowerW!;
+    };
+
+    const behindTargetW = targetAtSlotError(0.5);
+    const aheadTargetW = targetAtSlotError(-0.5);
+    expect(behindTargetW - aheadTargetW).toBeGreaterThan(35);
+    expect(behindTargetW - aheadTargetW).toBeLessThan(45);
+  });
+
+  it('changes from the slow train when reaching the group tail in non-ERG mode', () => {
+    const sim = createPelotonSim(makeStraightRoute(), { collectionS: 500, startS: 600, finishS: 12000 },
+      { startGroupId: 1, startTimeSec: 0, wind: { speedMs: 0, fromDeg: 0 } });
+    advanceSimTime(sim, 80);
+
+    const g = sim.groups[0];
+    sim.ergMode = false;
+    sim.playerLine = 'slow';
+    sim.playerTargetPowerW = sim.playerHoldPowerW ?? 250;
+    sim.player.s = g.tailS + 2;
+    stepPelotonSim(sim, 0.1);
+    expect(sim.playerLine).toBe('slow');
+
+    sim.player.s = g.tailS + 0.8;
+    stepPelotonSim(sim, 0.1);
+    expect(sim.playerLine).toBe('fast');
   });
 });
