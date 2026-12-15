@@ -7,9 +7,25 @@ import { ROUTE_STRUCTURES } from './structures.ts';
 
 export const canopyTrees = survey.trees;
 
-export function hasCanopySurvey(s: number): boolean {
-  const distance = s - (ROAD_PROFILE.widths?.start ?? 0);
-  return survey.centres.some(centre => Math.abs(distance - centre) <= 150);
+/** The offline bake sorts crowns west to east. Match nearby BGT trunks without moving them. */
+export function nearbyCrownHeight(x: number, z: number): number | undefined {
+  let lo = 0, hi = canopyTrees.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (canopyTrees[mid][0] < x - 4) lo = mid + 1;
+    else hi = mid;
+  }
+  let height: number | undefined;
+  let nearest = 16;
+  for (let i = lo; i < canopyTrees.length && canopyTrees[i][0] <= x + 4; i++) {
+    const [cx, cz, h] = canopyTrees[i];
+    const d = (cx - x) ** 2 + (cz - z) ** 2;
+    if (d < nearest) {
+      height = h;
+      nearest = d;
+    }
+  }
+  return height;
 }
 
 interface Entrance {

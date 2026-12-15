@@ -5,6 +5,8 @@ import json
 import math
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from time import sleep
+from urllib.error import HTTPError
 from urllib.request import urlopen
 
 import numpy as np
@@ -18,17 +20,23 @@ from bake_road_profile import DEG, EARTH_R, ROOT, load_route, project_geom
 
 DATA = Path(ROOT, "src", "data")
 WCS = "https://service.pdok.nl/rws/ahn/wcs/v1_0?service=WCS&version=2.0.1&request=GetCoverage"
-# GPX chainages before the collection approach. Include open controls as well as tree avenues.
-CENTRES = [11780, 13520, 16270, 22160, 25320, 30930, 36330, 37570, 39220,
-           41220, 42350, 43930, 47020, 49420, 55980, 57640, 57940, 58240, 58540]
+SECTION = 400
 
 
-def raster(layer, x, y):
-    url = (f"{WCS}&coverageId={layer}_05m&subset=x({x-180},{x+180})"
-           f"&subset=y({y-180},{y+180})&format=image/tiff")
-    with urlopen(url, timeout=60) as response:
-        a = np.asarray(Image.open(io.BytesIO(response.read())))
-    if a.shape != (720, 720):
+def raster(layer, bounds):
+    west, south, east, north = bounds
+    url = (f"{WCS}&coverageId={layer}_05m&subset=x({west},{east})"
+           f"&subset=y({south},{north})&format=image/tiff")
+    for attempt in range(4):
+        try:
+            with urlopen(url, timeout=60) as response:
+                a = np.asarray(Image.open(io.BytesIO(response.read())))
+            break
+        except (HTTPError, TimeoutError) as exc:
+            if attempt == 3 or isinstance(exc, HTTPError) and exc.code not in (429, 502, 503, 504):
+                raise
+            sleep(2 ** attempt)
+    if a.shape != (2 * (north-south), 2 * (east-west)):
         raise ValueError(f"Unexpected AHN raster dimensions: {a.shape}")
     return np.where(np.abs(a) < 150, a, np.nan)
 
@@ -44,16 +52,20 @@ def main():
 
     route = LineString(project(x, y) for y, x in pts)
     rd = Transformer.from_crs(4326, 28992, always_xy=True)
-    buildings = STRtree([Polygon(list(zip(b["p"][::2], b["p"][1::2])))
-                         for b in json.loads((DATA / "onyva27-buildings.json").read_text())])
+    warmup = json.loads((DATA / "onyva27-warmup-bgt.json").read_text())
+    footprints = warmup["buildings"] + json.loads((DATA / "onyva27-buildings.json").read_text())
+    buildings = STRtree([Polygon(list(zip(b["p"][::2], b["p"][1::2]))) for b in footprints])
 
-    def survey(centre):
-        mid = route.interpolate(centre)
-        x, y = map(round, rd.transform(lon+mid.x/kx, lat-mid.y/kz))
-        surface, ground = (raster(layer, x, y) for layer in ("dsm", "dtm"))
+    def survey(start):
+        end = min(start+SECTION, math.ceil(route.length))
+        points = [route.interpolate(i) for i in range(start, end+10, 10)]
+        east, north = rd.transform([lon+p.x/kx for p in points], [lat-p.y/kz for p in points])
+        bounds = (math.floor(min(east))-18, math.floor(min(north))-18,
+                  math.ceil(max(east))+18, math.ceil(max(north))+18)
+        surface, ground = (raster(layer, bounds) for layer in ("dsm", "dtm"))
         # Look for broad elevated patches, not individual lamp posts or roof ridges.
         crowns = []
-        for s in range(centre-150, centre+150, 2):
+        for s in range(start, end, 2):
             p, q = route.interpolate(s), route.interpolate(s+2)
             h = math.atan2(q.x-p.x, p.y-q.y)
             for side in (-1, 1):
@@ -61,7 +73,7 @@ def main():
                 xs = p.x + offsets * math.cos(h)
                 zs = p.y + offsets * math.sin(h)
                 east, north = rd.transform(lon+xs/kx, lat-zs/kz)
-                i, j = ((y+180-north)*2).astype(int), ((east-x+180)*2).astype(int)
+                i, j = ((bounds[3]-north)*2).astype(int), ((east-bounds[0])*2).astype(int)
                 levels = ground[i, j]
                 if not np.isfinite(levels).any():
                     continue
@@ -72,11 +84,7 @@ def main():
                 if not 6 <= heights[k] <= 36 or len(buildings.query(Point(xs[k], zs[k]), 'dwithin', distance=2)):
                     continue
                 crowns.append((round(float(heights[k]), 1), round(float(xs[k]), 1), round(float(zs[k]), 1)))
-        trees = []
-        for height, a, b in sorted(crowns, reverse=True):
-            if all(math.hypot(a-u, b-v) > min(10, 3+height*0.38) for u, v, _ in trees):
-                trees.append([a, b, height])
-        return trees
+        return crowns
 
     boxes = []
     for s in range(6700, int(route.length), 800):
@@ -86,7 +94,21 @@ def main():
     drives = []
     seen = set()
     with ThreadPoolExecutor(max_workers=3) as pool:
-        trees = [tree for group in pool.map(survey, CENTRES) for tree in group]
+        peaks = []
+        for i, group in enumerate(pool.map(survey, range(0, math.ceil(route.length), SECTION))):
+            peaks.extend(group)
+            if i % 25 == 0:
+                print(f"AHN: {i * SECTION} m", flush=True)
+        # Thin across tile boundaries and repeated sections of the GPX.
+        trees = []
+        grid = {}
+        for height, a, b in sorted(peaks, reverse=True):
+            cell = math.floor(a/10), math.floor(b/10)
+            nearby = (p for i in (-1, 0, 1) for j in (-1, 0, 1)
+                      for p in grid.get((cell[0]+i, cell[1]+j), ()))
+            if all(math.hypot(a-u, b-v) > min(10, 3+height*0.38) for u, v in nearby):
+                grid.setdefault(cell, []).append((a, b))
+                trees.append([a, b, height])
         for items in pool.map(fetch, boxes):
             for f in items:
                 props = f["properties"]
@@ -107,7 +129,7 @@ def main():
     if not trees or not drives:
         raise ValueError("No roadside survey results")
     print(len(trees), "crowns,", len(drives), "entrances")
-    result = {"centres": CENTRES, "trees": trees, "drives": sorted(drives)}
+    result = {"trees": sorted(trees), "drives": sorted(drives)}
     (DATA / "onyva27-roadside.json").write_text(json.dumps(result, separators=(",", ":")) + "\n")
 
 

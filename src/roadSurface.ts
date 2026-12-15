@@ -974,29 +974,26 @@ function addRoadChunk(
 
 function createBermMaterial(): THREE.MeshLambertMaterial {
   const bc = document.createElement('canvas');
-  bc.width = 128;
-  bc.height = 128;
+  bc.width = 256;
+  bc.height = 512;
   const bctx = bc.getContext('2d')!;
   const rand = mulberry32(4411);
-  // Horizontal alpha gradient: opaque natural Brabant grass + sandy/gravel road lip at u=0 -> transparent at u=1
-  for (let x = 0; x < 128; x++) {
-    const u = x / 127;
-    const alpha = u < 0.25 ? 0.92 : Math.max(0, 0.92 * Math.pow(1 - (u - 0.25) / 0.75, 1.45));
-    const sandy = u < 0.12 ? (1 - u / 0.12) : 0;
-    const r = Math.round(78 * (1 - sandy) + 124 * sandy);
-    const g = Math.round(104 * (1 - sandy) + 114 * sandy);
-    const b = Math.round(54 * (1 - sandy) + 92 * sandy);
-    bctx.fillStyle = `rgba(${r},${g},${b},${alpha.toFixed(3)})`;
-    bctx.fillRect(x, 0, 1, 128);
+  const image = bctx.createImageData(bc.width, bc.height);
+  for (let y = 0; y < bc.height; y++) {
+    const phase = y * 2 * Math.PI / bc.height;
+    const lip = 0.12 + 0.046 * Math.sin(phase * 3) + 0.021 * Math.cos(phase * 11);
+    for (let x = 0; x < bc.width; x++) {
+      const u = x / (bc.width - 1);
+      const sandy = Math.max(0, 1 - u / (lip + rand() * 0.045));
+      const grain = (rand() - 0.5) * 58;
+      const i = (y * bc.width + x) * 4;
+      image.data[i] = 79 + sandy * 64 + grain;
+      image.data[i + 1] = 104 + sandy * 20 + grain;
+      image.data[i + 2] = 53 + sandy * 42 + grain * 0.8;
+      image.data[i + 3] = 236 * Math.min(1, (1 - u) / 0.75) ** 1.45;
+    }
   }
-  for (let k = 0; k < 1400; k++) {
-    const x = rand() * 116;
-    const y = rand() * 128;
-    const u = x / 127;
-    const a = Math.max(0, 0.35 * (1 - u));
-    bctx.fillStyle = rand() > 0.45 ? `rgba(116,142,74,${a.toFixed(3)})` : `rgba(48,66,34,${a.toFixed(3)})`;
-    bctx.fillRect(x, y, 2 + rand() * 3, 2 + rand() * 5);
-  }
+  bctx.putImageData(image, 0, 0);
   const bermTex = new THREE.CanvasTexture(bc);
   bermTex.wrapS = THREE.ClampToEdgeWrapping;
   bermTex.wrapT = THREE.RepeatWrapping;

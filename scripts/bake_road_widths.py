@@ -15,8 +15,8 @@ from bake_road_profile import ACTIVE_FILTER, BGT_BASE, DEG, EARTH_R, ROOT, load_
 STEP = 20
 
 
-def fetch(bbox):
-    url = f"{BGT_BASE}/wegdeel/items?bbox={bbox}&limit=1000&f=json&{ACTIVE_FILTER}"
+def fetch(bbox, collection="wegdeel"):
+    url = f"{BGT_BASE}/{collection}/items?bbox={bbox}&limit=1000&f=json&{ACTIVE_FILTER}"
     items = []
     while url:
         with urlopen(url, timeout=45) as response:
