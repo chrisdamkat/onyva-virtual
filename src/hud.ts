@@ -25,6 +25,7 @@ import {
 } from './peloton.ts';
 import {
   DEFAULT_RIDER_AERO,
+  MAX_DRAFT_REDUCTION,
   compassLabel,
   computeApparentWind,
 } from './physics.ts';
@@ -52,12 +53,17 @@ export class ChaingangHud {
   private readonly chaseEl: HTMLElement;
   private readonly targetPowerValEl: HTMLElement;
   private readonly powerDeltaEl: HTMLElement;
+  private readonly powerGuidanceEl: HTMLElement;
+  private readonly powerGuidanceTrackEl: HTMLElement;
+  private readonly powerGuidanceFillEl: HTMLElement;
+  private readonly powerGuidanceValueEl: HTMLElement;
   private readonly wkgValEl: HTMLElement;
   private readonly speedValEl: HTMLElement;
   private readonly cadenceValEl: HTMLElement;
   private readonly draftLabelEl: HTMLElement;
   private readonly draftPctEl: HTMLElement;
-  private readonly draftBarEl: HTMLElement;
+  private readonly draftTrackEl: HTMLElement;
+  private readonly draftDotEl: HTMLElement;
   private readonly distValEl: HTMLElement;
   private readonly remValEl: HTMLElement;
   private readonly gradeValEl: HTMLElement;
@@ -195,13 +201,48 @@ export class ChaingangHud {
           </div>
 
           <div id="hud-chase" class="metric-sub" hidden></div>
+          <div class="power-guidance" id="hud-power-guidance" hidden>
+            <div class="power-guidance-header">
+              <span>Power needed</span>
+              <span id="hud-power-guidance-value">0 W</span>
+            </div>
+            <div
+              class="power-guidance-track"
+              id="hud-power-guidance-track"
+              role="slider"
+              aria-label="Power difference from target"
+              aria-valuemin="-100"
+              aria-valuemax="100"
+              aria-valuenow="0"
+              aria-valuetext="0 watts"
+              aria-readonly="true"
+            >
+              <span class="power-guidance-center"></span>
+              <span class="power-guidance-fill" id="hud-power-guidance-fill"></span>
+            </div>
+            <div class="power-guidance-scale"><span>−100 W</span><span>0</span><span>+100 W</span></div>
+          </div>
           <div class="draft-box">
             <div class="draft-header">
               <span id="hud-draft-label">IN THE WIND</span>
               <span id="hud-draft-pct">0%</span>
             </div>
-            <div class="draft-bar-bg">
-              <div class="draft-bar-fill" id="hud-draft-bar"></div>
+            <div class="draft-meter">
+              <div
+                class="draft-track"
+                id="hud-draft-track"
+                role="meter"
+                aria-label="Draft benefit"
+                aria-valuemin="0"
+                aria-valuemax="${Math.round(MAX_DRAFT_REDUCTION * 100)}"
+                aria-valuenow="0"
+                aria-valuetext="0% draft benefit"
+              >
+                <span class="draft-dot" id="hud-draft-dot"></span>
+              </div>
+              <div class="draft-scale">
+                <span>0%</span><span>${Math.round(MAX_DRAFT_REDUCTION * 100)}%</span>
+              </div>
             </div>
           </div>
 
@@ -269,12 +310,17 @@ export class ChaingangHud {
     this.chaseEl = hud.querySelector('#hud-chase')!;
     this.targetPowerValEl = hud.querySelector('#hud-target-power')!;
     this.powerDeltaEl = hud.querySelector('#hud-power-delta')!;
+    this.powerGuidanceEl = hud.querySelector('#hud-power-guidance')!;
+    this.powerGuidanceTrackEl = hud.querySelector('#hud-power-guidance-track')!;
+    this.powerGuidanceFillEl = hud.querySelector('#hud-power-guidance-fill')!;
+    this.powerGuidanceValueEl = hud.querySelector('#hud-power-guidance-value')!;
     this.wkgValEl = hud.querySelector('#hud-wkg')!;
     this.speedValEl = hud.querySelector('#hud-speed')!;
     this.cadenceValEl = hud.querySelector('#hud-cadence')!;
     this.draftLabelEl = hud.querySelector('#hud-draft-label')!;
     this.draftPctEl = hud.querySelector('#hud-draft-pct')!;
-    this.draftBarEl = hud.querySelector('#hud-draft-bar')!;
+    this.draftTrackEl = hud.querySelector('#hud-draft-track')!;
+    this.draftDotEl = hud.querySelector('#hud-draft-dot')!;
     this.distValEl = hud.querySelector('#hud-dist')!;
     this.remValEl = hud.querySelector('#hud-rem')!;
     this.gradeValEl = hud.querySelector('#hud-grade')!;
@@ -560,7 +606,7 @@ export class ChaingangHud {
     if (shifting) {
       this.controlDownBtn.textContent = '− Easier';
       this.controlUpBtn.textContent = '+ Harder';
-      this.controlHintsEl.innerHTML = 'Shift with Click or <kbd>W</kbd>/<kbd>S</kbd> · Gear 9 = road resistance · Ride within ±10% of target to rotate';
+      this.controlHintsEl.innerHTML = 'Shift with Click or <kbd>W</kbd>/<kbd>S</kbd> · Gear 9 = road resistance · Match target watts to stay with the pack';
       return;
     }
     if (sim.ergMode && !isPowerMeterOnly) {
@@ -581,7 +627,7 @@ export class ChaingangHud {
       this.controlSlider.step = '5';
       this.controlSlider.value = String(sim.playerTargetPowerW);
       this.controlHintsEl.innerHTML = isPowerMeterOnly
-        ? 'Power meter · Ride within ±10% of target to rotate with the pack · <kbd>C</kbd> Camera'
+        ? 'Power meter · Target watts are guidance only; match them to stay with the pack · <kbd>C</kbd> Camera'
         : '<kbd>W</kbd>/<kbd>S</kbd> Power &nbsp;·&nbsp; <kbd>Shift</kbd>/<kbd>Space</kbd> Surge &nbsp;·&nbsp; <kbd>C</kbd> Camera';
     }
   }
@@ -657,24 +703,33 @@ export class ChaingangHud {
     this.powerValEl.textContent = String(inputW);
     if (!sim.ergMode && sim.playerHoldPowerW !== null && p.phase !== 'assembly' && p.phase !== 'finished') {
       const targetW = Math.round(sim.playerHoldPowerW);
-      const deltaW = inputW - targetW;
+      const deltaW = targetW - inputW;
       this.targetPowerRowEl.hidden = false;
+      this.powerGuidanceEl.hidden = false;
       this.targetPowerValEl.textContent = String(targetW);
       const sign = deltaW >= 0 ? '+' : '';
       this.powerDeltaEl.textContent = `${sign}${deltaW}W`;
-      const toleranceW = chase ? 12 : targetW * 0.1;
-      if (Math.abs(deltaW) <= toleranceW) {
-        this.powerDeltaEl.style.color = '#4ade80';
-      } else if (deltaW < -35) {
-        this.powerDeltaEl.style.color = '#f87171';
-      } else if (deltaW < 0) {
-        this.powerDeltaEl.style.color = '#fbbf24';
-      } else {
-        this.powerDeltaEl.style.color = '#38bdf8';
-      }
+      const sliderDeltaW = Math.max(-100, Math.min(100, deltaW));
+      const fillWidthPct = Math.abs(sliderDeltaW) / 2;
+      this.powerGuidanceFillEl.style.left = `${sliderDeltaW < 0 ? 50 - fillWidthPct : 50}%`;
+      this.powerGuidanceFillEl.style.width = `${fillWidthPct}%`;
+      this.powerGuidanceValueEl.textContent = `${sign}${deltaW} W`;
+      const colorProgress = Math.min(1, Math.abs(deltaW) / 100);
+      const guidanceHue = deltaW < 0
+        ? 120 + colorProgress * 100
+        : 120 - colorProgress * 120;
+      const guidanceColor = `hsl(${guidanceHue}, 85%, 58%)`;
+      this.powerDeltaEl.style.color = guidanceColor;
+      this.powerGuidanceEl.style.setProperty('--power-guidance-color', guidanceColor);
+      this.powerGuidanceTrackEl.setAttribute('aria-valuenow', String(sliderDeltaW));
+      this.powerGuidanceTrackEl.setAttribute(
+        'aria-valuetext',
+        deltaW > 0 ? `${deltaW} watts more needed` : deltaW < 0 ? `${Math.abs(deltaW)} watts less needed` : 'At target',
+      );
       this.wkgValEl.textContent = `${(p.powerW / riderKg).toFixed(2)} W/kg`;
     } else {
       this.targetPowerRowEl.hidden = true;
+      this.powerGuidanceEl.hidden = true;
       if (sim.ergMode && p.phase !== 'assembly') {
         const cadDiff = sim.playerTargetCadenceRpm - NEUTRAL_CADENCE_RPM;
         const cadSign = cadDiff >= 0 ? '+' : '';
@@ -697,20 +752,25 @@ export class ChaingangHud {
     // Draft meter
     const draftPct = Math.round(p.draftReduction * 100);
     this.draftPctEl.textContent = `${draftPct}%`;
-    const barPct = Math.min(100, (p.draftReduction / 0.45) * 100);
-    this.draftBarEl.style.width = `${barPct}%`;
+    const draftPositionPct = Math.max(
+      0,
+      Math.min(100, (p.draftReduction / MAX_DRAFT_REDUCTION) * 100),
+    );
+    this.draftTrackEl.style.setProperty('--draft-position', `${draftPositionPct}%`);
+    this.draftTrackEl.setAttribute('aria-valuenow', String(draftPct));
+    this.draftTrackEl.setAttribute('aria-valuetext', `${draftPct}% draft benefit`);
     if (draftPct >= 22) {
       this.draftLabelEl.textContent = 'SWEET SPOT DRAFT';
       this.draftLabelEl.style.color = '#4ade80';
-      this.draftBarEl.style.backgroundColor = '#22c55e';
+      this.draftDotEl.style.backgroundColor = '#22c55e';
     } else if (draftPct >= 8) {
       this.draftLabelEl.textContent = 'PARTIAL DRAFT';
       this.draftLabelEl.style.color = '#facc15';
-      this.draftBarEl.style.backgroundColor = '#eab308';
+      this.draftDotEl.style.backgroundColor = '#eab308';
     } else {
       this.draftLabelEl.textContent = p.speed > 2 ? 'IN THE WIND' : 'READY';
       this.draftLabelEl.style.color = p.speed > 2 ? '#f87171' : '#94a3b8';
-      this.draftBarEl.style.backgroundColor = '#ef4444';
+      this.draftDotEl.style.backgroundColor = p.speed > 2 ? '#ef4444' : '#64748b';
     }
 
     // Route, real-world location & wind info
