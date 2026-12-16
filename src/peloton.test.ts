@@ -294,6 +294,42 @@ describe('double paceline & multi-group simulation', () => {
     expect(doublePacelineSlot(6, 10, 1).isAdvancing).toBe(true);
   });
 
+  it('opens the nearest gap in either column and moves it across index zero without shuffling AI order', () => {
+    const sim = createPelotonSim(makeStraightRoute(), { collectionS: 500, startS: 600, finishS: 12000 },
+      { startTimeSec: 0, wind: { speedMs: 0, fromDeg: 0 } });
+    sim.ergMode = false;
+    sim.playerTargetPowerW = 0;
+    advanceSimTime(sim, 80);
+    const g = sim.groups[0];
+    const p = sim.player;
+    expect(p.groupId).toBeNull();
+    g.rotationPhase = 2;
+    const aiOrder = () => sim.riders.filter(r => !r.isPlayer && r.groupId === 1)
+      .sort((a, b) => a.slotIndex - b.slotIndex).map(r => r.id);
+    const before = aiOrder();
+    const moveTo = (index: number) => {
+      const pos = doublePacelineSlot(index + g.rotationPhase, 10, g.fastLaneSign);
+      p.s = g.leadS + pos.ds;
+      p.lateral = pos.lateral;
+      p.speed = g.speed;
+      const s = p.s;
+      stepPelotonSim(sim, 1 / 60);
+      expect(p.groupId).toBe(1);
+      expect(p.slotIndex).toBe(index);
+      expect(Math.abs(p.s - s)).toBeLessThan(0.3);
+      const indices = sim.riders.filter(r => r.groupId === 1).map(r => r.slotIndex);
+      expect(indices.sort((a, b) => a - b)).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    };
+    moveTo(9);
+    moveTo(0);
+    expect(aiOrder()).toEqual([...before.slice(1), before[0]]);
+    moveTo(5);
+    const next = doublePacelineSlot(6 + g.rotationPhase, 10, g.fastLaneSign);
+    p.s += (g.leadS + next.ds - p.s) * 0.55;
+    stepPelotonSim(sim, 1 / 60);
+    expect(p.slotIndex).toBe(5);
+  });
+
   it('chases back on measured watts without locking into a rotating slot after rejoining', () => {
     const sim = createPelotonSim(makeStraightRoute(), { collectionS: 500, startS: 600, finishS: 12000 },
       { startGroupId: 1, startTimeSec: 0, wind: { speedMs: 0, fromDeg: 0 } });
@@ -373,9 +409,15 @@ describe('double paceline & multi-group simulation', () => {
       sim.ergMode = false;
       sim.playerHoldPowerW = null;
       sim.player.speed = g.speed;
-      sim.player.lateral = 10;
+      // Isolate the position correction from drafting without triggering a slot change.
+      for (const rider of sim.riders) {
+        if (!rider.isPlayer) rider.lateral = 10;
+      }
+      sim.player.lateral = slot.lateral;
       sim.player.s = g.leadS + slot.ds - errorM;
-      stepPelotonSim(sim, 0.1);
+      const index = sim.player.slotIndex;
+      stepPelotonSim(sim, 0.01);
+      expect(sim.player.slotIndex).toBe(index);
 
       return sim.playerHoldPowerW!;
     };
@@ -386,7 +428,10 @@ describe('double paceline & multi-group simulation', () => {
     expect(behindTargetW - aheadTargetW).toBeLessThan(45);
   });
 
-  it('changes from the slow train when reaching the group tail in non-ERG mode', () => {
+  it.each([
+    { dt: 0.1, sign: -1 }, { dt: 1 / 60, sign: -1 },
+    { dt: 0.1, sign: 1 }, { dt: 1 / 60, sign: 1 },
+  ] as const)('waits for the fast wheel and builds power through the rear turn (dt=$dt, lane=$sign)', ({ dt, sign }) => {
     const sim = createPelotonSim(makeStraightRoute(), { collectionS: 500, startS: 600, finishS: 12000 },
       { startGroupId: 1, startTimeSec: 0, wind: { speedMs: 0, fromDeg: 0 } });
     advanceSimTime(sim, 80);
@@ -394,13 +439,45 @@ describe('double paceline & multi-group simulation', () => {
     const g = sim.groups[0];
     sim.ergMode = false;
     sim.playerLine = 'slow';
-    sim.playerTargetPowerW = sim.playerHoldPowerW ?? 250;
-    sim.player.s = g.tailS + 2;
-    stepPelotonSim(sim, 0.1);
+    const p = sim.player;
+    g.fastLaneSign = sign;
+    const rearEntry = sign === -1 ? 8.75 : 0;
+    g.rotationPhase = (rearEntry - p.slotIndex + g.slotCount) % g.slotCount;
+    for (const r of sim.riders) {
+      if (r.groupId !== p.groupId) continue;
+      const slot = doublePacelineSlot(r.slotIndex + g.rotationPhase, g.slotCount, g.fastLaneSign);
+      r.s = g.leadS + slot.ds;
+      r.lateral = slot.lateral;
+      r.speed = g.speed;
+    }
+    const wheelIndex = (p.slotIndex - sign + g.slotCount) % g.slotCount;
+    const wheel = sim.riders.find(r => r.groupId === p.groupId && r.slotIndex === wheelIndex)!;
+    const slowLat = p.lateral;
+    sim.playerTargetPowerW = 220;
+    sim.playerHoldPowerW = null;
+    p.s = wheel.s + 0.8;
+    stepPelotonSim(sim, dt);
     expect(sim.playerLine).toBe('slow');
 
-    sim.player.s = g.tailS + 0.8;
-    stepPelotonSim(sim, 0.1);
+    p.s = wheel.s - 0.5;
+    stepPelotonSim(sim, dt);
+    expect(sim.playerLine).toBe('slow');
+    expect(p.lateral).toBeCloseTo(slowLat);
+    const waitingW = sim.playerHoldPowerW!;
+    for (let t = 0; t < 8 && sim.playerLine === 'slow'; t += dt) {
+      sim.playerTargetPowerW = sim.playerHoldPowerW!;
+      stepPelotonSim(sim, dt);
+    }
     expect(sim.playerLine).toBe('fast');
+    expect(wheel.s - p.s).toBeGreaterThan(1.85);
+    expect(Math.abs(p.lateral - slowLat)).toBeLessThanOrEqual(dt + 0.001);
+    for (let t = 0; t < 1.6; t += dt) {
+      sim.playerTargetPowerW = sim.playerHoldPowerW!;
+      stepPelotonSim(sim, dt);
+      expect(wheel.s - p.s).toBeGreaterThan(1.8);
+      expect(p.powerW).toBe(sim.playerTargetPowerW);
+    }
+    expect(p.lateral).toBeCloseTo(-slowLat);
+    expect(sim.playerHoldPowerW!).toBeGreaterThan(waitingW);
   });
 });
