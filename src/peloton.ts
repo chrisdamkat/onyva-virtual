@@ -36,7 +36,7 @@ export interface RiderState {
   name: string;
   isPlayer: boolean;
   groupId: number | null; // null = solo (dropped)
-  slotIndex: number; // 0..9 within group for AI paceline rotation
+  slotIndex: number; // 0..slotCount-1 within the rotating group
   /** Rider standing height in metres (1.66–1.94 m). */
   heightM: number;
   /** Shoulder/torso breadth multiplier relative to average (0.86–1.18). */
@@ -198,6 +198,8 @@ const CALM_WIND: WindConfig = { speedMs: 0, fromDeg: 0 };
 const CORNER_LOOKAHEAD_M = [0, 20, 40, 60] as const;
 const CORNER_BRAKE_DECEL = 1.6; // m/s^2 comfortable peloton braking into bends
 const POSITION_CORRECTION_HORIZON_SEC = 5;
+const REAR_MERGE_CLEARANCE_M = 1.9;
+const REAR_MERGE_TIME_SEC = 1.5;
 
 /**
  * Compute target lateral position for a rider at `dsBehind >= 0` metres behind the group front.
@@ -322,6 +324,54 @@ function reindexGroupSlots(sim: PelotonSim, groupId: number): void {
     members[i].slotIndex = i;
   }
   g.rotationPhase = ((g.rotationPhase % g.slotCount) + g.slotCount) % g.slotCount;
+}
+
+function playerSlot(g: GroupState, index: number, count: number, halfWidth: number) {
+  return doublePacelineSlot(index + g.rotationPhase, count, g.fastLaneSign,
+    g.wakeSlope, g.echelonStrength, halfWidth);
+}
+
+function openPlayerSlot(sim: PelotonSim, g: GroupState) {
+  const p = sim.player;
+  const joining = p.groupId === null;
+  const count = g.slotCount + (joining ? 1 : 0);
+  const halfWidth = smoothRoadHalfWidthAt(ROAD_PROFILE, p.s);
+  const distance = (slot: ReturnType<typeof doublePacelineSlot>) =>
+    Math.hypot(g.leadS + slot.ds - p.s, slot.lateral - p.lateral);
+  let index = joining ? 0 : p.slotIndex;
+  let slot = playerSlot(g, index, count, halfWidth);
+  const currentDistance = distance(slot);
+  if (!joining && (sim.ergMode || currentDistance < 1.3 ||
+      p.s < g.tailS - REJOIN_GAP_M || p.s > g.frontS + REJOIN_GAP_M)) return slot;
+
+  // Compare both columns in the expanded formation. Keep the current gap on near ties.
+  let best = joining ? currentDistance : currentDistance - 0.8;
+  for (let i = 0; i < count; i++) {
+    const candidate = playerSlot(g, i, count, halfWidth);
+    const d = distance(candidate);
+    if (d < best) {
+      index = i;
+      slot = candidate;
+      best = d;
+    }
+  }
+  if (joining) {
+    p.groupId = g.config.id;
+    p.slotIndex = index - 0.5;
+    reindexGroupSlots(sim, g.config.id);
+  } else if (index !== p.slotIndex) {
+    // Move the gap along the shorter arc, preserving AI order even across index zero.
+    const forward = (index - p.slotIndex + count) % count;
+    const step = forward <= count / 2 ? 1 : -1;
+    const hops = Math.min(forward, count - forward);
+    for (const r of sim.riders) {
+      if (r.isPlayer || r.groupId !== g.config.id) continue;
+      const offset = ((r.slotIndex - p.slotIndex) * step + count) % count;
+      if (offset <= hops) r.slotIndex = (r.slotIndex - step + count) % count;
+    }
+    p.slotIndex = index;
+  }
+  return slot;
 }
 
 export function createPelotonSim(
@@ -743,14 +793,7 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
     const cadDelta = sim.playerTargetCadenceRpm - NEUTRAL_CADENCE_RPM;
 
     if (currentGroup && currentGroup.phase !== 'finished') {
-      const slot = doublePacelineSlot(
-        p.slotIndex + currentGroup.rotationPhase,
-        currentGroup.slotCount,
-        currentGroup.fastLaneSign,
-        currentGroup.wakeSlope,
-        currentGroup.echelonStrength,
-        smoothRoadHalfWidthAt(ROAD_PROFILE, p.s),
-      );
+      const slot = openPlayerSlot(sim, currentGroup);
       const speedScale = Math.min(1, Math.max(0, (currentGroup.speed - 2.5) / 4.0));
       const baseRotRate =
         currentGroup.phase === 'chaingang'
@@ -813,6 +856,38 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
         p.lateral += Math.sign(latErr) * Math.min(Math.abs(latErr), 1.8 * dt);
       } else {
         // Active cadence modulation or measured power outside neutral ERG.
+        const dsBehind = Math.max(0, currentGroup.frontS - p.s);
+        const lanePosition = (line: PacelineColumn) => echelonLateralForOffset(
+          dsBehind, line, currentGroup.fastLaneSign, currentGroup.wakeSlope,
+          currentGroup.echelonStrength, smoothRoadHalfWidthAt(ROAD_PROFILE, p.s),
+        );
+        // AI positions already include this step. Compare at the same instant.
+        const projectedS = p.s + p.speed * dt;
+        const nearRear = !sim.ergMode && projectedS <= currentGroup.tailS + PACELINE_SLOT_SPACING_M;
+        let fastWheel: RiderState | undefined;
+        if (nearRear) {
+          const fastLat = lanePosition('fast');
+          for (const r of sim.riders) {
+            if (r.isPlayer || r.groupId !== p.groupId || Math.abs(r.lateral - fastLat) > 0.8) continue;
+            if (sim.playerLine === 'fast' && r.s <= projectedS) continue;
+            if (!fastWheel || r.s < fastWheel.s) fastWheel = r;
+          }
+        }
+        if (sim.playerLine === 'fast') {
+          const wantsLongPull = sim.ergMode ? cadDelta > 3 : p.speed > currentGroup.speed + 0.45;
+          if (p.s >= currentGroup.frontS - 0.35 && !wantsLongPull) {
+            sim.playerLine = 'slow';
+          }
+        } else {
+          const wantsSurge = sim.ergMode ? cadDelta > 5 : p.speed > currentGroup.speed + 1.1;
+          const atTail = (sim.ergMode ? p.s : projectedS) <= currentGroup.tailS;
+          const clear = !fastWheel || fastWheel.s - projectedS >= REAR_MERGE_CLEARANCE_M +
+            Math.max(0, p.speed - fastWheel.speed) * REAR_MERGE_TIME_SEC;
+          if ((atTail || wantsSurge) && clear) sim.playerLine = 'fast';
+        }
+        targetLat = lanePosition(sim.playerLine);
+        const merging = nearRear && sim.playerLine === 'fast';
+
         const clampedAccel = Math.max(0, Math.min(0.35, currentGroup.accel));
         const accelFeedforwardW =
           clampedAccel > 0
@@ -836,11 +911,14 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
           if (sim.ergMode) {
             rawHoldW = paceHoldW;
           } else {
-            const positionErrorM = slotTargetS - p.s;
+            // Leave room behind the wheel before matching it, even if the slot has already turned.
+            const wheel = merging || projectedS <= currentGroup.tailS ? fastWheel : undefined;
+            const positionErrorM = wheel ? wheel.s - projectedS - PACELINE_SLOT_SPACING_M : slotTargetS - p.s;
+            const desiredV = wheel ? (merging ? wheel.speed : Math.min(currentGroup.speed, wheel.speed)) : slotDesiredV;
             // Positive error means behind; include slot motion to halve the gap over the response horizon.
             const correctionAccel =
               positionErrorM / (POSITION_CORRECTION_HORIZON_SEC * POSITION_CORRECTION_HORIZON_SEC) +
-              (2 * (slotDesiredV - p.speed)) / POSITION_CORRECTION_HORIZON_SEC;
+              (2 * (desiredV - p.speed)) / POSITION_CORRECTION_HORIZON_SEC;
             const steadyPowerAtPlayerSpeedW = requiredPowerForSpeed(
               p.speed, _sample.grade, _sample.heading, sim.wind, p.draftReduction, DEFAULT_RIDER_AERO,
             );
@@ -857,27 +935,6 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
           sim.playerHoldPowerW === null
             ? rawHoldW
             : sim.playerHoldPowerW + (rawHoldW - sim.playerHoldPowerW) * holdAlpha;
-
-        const dsBehind = Math.max(0, currentGroup.frontS - p.s);
-        if (sim.playerLine === 'fast') {
-          const wantsLongPull = sim.ergMode ? cadDelta > 3 : p.speed > currentGroup.speed + 0.45;
-          if (p.s >= currentGroup.frontS - 0.35 && !wantsLongPull) {
-            sim.playerLine = 'slow';
-          }
-        } else {
-          const wantsSurge = sim.ergMode ? cadDelta > 5 : p.speed > currentGroup.speed + 1.1;
-          if (p.s <= currentGroup.tailS || wantsSurge) {
-            sim.playerLine = 'fast';
-          }
-        }
-        targetLat = echelonLateralForOffset(
-          dsBehind,
-          sim.playerLine,
-          currentGroup.fastLaneSign,
-          currentGroup.wakeSlope,
-          currentGroup.echelonStrength,
-          smoothRoadHalfWidthAt(ROAD_PROFILE, p.s),
-        );
 
         let targetPowerW: number;
         if (sim.ergMode) {
@@ -901,7 +958,8 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
         }
 
         const latErr = targetLat - p.lateral;
-        p.lateral += Math.sign(latErr) * Math.min(Math.abs(latErr), 1.8 * dt);
+        const lateralSpeed = merging ? 2 * PACELINE_LANE_OFFSET_M / REAR_MERGE_TIME_SEC : 1.8;
+        p.lateral += Math.sign(latErr) * Math.min(Math.abs(latErr), lateralSpeed * dt);
 
         p.speed = integrateRiderSpeed(
           p.speed,
@@ -1041,14 +1099,19 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
           const inWindow = p.s >= g.tailS - REJOIN_GAP_M && p.s <= g.frontS + REJOIN_GAP_M;
           const speedMatched = Math.abs(p.speed - g.speed) <= REJOIN_MAX_SPEED_DIFF_MS;
           if (inWindow && speedMatched) {
-            p.groupId = g.config.id;
-            // Insert at the rear turnaround, which moves through the indices as the group rotates.
-            const count = g.slotCount + 1;
-            const rear = Math.round(count - 0.625 - g.rotationPhase);
-            p.slotIndex = ((rear % count) + count) % count - 0.5;
-            reindexGroupSlots(sim, g.config.id);
+            if (sim.ergMode) {
+              p.groupId = g.config.id;
+              // ERG rejoins at the rotating rear turnaround.
+              const count = g.slotCount + 1;
+              const rear = Math.round(count - 0.625 - g.rotationPhase);
+              p.slotIndex = ((rear % count) + count) % count - 0.5;
+              reindexGroupSlots(sim, g.config.id);
+              sim.playerLine = 'slow';
+            } else {
+              const slot = openPlayerSlot(sim, g);
+              sim.playerLine = slot.isAdvancing ? 'fast' : 'slow';
+            }
             sim.playerHoldPowerW = null;
-            sim.playerLine = 'slow';
             sim.notice = {
               text: `Latched onto ${g.config.name} (${g.config.targetKmh} km/h)!`,
               timeSec: sim.simTimeSec,

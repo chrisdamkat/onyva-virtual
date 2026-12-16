@@ -52,11 +52,9 @@ export class ChaingangHud {
   private readonly targetLabelEl: HTMLElement;
   private readonly chaseEl: HTMLElement;
   private readonly targetPowerValEl: HTMLElement;
-  private readonly powerDeltaEl: HTMLElement;
   private readonly powerGuidanceEl: HTMLElement;
-  private readonly powerGuidanceTrackEl: HTMLElement;
-  private readonly powerGuidanceFillEl: HTMLElement;
-  private readonly powerGuidanceValueEl: HTMLElement;
+  private readonly targetMeterEl: HTMLElement;
+  private readonly currentMeterEl: HTMLElement;
   private readonly wkgValEl: HTMLElement;
   private readonly speedValEl: HTMLElement;
   private readonly cadenceValEl: HTMLElement;
@@ -182,6 +180,16 @@ export class ChaingangHud {
         </div>
       </div>
 
+      <div class="panel power-guidance" id="hud-power-guidance" hidden>
+        ${['Target', 'Current'].map(label => `
+          <div class="power-meter">
+            <span>${label}</span>
+            <div class="power-track" id="hud-${label.toLowerCase()}-meter" role="meter"
+              aria-label="${label} power" aria-valuemin="0" aria-valuemax="500" aria-valuenow="0"></div>
+          </div>
+        `).join('')}
+      </div>
+
       <div class="bottom-row">
         <div class="panel telemetry-panel">
           <div class="primary-metrics">
@@ -190,7 +198,6 @@ export class ChaingangHud {
               <div class="power-target-row" id="hud-target-power-row" hidden>
                 <span class="power-target-label" id="hud-target-label">Target</span>
                 <span class="power-target-val" id="hud-target-power">0</span><span class="metric-unit">W</span>
-                <span class="power-delta" id="hud-power-delta"></span>
               </div>
               <div class="metric-sub" id="hud-wkg">0.0 W/kg</div>
             </div>
@@ -201,27 +208,6 @@ export class ChaingangHud {
           </div>
 
           <div id="hud-chase" class="metric-sub" hidden></div>
-          <div class="power-guidance" id="hud-power-guidance" hidden>
-            <div class="power-guidance-header">
-              <span>Power needed</span>
-              <span id="hud-power-guidance-value">0 W</span>
-            </div>
-            <div
-              class="power-guidance-track"
-              id="hud-power-guidance-track"
-              role="slider"
-              aria-label="Power difference from target"
-              aria-valuemin="-100"
-              aria-valuemax="100"
-              aria-valuenow="0"
-              aria-valuetext="0 watts"
-              aria-readonly="true"
-            >
-              <span class="power-guidance-center"></span>
-              <span class="power-guidance-fill" id="hud-power-guidance-fill"></span>
-            </div>
-            <div class="power-guidance-scale"><span>−100 W</span><span>0</span><span>+100 W</span></div>
-          </div>
           <div class="draft-box">
             <div class="draft-header">
               <span id="hud-draft-label">IN THE WIND</span>
@@ -309,11 +295,9 @@ export class ChaingangHud {
     this.targetLabelEl = hud.querySelector('#hud-target-label')!;
     this.chaseEl = hud.querySelector('#hud-chase')!;
     this.targetPowerValEl = hud.querySelector('#hud-target-power')!;
-    this.powerDeltaEl = hud.querySelector('#hud-power-delta')!;
     this.powerGuidanceEl = hud.querySelector('#hud-power-guidance')!;
-    this.powerGuidanceTrackEl = hud.querySelector('#hud-power-guidance-track')!;
-    this.powerGuidanceFillEl = hud.querySelector('#hud-power-guidance-fill')!;
-    this.powerGuidanceValueEl = hud.querySelector('#hud-power-guidance-value')!;
+    this.targetMeterEl = hud.querySelector('#hud-target-meter')!;
+    this.currentMeterEl = hud.querySelector('#hud-current-meter')!;
     this.wkgValEl = hud.querySelector('#hud-wkg')!;
     this.speedValEl = hud.querySelector('#hud-speed')!;
     this.cadenceValEl = hud.querySelector('#hud-cadence')!;
@@ -703,29 +687,12 @@ export class ChaingangHud {
     this.powerValEl.textContent = String(inputW);
     if (!sim.ergMode && sim.playerHoldPowerW !== null && p.phase !== 'assembly' && p.phase !== 'finished') {
       const targetW = Math.round(sim.playerHoldPowerW);
-      const deltaW = targetW - inputW;
       this.targetPowerRowEl.hidden = false;
       this.powerGuidanceEl.hidden = false;
       this.targetPowerValEl.textContent = String(targetW);
-      const sign = deltaW >= 0 ? '+' : '';
-      this.powerDeltaEl.textContent = `${sign}${deltaW}W`;
-      const sliderDeltaW = Math.max(-100, Math.min(100, deltaW));
-      const fillWidthPct = Math.abs(sliderDeltaW) / 2;
-      this.powerGuidanceFillEl.style.left = `${sliderDeltaW < 0 ? 50 - fillWidthPct : 50}%`;
-      this.powerGuidanceFillEl.style.width = `${fillWidthPct}%`;
-      this.powerGuidanceValueEl.textContent = `${sign}${deltaW} W`;
-      const colorProgress = Math.min(1, Math.abs(deltaW) / 100);
-      const guidanceHue = deltaW < 0
-        ? 120 + colorProgress * 100
-        : 120 - colorProgress * 120;
-      const guidanceColor = `hsl(${guidanceHue}, 85%, 58%)`;
-      this.powerDeltaEl.style.color = guidanceColor;
-      this.powerGuidanceEl.style.setProperty('--power-guidance-color', guidanceColor);
-      this.powerGuidanceTrackEl.setAttribute('aria-valuenow', String(sliderDeltaW));
-      this.powerGuidanceTrackEl.setAttribute(
-        'aria-valuetext',
-        deltaW > 0 ? `${deltaW} watts more needed` : deltaW < 0 ? `${Math.abs(deltaW)} watts less needed` : 'At target',
-      );
+      const scaleW = Math.max(500, targetW, inputW);
+      updatePowerMeter(this.targetMeterEl, targetW, scaleW);
+      updatePowerMeter(this.currentMeterEl, inputW, scaleW);
       this.wkgValEl.textContent = `${(p.powerW / riderKg).toFixed(2)} W/kg`;
     } else {
       this.targetPowerRowEl.hidden = true;
@@ -1262,6 +1229,13 @@ export class ChaingangHud {
     }
     ctx.stroke();
   }
+}
+
+function updatePowerMeter(meter: HTMLElement, watts: number, scaleW: number): void {
+  meter.style.setProperty('--level', `${100 * watts / scaleW}%`);
+  meter.setAttribute('aria-valuemax', String(scaleW));
+  meter.setAttribute('aria-valuenow', String(watts));
+  meter.setAttribute('aria-valuetext', `${watts} W`);
 }
 
 function powerZoneColor(watts: number): string {
