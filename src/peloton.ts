@@ -198,8 +198,8 @@ const CALM_WIND: WindConfig = { speedMs: 0, fromDeg: 0 };
 const CORNER_LOOKAHEAD_M = [0, 20, 40, 60] as const;
 const CORNER_BRAKE_DECEL = 1.6; // m/s^2 comfortable peloton braking into bends
 const POSITION_CORRECTION_HORIZON_SEC = 5;
-const REAR_MERGE_CLEARANCE_M = 1.9;
-const REAR_MERGE_TIME_SEC = 1.5;
+const MERGE_CLEARANCE_M = 1.9;
+const MERGE_TIME_SEC = 1.5;
 
 /**
  * Compute target lateral position for a rider at `dsBehind >= 0` metres behind the group front.
@@ -864,29 +864,32 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
         // AI positions already include this step. Compare at the same instant.
         const projectedS = p.s + p.speed * dt;
         const nearRear = !sim.ergMode && projectedS <= currentGroup.tailS + PACELINE_SLOT_SPACING_M;
-        let fastWheel: RiderState | undefined;
-        if (nearRear) {
-          const fastLat = lanePosition('fast');
+        const nearFront = !sim.ergMode && projectedS >= currentGroup.frontS - PACELINE_SLOT_SPACING_M;
+        const destination = nearFront ? 'slow' : 'fast';
+        let mergeRider: RiderState | undefined;
+        if (nearRear || nearFront) {
+          const laneLat = lanePosition(destination);
           for (const r of sim.riders) {
-            if (r.isPlayer || r.groupId !== p.groupId || Math.abs(r.lateral - fastLat) > 0.8) continue;
-            if (sim.playerLine === 'fast' && r.s <= projectedS) continue;
-            if (!fastWheel || r.s < fastWheel.s) fastWheel = r;
+            if (r.isPlayer || r.groupId !== p.groupId || Math.abs(r.lateral - laneLat) > 0.8) continue;
+            if (sim.playerLine === destination && (nearFront ? r.s >= projectedS : r.s <= projectedS)) continue;
+            if (!mergeRider || (nearFront ? r.s > mergeRider.s : r.s < mergeRider.s)) mergeRider = r;
           }
         }
+        // Pull ahead of the slow line at the front, or tuck behind the fast line at the rear.
+        const direction = nearFront ? 1 : -1;
+        const clear = !mergeRider || direction * (projectedS - mergeRider.s) >= MERGE_CLEARANCE_M +
+          Math.max(0, direction * (mergeRider.speed - p.speed)) * MERGE_TIME_SEC;
+        const atFront = sim.ergMode ? p.s >= currentGroup.frontS - 0.35 : projectedS >= currentGroup.frontS;
+        const atTail = (sim.ergMode ? p.s : projectedS) <= currentGroup.tailS;
         if (sim.playerLine === 'fast') {
           const wantsLongPull = sim.ergMode ? cadDelta > 3 : p.speed > currentGroup.speed + 0.45;
-          if (p.s >= currentGroup.frontS - 0.35 && !wantsLongPull) {
-            sim.playerLine = 'slow';
-          }
+          if (atFront && !wantsLongPull && clear) sim.playerLine = 'slow';
         } else {
           const wantsSurge = sim.ergMode ? cadDelta > 5 : p.speed > currentGroup.speed + 1.1;
-          const atTail = (sim.ergMode ? p.s : projectedS) <= currentGroup.tailS;
-          const clear = !fastWheel || fastWheel.s - projectedS >= REAR_MERGE_CLEARANCE_M +
-            Math.max(0, p.speed - fastWheel.speed) * REAR_MERGE_TIME_SEC;
-          if ((atTail || wantsSurge) && clear) sim.playerLine = 'fast';
+          if ((atTail || wantsSurge) && (!nearRear || clear)) sim.playerLine = 'fast';
         }
         targetLat = lanePosition(sim.playerLine);
-        const merging = nearRear && sim.playerLine === 'fast';
+        const merging = (nearRear || nearFront) && sim.playerLine === destination;
 
         const clampedAccel = Math.max(0, Math.min(0.35, currentGroup.accel));
         const accelFeedforwardW =
@@ -911,10 +914,15 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
           if (sim.ergMode) {
             rawHoldW = paceHoldW;
           } else {
-            // Leave room behind the wheel before matching it, even if the slot has already turned.
-            const wheel = merging || projectedS <= currentGroup.tailS ? fastWheel : undefined;
-            const positionErrorM = wheel ? wheel.s - projectedS - PACELINE_SLOT_SPACING_M : slotTargetS - p.s;
-            const desiredV = wheel ? (merging ? wheel.speed : Math.min(currentGroup.speed, wheel.speed)) : slotDesiredV;
+            let positionErrorM = slotTargetS - p.s;
+            let desiredV = slotDesiredV;
+            if (mergeRider && (merging || atFront || atTail)) {
+              positionErrorM = mergeRider.s + direction * PACELINE_SLOT_SPACING_M - projectedS;
+              desiredV = mergeRider.speed;
+              if (!merging) {
+                desiredV = nearFront ? Math.max(currentGroup.speed, desiredV) : Math.min(currentGroup.speed, desiredV);
+              }
+            }
             // Positive error means behind; include slot motion to halve the gap over the response horizon.
             const correctionAccel =
               positionErrorM / (POSITION_CORRECTION_HORIZON_SEC * POSITION_CORRECTION_HORIZON_SEC) +
@@ -958,7 +966,7 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
         }
 
         const latErr = targetLat - p.lateral;
-        const lateralSpeed = merging ? 2 * PACELINE_LANE_OFFSET_M / REAR_MERGE_TIME_SEC : 1.8;
+        const lateralSpeed = merging ? 2 * PACELINE_LANE_OFFSET_M / MERGE_TIME_SEC : 1.8;
         p.lateral += Math.sign(latErr) * Math.min(Math.abs(latErr), lateralSpeed * dt);
 
         p.speed = integrateRiderSpeed(

@@ -428,21 +428,26 @@ describe('double paceline & multi-group simulation', () => {
     expect(behindTargetW - aheadTargetW).toBeLessThan(45);
   });
 
-  it.each([
+  const turnCases = ([
     { dt: 0.1, sign: -1 }, { dt: 1 / 60, sign: -1 },
     { dt: 0.1, sign: 1 }, { dt: 1 / 60, sign: 1 },
-  ] as const)('waits for the fast wheel and builds power through the rear turn (dt=$dt, lane=$sign)', ({ dt, sign }) => {
+  ] as const).flatMap(c => [{ ...c, end: 'front' }, { ...c, end: 'rear' }]);
+  it.each(turnCases)('waits for clearance and adjusts power through the $end turn (dt=$dt, lane=$sign)', ({ dt, sign, end }) => {
     const sim = createPelotonSim(makeStraightRoute(), { collectionS: 500, startS: 600, finishS: 12000 },
       { startGroupId: 1, startTimeSec: 0, wind: { speedMs: 0, fromDeg: 0 } });
     advanceSimTime(sim, 80);
 
     const g = sim.groups[0];
     sim.ergMode = false;
-    sim.playerLine = 'slow';
+    const front = end === 'front';
+    const direction = front ? 1 : -1;
+    const from = front ? 'fast' : 'slow';
+    const to = front ? 'slow' : 'fast';
+    sim.playerLine = from;
     const p = sim.player;
     g.fastLaneSign = sign;
-    const rearEntry = sign === -1 ? 8.75 : 0;
-    g.rotationPhase = (rearEntry - p.slotIndex + g.slotCount) % g.slotCount;
+    const entry = (sign === -1 ? 8.75 : 0) + (front ? g.slotCount / 2 : 0);
+    g.rotationPhase = (entry - p.slotIndex + g.slotCount) % g.slotCount;
     for (const r of sim.riders) {
       if (r.groupId !== p.groupId) continue;
       const slot = doublePacelineSlot(r.slotIndex + g.rotationPhase, g.slotCount, g.fastLaneSign);
@@ -452,32 +457,34 @@ describe('double paceline & multi-group simulation', () => {
     }
     const wheelIndex = (p.slotIndex - sign + g.slotCount) % g.slotCount;
     const wheel = sim.riders.find(r => r.groupId === p.groupId && r.slotIndex === wheelIndex)!;
-    const slowLat = p.lateral;
+    const initialLat = p.lateral;
+    const gap = () => direction * (p.s - wheel.s);
     sim.playerTargetPowerW = 220;
     sim.playerHoldPowerW = null;
-    p.s = wheel.s + 0.8;
+    p.s = wheel.s - direction * 0.8;
     stepPelotonSim(sim, dt);
-    expect(sim.playerLine).toBe('slow');
+    expect(sim.playerLine).toBe(from);
 
-    p.s = wheel.s - 0.5;
+    p.s = wheel.s + direction * 0.5;
     stepPelotonSim(sim, dt);
-    expect(sim.playerLine).toBe('slow');
-    expect(p.lateral).toBeCloseTo(slowLat);
+    expect(sim.playerLine).toBe(from);
+    expect(p.lateral).toBeCloseTo(initialLat);
     const waitingW = sim.playerHoldPowerW!;
-    for (let t = 0; t < 8 && sim.playerLine === 'slow'; t += dt) {
+    for (let t = 0; t < 8 && sim.playerLine === from; t += dt) {
       sim.playerTargetPowerW = sim.playerHoldPowerW!;
       stepPelotonSim(sim, dt);
     }
-    expect(sim.playerLine).toBe('fast');
-    expect(wheel.s - p.s).toBeGreaterThan(1.85);
-    expect(Math.abs(p.lateral - slowLat)).toBeLessThanOrEqual(dt + 0.001);
+    expect(sim.playerLine).toBe(to);
+    expect(gap()).toBeGreaterThan(1.85);
+    expect(Math.abs(p.lateral - initialLat)).toBeLessThanOrEqual(dt + 0.001);
     for (let t = 0; t < 1.6; t += dt) {
       sim.playerTargetPowerW = sim.playerHoldPowerW!;
       stepPelotonSim(sim, dt);
-      expect(wheel.s - p.s).toBeGreaterThan(1.8);
+      expect(gap()).toBeGreaterThan(1.8);
       expect(p.powerW).toBe(sim.playerTargetPowerW);
     }
-    expect(p.lateral).toBeCloseTo(-slowLat);
-    expect(sim.playerHoldPowerW!).toBeGreaterThan(waitingW);
+    expect(p.lateral).toBeCloseTo(-initialLat);
+    if (front) expect(sim.playerHoldPowerW!).toBeLessThan(waitingW);
+    else expect(sim.playerHoldPowerW!).toBeGreaterThan(waitingW);
   });
 });
