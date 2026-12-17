@@ -197,7 +197,10 @@ const _sample: RouteSample = { x: 0, z: 0, ele: 0, heading: 0, grade: 0, radius:
 const CALM_WIND: WindConfig = { speedMs: 0, fromDeg: 0 };
 const CORNER_LOOKAHEAD_M = [0, 20, 40, 60] as const;
 const CORNER_BRAKE_DECEL = 1.6; // m/s^2 comfortable peloton braking into bends
-const POSITION_CORRECTION_HORIZON_SEC = 5;
+const POSITION_TARGET_FORECAST_SEC = 3;
+const POSITION_TARGET_FORECAST_STEP_SEC = 0.25;
+const _powerForecastSample: RouteSample = { x: 0, z: 0, ele: 0, heading: 0, grade: 0, radius: 10000, ground: 0 };
+const _playerPositionForecast = { s: 0, speed: 0 };
 const MERGE_CLEARANCE_M = 1.9;
 const MERGE_TIME_SEC = 1.5;
 
@@ -520,6 +523,66 @@ function phaseForDistance(s: number, wp: RouteWaypoints, launched: boolean): Rid
   if (s >= wp.finishS) return 'finished';
   if (s >= wp.startS) return 'chaingang';
   return 'warmup';
+}
+
+function forecastPlayerPosition(sim: PelotonSim, powerW: number): typeof _playerPositionForecast {
+  let s = sim.player.s;
+  let speed = sim.player.speed;
+
+  for (let elapsed = 0; elapsed < POSITION_TARGET_FORECAST_SEC; elapsed += POSITION_TARGET_FORECAST_STEP_SEC) {
+    const step = Math.min(POSITION_TARGET_FORECAST_STEP_SEC, POSITION_TARGET_FORECAST_SEC - elapsed);
+    sampleRoute(sim.route, s, _powerForecastSample);
+    speed = integrateRiderSpeed(
+      speed,
+      powerW,
+      _powerForecastSample.grade,
+      _powerForecastSample.radius,
+      _powerForecastSample.heading,
+      sim.wind,
+      sim.player.draftReduction,
+      step,
+      DEFAULT_RIDER_AERO,
+    );
+    s = Math.min(sim.route.length - 5, s + speed * step);
+  }
+
+  _playerPositionForecast.s = s;
+  _playerPositionForecast.speed = speed;
+  return _playerPositionForecast;
+}
+
+function forecastGroupSlotPosition(sim: PelotonSim, group: GroupState, slotIndex: number): number {
+  let leadS = group.leadS;
+  let speed = group.speed;
+  let rotationPhase = group.rotationPhase;
+  let elapsed = 0;
+  const baseRotationRate =
+    group.phase === 'chaingang'
+      ? ROTATION_SLOTS_PER_SEC
+      : group.phase === 'warmup'
+        ? WARMUP_ROTATION_SLOTS_PER_SEC
+        : 0;
+  const rotationDirection = -group.fastLaneSign;
+
+  while (elapsed < POSITION_TARGET_FORECAST_SEC) {
+    const step = Math.min(POSITION_TARGET_FORECAST_STEP_SEC, POSITION_TARGET_FORECAST_SEC - elapsed);
+    const previousSpeed = speed;
+    speed = Math.max(0, speed + group.accel * step);
+    leadS = Math.min(sim.route.length - 10, leadS + ((previousSpeed + speed) * 0.5) * step);
+    const speedScale = Math.min(1, Math.max(0, (speed - 2.5) / 4.0));
+    rotationPhase += rotationDirection * baseRotationRate * speedScale * step;
+    elapsed += step;
+  }
+
+  const slot = doublePacelineSlot(
+    slotIndex + rotationPhase,
+    group.slotCount,
+    group.fastLaneSign,
+    group.wakeSlope,
+    group.echelonStrength,
+    smoothRoadHalfWidthAt(ROAD_PROFILE, leadS),
+  );
+  return leadS + slot.ds;
 }
 
 /** Advance simulation by dt seconds (fixed timestep, e.g. 1/60 s). */
@@ -914,28 +977,35 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
           if (sim.ergMode) {
             rawHoldW = paceHoldW;
           } else {
-            let positionErrorM = slotTargetS - p.s;
-            let desiredV = slotDesiredV;
-            if (mergeRider && (merging || atFront || atTail)) {
-              positionErrorM = mergeRider.s + direction * PACELINE_SLOT_SPACING_M - projectedS;
-              desiredV = mergeRider.speed;
-              if (!merging) {
-                desiredV = nearFront ? Math.max(currentGroup.speed, desiredV) : Math.min(currentGroup.speed, desiredV);
-              }
-            }
-            // Positive error means behind; include slot motion to halve the gap over the response horizon.
-            const correctionAccel =
-              positionErrorM / (POSITION_CORRECTION_HORIZON_SEC * POSITION_CORRECTION_HORIZON_SEC) +
-              (2 * (desiredV - p.speed)) / POSITION_CORRECTION_HORIZON_SEC;
-            const steadyPowerAtPlayerSpeedW = requiredPowerForSpeed(
-              p.speed, _sample.grade, _sample.heading, sim.wind, p.draftReduction, DEFAULT_RIDER_AERO,
+            const playerForecast = forecastPlayerPosition(sim, p.powerW);
+            const desiredPositionForecast = mergeRider && (merging || atFront || atTail)
+              ? forecastGroupSlotPosition(sim, currentGroup, mergeRider.slotIndex) +
+                direction * PACELINE_SLOT_SPACING_M
+              : forecastGroupSlotPosition(sim, currentGroup, p.slotIndex);
+            const positionMismatchM = desiredPositionForecast - playerForecast.s;
+            // Constant acceleration over three seconds shifts position by half of the mismatch.
+            const correctionAccel = positionMismatchM / (POSITION_TARGET_FORECAST_SEC ** 2);
+
+            sampleRoute(sim.route, playerForecast.s, _powerForecastSample);
+            const baselinePowerW = requiredPowerWithAccel(
+              playerForecast.speed,
+              smoothGroupAccel,
+              _powerForecastSample.grade,
+              _powerForecastSample.heading,
+              sim.wind,
+              p.draftReduction,
+              DEFAULT_RIDER_AERO,
             );
-            const correctionPowerW =
-              requiredPowerWithAccel(
-                p.speed, correctionAccel, _sample.grade, _sample.heading,
-                sim.wind, p.draftReduction, DEFAULT_RIDER_AERO,
-              ) - steadyPowerAtPlayerSpeedW;
-            rawHoldW = Math.max(0, paceHoldW + correctionPowerW);
+            const correctedPowerW = requiredPowerWithAccel(
+              playerForecast.speed,
+              smoothGroupAccel + correctionAccel,
+              _powerForecastSample.grade,
+              _powerForecastSample.heading,
+              sim.wind,
+              p.draftReduction,
+              DEFAULT_RIDER_AERO,
+            );
+            rawHoldW = Math.max(0, paceHoldW + correctedPowerW - baselinePowerW);
           }
         }
         const holdAlpha = Math.min(1, dt / 0.5);

@@ -424,8 +424,8 @@ describe('double paceline & multi-group simulation', () => {
 
     const behindTargetW = targetAtSlotError(0.5);
     const aheadTargetW = targetAtSlotError(-0.5);
-    expect(behindTargetW - aheadTargetW).toBeGreaterThan(35);
-    expect(behindTargetW - aheadTargetW).toBeLessThan(45);
+    expect(behindTargetW - aheadTargetW).toBeGreaterThan(90);
+    expect(behindTargetW - aheadTargetW).toBeLessThan(125);
   });
 
   const turnCases = ([
