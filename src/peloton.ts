@@ -128,6 +128,22 @@ export const REJOIN_MAX_SPEED_DIFF_MS = 3.0;
 export const NEUTRAL_CADENCE_RPM = 90;
 export const CADENCE_MOD_W_PER_RPM = 5.0;
 
+export type EchelonPassSide = 'left' | 'right';
+
+export function echelonTailPassSide(
+  previousGapM: number,
+  currentGapM: number,
+  tailLateralDifferenceM: number,
+  echelonStrength: number,
+  fastLaneSign: -1 | 1,
+): EchelonPassSide | null {
+  if (previousGapM <= 0 || currentGapM > 0 || echelonStrength <= 0.35) return null;
+  if (Math.abs(tailLateralDifferenceM) > 0.1) {
+    return tailLateralDifferenceM > 0 ? 'right' : 'left';
+  }
+  return fastLaneSign === -1 ? 'left' : 'right';
+}
+
 const ROTATION_SLOTS_PER_SEC = 0.16;
 const WARMUP_ROTATION_SLOTS_PER_SEC = 0.08;
 const MAX_AI_POWER_W = 580;

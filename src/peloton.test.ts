@@ -3,6 +3,7 @@ import {
   advanceSimTime,
   createPelotonSim,
   doublePacelineSlot,
+  echelonTailPassSide,
   echelonLateralForOffset,
   findChaseGroup,
   stepPelotonSim,
@@ -23,6 +24,45 @@ function makeStraightRoute(lengthKm = 15): ReturnType<typeof buildRoute> {
 }
 
 describe('double paceline & multi-group simulation', () => {
+  it('identifies when an echelon tail passes and which side it passes on', () => {
+    expect(echelonTailPassSide(2, -0.1, 0.8, 0.7, -1)).toBe('right');
+    expect(echelonTailPassSide(2, 0, -0.8, 0.7, 1)).toBe('left');
+    expect(echelonTailPassSide(2, -0.1, 0, 0.7, -1)).toBe('left');
+    expect(echelonTailPassSide(2, -0.1, 0.8, 0.35, -1)).toBeNull();
+    expect(echelonTailPassSide(-0.1, -2, 0.8, 0.7, -1)).toBeNull();
+    expect(echelonTailPassSide(2, 1, 0.8, 0.7, -1)).toBeNull();
+  });
+
+  it('detects the tail rider passing a player who is riding in the same echelon', () => {
+    const route = makeStraightRoute(15);
+    const waypoints = { collectionS: 500, startS: 900, finishS: 12000 };
+    const sim = createPelotonSim(route, waypoints, { startGroupId: 1, startTimeSec: 0 });
+    const group = sim.groups[0];
+    let passingSide: 'left' | 'right' | null = null;
+
+    for (let i = 0; i < 6000 && !passingSide; i++) {
+      stepPelotonSim(sim, 1 / 60);
+      let tailRider: (typeof sim.riders)[number] | null = null;
+      for (const rider of sim.riders) {
+        if (rider.groupId === group.config.id && !rider.isPlayer && (!tailRider || rider.s < tailRider.s)) {
+          tailRider = rider;
+        }
+      }
+
+      if (tailRider) {
+        passingSide = echelonTailPassSide(
+          sim.player.prevS - tailRider.prevS,
+          sim.player.s - tailRider.s,
+          tailRider.lateral - sim.player.lateral,
+          group.echelonStrength,
+          group.fastLaneSign,
+        );
+      }
+    }
+
+    expect(passingSide).not.toBeNull();
+  });
+
   it('rotates riders smoothly through advancing and dropping columns without overlapping at turnarounds', () => {
     const startFast = doublePacelineSlot(0, 10, -1);
     const frontApex = doublePacelineSlot(4.375, 10, -1);

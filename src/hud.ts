@@ -21,6 +21,7 @@ import {
   setGroupTargetSpeed,
   skipToMainSegment,
   skipToPlayerRollout,
+  type EchelonPassSide,
   type PelotonSim,
 } from './peloton.ts';
 import {
@@ -46,6 +47,8 @@ export class ChaingangHud {
   private readonly phaseBadgeEl: HTMLElement;
   private readonly groupBadgeEl: HTMLElement;
   private readonly noticeEl: HTMLElement;
+  private readonly lastRiderCueEl: HTMLElement;
+  private lastRiderCueUntil = -Infinity;
   private readonly powerValEl: HTMLElement;
   private readonly targetPowerRowEl: HTMLElement;
   private readonly targetLabelEl: HTMLElement;
@@ -257,6 +260,11 @@ export class ChaingangHud {
         </div>
       </div>
     `;
+    this.lastRiderCueEl = document.createElement('div');
+    this.lastRiderCueEl.className = 'last-rider-cue';
+    this.lastRiderCueEl.setAttribute('role', 'status');
+    this.lastRiderCueEl.setAttribute('aria-live', 'polite');
+    hud.appendChild(this.lastRiderCueEl);
     root.appendChild(hud);
 
     this.clockEl = hud.querySelector('#hud-clock')!;
@@ -588,6 +596,7 @@ export class ChaingangHud {
 
   public update(sim: PelotonSim, gear: number): void {
     if (!this.gearEl.hidden) this.gearEl.textContent = `Gear ${gear}`;
+    this.lastRiderCueEl.classList.toggle('visible', sim.simTimeSec < this.lastRiderCueUntil);
     const p = sim.player;
     this.clockEl.textContent = formatEventClock(sim.simTimeSec);
 
@@ -761,6 +770,12 @@ export class ChaingangHud {
     } else {
       this.nextJunctionEl.textContent = '\u00a0';
     }
+  }
+
+  public showLastRiderCue(side: EchelonPassSide, timeSec: number): void {
+    this.lastRiderCueEl.textContent = 'laatste';
+    this.lastRiderCueEl.className = `last-rider-cue ${side} visible`;
+    this.lastRiderCueUntil = timeSec + 3;
   }
 
   private drawRadar(sim: PelotonSim, crossFromRight: number, headwind: number): void {
