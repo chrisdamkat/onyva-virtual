@@ -2,7 +2,12 @@ import './style.css';
 import gpxRaw from '../ONYVA27.gpx?raw';
 import { ActivityRecorder, downloadFitFile } from './activityExport.ts';
 import { ROUTE_ENV } from './environment.ts';
-import { NEUTRAL_CADENCE_RPM, createPelotonSim, stepPelotonSim } from './peloton.ts';
+import {
+  NEUTRAL_CADENCE_RPM,
+  createPelotonSim,
+  echelonTailPassSide,
+  stepPelotonSim,
+} from './peloton.ts';
 import { AIR_DENSITY, DEFAULT_RIDER_AERO, computeApparentWind } from './physics.ts';
 import { ROAD_PROFILE } from './roadProfile.ts';
 import { ROAD_NETWORK } from './roads.ts';
@@ -199,6 +204,7 @@ function boot(): void {
   let accumulator = 0;
   let lastTime = performance.now();
   let hudTimer = 0;
+  const lastTailPassTimes = new Map<number, number>();
 
   function frame(now: number): void {
     const rawDt = Math.min(0.1, (now - lastTime) / 1000);
@@ -235,6 +241,42 @@ function boot(): void {
     accumulator += rawDt;
     while (accumulator >= FIXED_DT) {
       stepPelotonSim(sim, FIXED_DT);
+      let passingCue: { side: 'left' | 'right'; gapM: number } | null = null;
+      for (const group of sim.groups) {
+        const groupId = group.config.id;
+        if (
+          sim.player.phase !== 'assembly' &&
+          sim.player.phase !== 'finished' &&
+          group.launched &&
+          group.phase !== 'finished'
+        ) {
+          let tailRider: (typeof sim.riders)[number] | null = null;
+          for (const rider of sim.riders) {
+            if (rider.groupId === groupId && !rider.isPlayer && (!tailRider || rider.s < tailRider.s)) {
+              tailRider = rider;
+            }
+          }
+
+          if (tailRider) {
+            const side = echelonTailPassSide(
+              sim.player.prevS - tailRider.prevS,
+              sim.player.s - tailRider.s,
+              tailRider.lateral - sim.player.lateral,
+              group.echelonStrength,
+              group.fastLaneSign,
+            );
+            const lastPassTime = lastTailPassTimes.get(groupId) ?? -Infinity;
+            if (side && sim.simTimeSec - lastPassTime >= 3) {
+              const gapM = sim.player.s - tailRider.s;
+              if (!passingCue || Math.abs(gapM) < Math.abs(passingCue.gapM)) {
+                passingCue = { side, gapM };
+              }
+              lastTailPassTimes.set(groupId, sim.simTimeSec);
+            }
+          }
+        }
+      }
+      if (passingCue) hud.showLastRiderCue(passingCue.side, sim.simTimeSec);
       accumulator -= FIXED_DT;
     }
 
