@@ -84,6 +84,22 @@ function decodeFit(bytes: Uint8Array): DecodedMessage[] {
 }
 
 describe('ActivityRecorder & FIT Virtual Ride export', () => {
+  it('exports heart rate at 1 Hz and excludes gaps and out-of-range readings from summaries', () => {
+    const sim = createPelotonSim(makeShortRoute(), { collectionS: 100, startS: 1500, finishS: 4500 },
+      { startGroupId: 1, startTimeSec: -5 });
+    const rec = new ActivityRecorder();
+    sim.player.phase = 'chaingang';
+    for (const bpm of [undefined, 140, undefined, 160, 258]) {
+      sim.playerRideSec += 1;
+      rec.record(sim, 1_700_000_000_000 + sim.playerRideSec * 1000, bpm);
+    }
+    const messages = decodeFit(rec.toFitBytes());
+    expect(messages.filter(m => m.globalNum === 20).map(m => m.fields[3]))
+      .toEqual([255, 140, 255, 160, 255]);
+    expect(messages.find(m => m.globalNum === 19)?.fields).toMatchObject({ 15: 150, 16: 160 });
+    expect(messages.find(m => m.globalNum === 18)?.fields).toMatchObject({ 16: 150, 17: 160 });
+  });
+
   it('skips assembly and warmup, records from Main Start, and resets on warp back to Main Start', () => {
     const route = makeShortRoute();
     const wp = { collectionS: 100, startS: 1500, finishS: 4500 };
@@ -181,6 +197,9 @@ describe('ActivityRecorder & FIT Virtual Ride export', () => {
     // record (mesg 20): GPS, altitude, cadence, distance, speed, power
     const records = byGlobal(20);
     expect(records).toHaveLength(2);
+    expect(records[0].fields[3]).toBeUndefined();
+    expect(byGlobal(19)[0].fields[15]).toBeUndefined();
+    expect(byGlobal(18)[0].fields[16]).toBeUndefined();
     const degPerSemicircle = 180 / 2147483648;
     expect((records[1].fields[0] as number) * degPerSemicircle).toBeCloseTo(51.455, 5);
     expect((records[1].fields[1] as number) * degPerSemicircle).toBeCloseTo(5.445, 5);
