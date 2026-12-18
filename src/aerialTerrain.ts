@@ -264,7 +264,12 @@ export class AerialTerrainLayer {
             vec3 floorTint = mix(vec3(0.078, 0.069, 0.029), vec3(0.076, 0.123, 0.036), clamp(0.5 + patches * 3.0, 0.0, 1.0));
             diffuseColor.rgb = mix(diffuseColor.rgb, floorTint, 0.78 * vLand * detailFade);
             #ifdef BRP_FIELDS
-              if (parcel.a > 0.1) {
+              if (parcel.a > 0.1 && parcel.b > 0.88) {
+                // An erf includes gardens: retain green aerial pixels, texture the hardstanding.
+                float lawn = smoothstep(0.002, 0.035, diffuseColor.g - max(diffuseColor.r, diffuseColor.b));
+                vec3 gravel = vec3(0.238, 0.212, 0.174) * (1.0 + patches * 0.48 + grain * 0.65);
+                diffuseColor.rgb = mix(diffuseColor.rgb, gravel, (1.0 - lawn) * 0.72 * parcel.a * detailFade);
+              } else if (parcel.a > 0.1) {
                 float kind = parcel.b * 5.1;
                 vec3 crop = kind < 0.5 ? vec3(0.17, 0.27, 0.060)
                           : kind < 1.5 ? vec3(0.082, 0.165, 0.032)
