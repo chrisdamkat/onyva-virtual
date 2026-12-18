@@ -13,7 +13,7 @@ import { ROAD_PROFILE } from './roadProfile.ts';
 import { ROAD_NETWORK } from './roads.ts';
 import { SAMPLE_STEP_M, buildRoute, computeWaypoints, parseGpx, prependCollectionSquare, sampleRoute, type RouteSample } from './route.ts';
 import { ROUTE_STRUCTURES, applyStructures } from './structures.ts';
-import { SmartTrainer, ZwiftClick } from './trainer.ts';
+import { HeartRateMonitor, SmartTrainer, ZwiftClick } from './trainer.ts';
 import { ChaingangScene } from './scene.ts';
 import { ChaingangHud } from './hud.ts';
 
@@ -71,10 +71,15 @@ function boot(): void {
       };
     }
   });
+  const heartRate = new HeartRateMonitor((status, bpm, error) => {
+    hud.setHeartRate(status, bpm);
+    if (error) sim.notice = { text: `Heart rate: ${error}`, timeSec: sim.simTimeSec };
+  });
   const recorder = new ActivityRecorder();
   let touchSurgeActive = false;
   const hud = new ChaingangHud(app, sim, {
     onToggleClick: () => void click.toggle(),
+    onToggleHeartRate: () => void heartRate.toggle(),
     onShift: shift,
     onCycleCamera: () => scene.cycleCamera(),
     onSurgeChange: (active) => {

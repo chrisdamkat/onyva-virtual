@@ -324,6 +324,73 @@ export class ZwiftClick {
   };
 }
 
+const HEART_RATE_SERVICE = 0x180d;
+const HEART_RATE_MEASUREMENT = 0x2a37;
+
+export class HeartRateMonitor {
+  private device: BleDevice | null = null;
+  private measurement: BleCharacteristic | null = null;
+  private connecting = false;
+  private readonly report: (status: TrainerStatus, bpm?: number, error?: string) => void;
+
+  constructor(report: HeartRateMonitor['report']) {
+    this.report = report;
+  }
+
+  public async toggle(): Promise<void> {
+    if (this.connecting) return;
+    if (this.device) return this.disconnect();
+    const bt = getBluetooth();
+    if (!bt) return this.report('unsupported', undefined, 'Web Bluetooth unavailable');
+    this.connecting = true;
+    this.report('connecting');
+    try {
+      const device = await bt.requestDevice({
+        filters: [{ services: [HEART_RATE_SERVICE] }, { namePrefix: 'Polar H9' }],
+        optionalServices: [HEART_RATE_SERVICE],
+      });
+      this.device = device;
+      if (!device.gatt) throw new Error('Heart rate sensor GATT unavailable');
+      const server = await device.gatt.connect();
+      const service = await server.getPrimaryService(HEART_RATE_SERVICE);
+      this.measurement = await service.getCharacteristic(HEART_RATE_MEASUREMENT);
+      await this.measurement.startNotifications();
+      if (!server.connected) throw new Error('Sensor disconnected during pairing');
+      device.addEventListener('gattserverdisconnected', this.onDisconnect);
+      this.measurement.addEventListener('characteristicvaluechanged', this.onMeasurement);
+      this.report('connected');
+    } catch (error) {
+      const cancelled = !this.device && error instanceof DOMException && error.name === 'NotFoundError';
+      this.disconnect(cancelled ? undefined : error instanceof Error ? error.message : String(error));
+    } finally {
+      this.connecting = false;
+    }
+  }
+
+  private readonly onMeasurement = (): void => {
+    const data = this.measurement?.value;
+    if (!data || data.byteLength < 2) return;
+    const flags = data.getUint8(0);
+    const wide = (flags & 1) !== 0;
+    if (wide && data.byteLength < 3) return;
+    // Bit 2 indicates contact detection support; bit 1 indicates skin contact.
+    const noContact = (flags & 6) === 4;
+    const bpm = wide ? data.getUint16(1, true) : data.getUint8(1);
+    this.report('connected', noContact || bpm === 0 ? undefined : bpm);
+  };
+
+  private readonly onDisconnect = () => this.disconnect('Sensor disconnected');
+
+  private disconnect(error?: string): void {
+    this.device?.removeEventListener('gattserverdisconnected', this.onDisconnect);
+    this.measurement?.removeEventListener('characteristicvaluechanged', this.onMeasurement);
+    if (this.device?.gatt?.connected) this.device.gatt.disconnect();
+    this.device = null;
+    this.measurement = null;
+    this.report('disconnected', undefined, error);
+  }
+}
+
 export const NEUTRAL_GEAR = 9;
 
 export class SmartTrainer {
