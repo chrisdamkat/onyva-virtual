@@ -1332,18 +1332,20 @@ function makeTube(a: [number, number, number], b: [number, number, number], radi
   return geo;
 }
 
-/** Build a sleek merged racing road-bike frame + fork + drop handlebars + saddle (forward = -Z). */
+const SEAT_SLOPE = 0.34;
+const SHORTS_RADIUS = 0.10;
+
+/** Build a merged racing road-bike frame + fork + drop handlebars (forward = -Z). */
 function buildRoadBikeFrameGeometry(aero: boolean): THREE.BufferGeometry {
   const bb: [number, number, number] = [0, 0.30, 0.04];
-  const seatCluster: [number, number, number] = [0, 0.80, 0.21];
-  const seatTop: [number, number, number] = [0, 0.91, 0.24];
+  const seatCluster: [number, number, number] = [0, 0.75, bb[2] + 0.45 * SEAT_SLOPE];
   const headTop: [number, number, number] = [0, 0.82, -0.35];
   const headBot: [number, number, number] = [0, 0.68, -0.39];
   const frontHub: [number, number, number] = [0, 0.34, -0.52];
   const rearHub: [number, number, number] = [0, 0.34, 0.48];
   const stemFront: [number, number, number] = [0, 0.88, -0.46];
   const stayY = aero ? 0.68 : seatCluster[1];
-  const stayZ = bb[2] + (stayY - bb[1]) * (seatCluster[2] - bb[2]) / (seatCluster[1] - bb[1]);
+  const stayZ = bb[2] + (stayY - bb[1]) * SEAT_SLOPE;
 
   const parts: THREE.BufferGeometry[] = [
     // Main diamond triangle
@@ -1359,8 +1361,6 @@ function buildRoadBikeFrameGeometry(aero: boolean): THREE.BufferGeometry {
     // Front fork blades
     makeTube([-0.02, headBot[1], headBot[2]], [-0.045, frontHub[1], frontHub[2]], 0.011, aero ? 0.027 : 0.015),
     makeTube([0.02, headBot[1], headBot[2]], [0.045, frontHub[1], frontHub[2]], 0.011, aero ? 0.027 : 0.015),
-    // Seatpost & stem
-    makeTube(seatCluster, seatTop, 0.014, aero ? 0.026 : 0.014),
     makeTube(headTop, stemFront, 0.016),
     // Drop handlebars (crossbar + left/right forward hoods + drops)
     makeTube([-0.20, 0.88, -0.46], [0.20, 0.88, -0.46], 0.014),
@@ -1376,11 +1376,6 @@ function buildRoadBikeFrameGeometry(aero: boolean): THREE.BufferGeometry {
   const leverR = new THREE.BoxGeometry(0.022, 0.09, 0.025);
   leverR.translate(0.20, 0.84, -0.575);
   parts.push(leverL, leverR);
-
-  // Saddle
-  const saddle = new THREE.BoxGeometry(0.13, 0.04, 0.25);
-  saddle.translate(0, 0.93, 0.23);
-  parts.push(saddle);
 
   // Dual bidons (water bottles) inside the main triangle
   const downBottle = new THREE.CylinderGeometry(0.036, 0.036, 0.21, 8);
@@ -1401,6 +1396,23 @@ function buildRoadBikeFrameGeometry(aero: boolean): THREE.BufferGeometry {
   parts.push(fHub, rHub);
 
   return mergeGeometriesSimple(parts);
+}
+
+function buildSaddleGeometry(): THREE.BufferGeometry {
+  // Local origin is the seating surface. The post slides inside the sloping seat tube.
+  const shell = new THREE.SphereGeometry(1, 20, 8);
+  const position = shell.attributes.position;
+  for (let i = 0; i < position.count; i++) {
+    const z = position.getZ(i);
+    const width = 0.022 + 0.054 * THREE.MathUtils.smoothstep(z, -0.35, 0.35);
+    position.setXYZ(i, position.getX(i) * width, (position.getY(i) - 1) * 0.013, z * 0.125 - 0.025);
+  }
+  shell.computeVertexNormals();
+  return mergeGeometriesSimple([
+    shell,
+    makeTube([0, -0.18, -0.18 * SEAT_SLOPE], [0, -0.02, -0.02 * SEAT_SLOPE], 0.013),
+    makeTube([0, -0.026, -0.065], [0, -0.026, 0.045], 0.006),
+  ]);
 }
 
 const CRANK_LENGTH = 0.17;
@@ -1671,6 +1683,7 @@ export class ChaingangScene {
   private readonly spokeInst: THREE.InstancedMesh;
   private readonly tailLightInst: THREE.InstancedMesh;
   private readonly shortsInst: THREE.InstancedMesh;
+  private readonly saddleInst: THREE.InstancedMesh;
   private readonly torsoByKit = new Map<JerseyPattern, THREE.InstancedMesh>();
   private readonly torsoCounts = new Map<JerseyPattern, number>();
   private readonly sleeveInst: THREE.InstancedMesh;
@@ -1885,14 +1898,28 @@ export class ChaingangScene {
     this.tailLightInst = new THREE.InstancedMesh(tailLightGeo, tailLightMat, riderCount);
 
     // Bib shorts (pelvis/hips seated on saddle)
-    const shortsGeo = new THREE.CapsuleGeometry(0.145, 0.16, 4, 8);
+    const saddleMat = new THREE.MeshStandardMaterial({ color: 0x181a20, roughness: 0.58 });
+    this.saddleInst = new THREE.InstancedMesh(buildSaddleGeometry(), saddleMat, riderCount);
+    const shortsGeo = new THREE.CapsuleGeometry(SHORTS_RADIUS, 0.14, 6, 16);
     shortsGeo.rotateZ(Math.PI / 2);
+    shortsGeo.scale(1, 1, 1.32);
     const shortsMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.82, metalness: 0.02 });
     this.shortsInst = new THREE.InstancedMesh(shortsGeo, shortsMat, riderCount);
 
     // Aero-tucked jersey torso: one instanced mesh per pro-team kit with its own procedural 256x256 jersey texture
     const torsoGeo = new THREE.CapsuleGeometry(0.175, 0.44, 5, 12);
     torsoGeo.scale(1.12, 1.0, 0.82); // athletic shoulders, flatter back
+    // Fit the jersey along the waist-to-shoulder axis (0 to 1), with shallow rounded ends.
+    const torsoPos = torsoGeo.attributes.position;
+    for (let i = 0; i < torsoPos.count; i++) {
+      const y = torsoPos.getY(i);
+      const taper = 1 + 0.85 * Math.min(0, y);
+      const along = y < 0
+        ? 0.14 + (y + 0.22) * (0.14 / 0.175)
+        : 0.95 + (y - 0.22) * (0.08 / 0.175);
+      torsoPos.setXYZ(i, torsoPos.getX(i) * taper, along, torsoPos.getZ(i) * taper);
+    }
+    torsoGeo.computeVertexNormals();
     for (const kitDef of ALL_PRO_KITS) {
       const mat = new THREE.MeshStandardMaterial({
         map: createProJerseyTexture(kitDef),
@@ -1972,6 +1999,7 @@ export class ChaingangScene {
       this.crankInst,
       this.spokeInst,
       this.tailLightInst,
+      this.saddleInst,
       this.shortsInst,
       this.sleeveInst,
       this.armInst,
@@ -2089,6 +2117,7 @@ export class ChaingangScene {
         this.spokeInst.setMatrixAt(i * 2, this.zeroMatrix);
         this.spokeInst.setMatrixAt(i * 2 + 1, this.zeroMatrix);
         this.tailLightInst.setMatrixAt(i, this.zeroMatrix);
+        this.saddleInst.setMatrixAt(i, this.zeroMatrix);
         this.shortsInst.setMatrixAt(i, this.zeroMatrix);
         this.sleeveInst.setMatrixAt(i * 2, this.zeroMatrix);
         this.sleeveInst.setMatrixAt(i * 2 + 1, this.zeroMatrix);
@@ -2193,17 +2222,23 @@ export class ChaingangScene {
       this.composedMatrix.multiplyMatrices(this.riderMatrix, this.dummy.matrix);
       this.spokeInst.setMatrixAt(i * 2 + 1, this.composedMatrix);
 
-      // Glowing red evening LED tail-light on seatpost under the saddle
-      this.localMatrix.makeTranslation(0, 0.84 * frameScaleY, 0.24 * wheelZ);
+      const hipY = 0.30 + 0.64 * hScale;
+      const shortsY = hipY + 0.02;
+      const saddleY = shortsY - SHORTS_RADIUS;
+      const saddleZ = (0.04 + (saddleY / frameScaleY - 0.30) * SEAT_SLOPE) * wheelZ;
+      this.localMatrix.makeTranslation(0, saddleY, saddleZ);
+      this.composedMatrix.multiplyMatrices(this.riderMatrix, this.localMatrix);
+      this.saddleInst.setMatrixAt(i, this.composedMatrix);
+
+      this.localMatrix.makeTranslation(0, saddleY - 0.055, saddleZ - 0.055 * SEAT_SLOPE + 0.022);
       this.composedMatrix.multiplyMatrices(this.riderMatrix, this.localMatrix);
       this.tailLightInst.setMatrixAt(i, this.composedMatrix);
 
       const rock = r.speed > 0.5 ? Math.sin(crankAngle) * 0.015 : 0;
 
       // Key anatomical anchors scaled to rider height, breadth, and aero tuck
-      const hipY = 0.30 + 0.64 * hScale;
       const hipZ = 0.20 * (0.94 + 0.06 * hScale);
-      const shoulderY = hipY + (0.37 * hScale - tuckDrop);
+      const shoulderY = hipY + 0.37 * hScale - tuckDrop + rock;
       const shoulderZ = hipZ - 0.40 * hScale;
       const shoulderX = 0.17 * wScale;
       const hoodY = 0.87 * frameScaleY;
@@ -2211,20 +2246,20 @@ export class ChaingangScene {
       const hoodX = 0.20;
 
       // Pelvis / bib shorts on saddle
-      this.dummy.position.set(0, hipY + 0.02, hipZ + 0.01);
+      const shortsZ = saddleZ - 0.025;
+      this.dummy.position.set(0, shortsY, shortsZ);
       this.dummy.rotation.set(0, 0, 0);
-      this.dummy.scale.set(wScale, 0.92 + 0.08 * hScale, 0.92 + 0.08 * wScale);
+      this.dummy.scale.set(wScale, 1, 0.92 + 0.08 * wScale);
       this.dummy.updateMatrix();
       this.composedMatrix.multiplyMatrices(this.riderMatrix, this.dummy.matrix);
       this.shortsInst.setMatrixAt(i, this.composedMatrix);
 
       // Aero-tucked jersey torso rendered into its team's textured InstancedMesh
-      const torsoPitch = -0.92 - (r.tuckFactor - 0.5) * 0.26;
-      const torsoMidY = (hipY + shoulderY) * 0.5 + 0.05 + rock;
-      const torsoMidZ = (hipZ + shoulderZ) * 0.5 - 0.01;
-      this.dummy.position.set(0, torsoMidY, torsoMidZ);
-      this.dummy.rotation.set(torsoPitch, 0, 0);
-      this.dummy.scale.set(wScale, hScale, 0.90 + 0.10 * wScale);
+      const torsoY = shoulderY - shortsY;
+      const torsoZ = shoulderZ - shortsZ;
+      this.dummy.position.set(0, shortsY, shortsZ);
+      this.dummy.rotation.set(Math.atan2(torsoZ, torsoY), 0, 0);
+      this.dummy.scale.set(wScale, Math.hypot(torsoY, torsoZ), 0.90 + 0.10 * wScale);
       this.dummy.updateMatrix();
       this.composedMatrix.multiplyMatrices(this.riderMatrix, this.dummy.matrix);
       const kitInst = this.torsoByKit.get(r.kit.id);
@@ -2239,7 +2274,7 @@ export class ChaingangScene {
       for (let side = 0; side < 2; side++) {
         const sgn = side === 0 ? -1 : 1;
         const sx = sgn * shoulderX;
-        const sy = shoulderY + rock;
+        const sy = shoulderY;
         const sz = shoulderZ;
         const hx = sgn * hoodX;
         const ex = sx + (hx - sx) * 0.46;
@@ -2252,7 +2287,7 @@ export class ChaingangScene {
 
       // Neck, head, sunglasses & sleek aero helmet
       const headScale = 0.94 + 0.06 * hScale;
-      const headY = shoulderY + 0.12 * hScale + rock;
+      const headY = shoulderY + 0.12 * hScale;
       const headZ = shoulderZ - 0.10 * hScale;
       this.dummy.position.set(0, (shoulderY + headY) * 0.5 + 0.01, (shoulderZ + headZ) * 0.5);
       this.dummy.rotation.set(-0.68, 0, 0);
@@ -2355,6 +2390,7 @@ export class ChaingangScene {
       this.crankInst,
       this.spokeInst,
       this.tailLightInst,
+      this.saddleInst,
       this.shortsInst,
       this.sleeveInst,
       this.armInst,
