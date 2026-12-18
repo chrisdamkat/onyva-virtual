@@ -4,6 +4,7 @@ import routeBuildings from './data/onyva27-buildings.json';
 import { biomeAt, ROUTE_ENV } from './environment.ts';
 import { createDutchBuildingMaterials, createFarmShedTexture, getFoliageResources } from './environmentPolish.ts';
 import { RoadKind } from './roads.ts';
+import { nearbyCrownHeight } from './roadside.ts';
 import type { RoadMaterialPalette } from './roadSurface.ts';
 import type { Route } from './route.ts';
 import type { RouteHeightField } from './terrain.ts';
@@ -195,9 +196,11 @@ export function buildWarmupBgtScenery(
     group.add(mesh);
   }
 
-  // 2. Exact BGT verkeerseiland (traffic islands) with raised curbs and park grass cap
+  // 2. BGT verkeerseiland with raised curbs and paved signal refuges.
   const islandCapPos: number[] = [];
   const islandCapIdx: number[] = [];
+  const refugeIdx: number[] = [];
+  const islandUv: number[] = [];
   const islandWallPos: number[] = [];
   const islandWallIdx: number[] = [];
   const islandH = 0.14;
@@ -209,12 +212,15 @@ export function buildWarmupBgtScenery(
     if (tris.length === 0) continue;
 
     const base = islandCapPos.length / 3;
+    const station = heightField.nearestIndex(contour[0].x, contour[0].y) * route.step;
+    const cap = station >= 2315 && station <= 2351 ? refugeIdx : islandCapIdx;
     const ys = contour.map((pt) => surfaceHeight(pt.x, pt.y, 0, 0));
     for (let i = 0; i < contour.length; i++) {
       islandCapPos.push(contour[i].x, ys[i] + islandH, contour[i].y);
+      islandUv.push(contour[i].x / 3.2, contour[i].y / 3.2);
     }
     for (const [a, b, c] of tris) {
-      islandCapIdx.push(base + a, base + c, base + b);
+      cap.push(base + a, base + c, base + b);
     }
 
     // Curb rim around island perimeter
@@ -231,14 +237,17 @@ export function buildWarmupBgtScenery(
     }
   }
 
-  if (islandCapIdx.length > 0) {
+  if (islandCapIdx.length || refugeIdx.length) {
     const capGeo = new THREE.BufferGeometry();
     capGeo.setAttribute('position', new THREE.Float32BufferAttribute(islandCapPos, 3));
-    capGeo.setIndex(islandCapIdx);
+    capGeo.setAttribute('uv', new THREE.Float32BufferAttribute(islandUv, 2));
+    capGeo.setIndex([...islandCapIdx, ...refugeIdx]);
+    capGeo.addGroup(0, islandCapIdx.length, 0);
+    capGeo.addGroup(islandCapIdx.length, refugeIdx.length, 1);
     capGeo.computeVertexNormals();
     const capMesh = new THREE.Mesh(
       capGeo,
-      new THREE.MeshLambertMaterial({ color: 0x5c8244, side: THREE.DoubleSide }),
+      [new THREE.MeshLambertMaterial({ color: 0x5c8244, side: THREE.DoubleSide }), pavers],
     );
     capMesh.receiveShadow = true;
 
@@ -330,7 +339,7 @@ function addBuildings(
   const shedUv: number[] = [];
   const shedIdx: number[] = [];
   // Warm Brabant brick & stucco tints (multiplied onto the neutral brick+window facade texture)
-  const brickPalette = [0xb06852, 0xc27c60, 0x9c5a4a, 0xc99678, 0xd4c2aa, 0xa89888];
+  const brickPalette = [0x966851, 0xb48972, 0x82594b, 0xae8065, 0xd4c2aa, 0xa89888];
   const roofPalette = [0x4c566a, 0x5c6878, 0xa8523a, 0x8a4636, 0x434f60];
   const tmpCol = new THREE.Color();
 
@@ -356,44 +365,73 @@ function addBuildings(
     const hall = bldg.h >= 9;
     // The two-storey house beyond the driveways at 7 Lopensestraat.
     const lopenseHouse = Math.hypot(cx + 7497, cz + 8683) < 3;
-    const eaves = rural && !lopenseHouse ? (hall ? 4.6 : Math.min(3.7, bldg.h)) : bldg.h;
+    const heersdijk = Math.hypot(cx + 7446, cz + 5488) < 2 && contour.length === 14;
+    const pallande = Math.hypot(cx + 7179, cz + 7052) < 2;
+    const mousten = Math.hypot(cx + 11196, cz + 6541) < 2;
+    const farm = heersdijk || pallande || mousten;
+    const eaves = farm ? 3.25 : rural && !lopenseHouse ? (hall ? 4.6 : Math.min(3.7, bldg.h)) : bldg.h;
     const eaveY = groundY + eaves;
-    const plaster = Math.abs(station - 24755) < 15 && bldg.h === 7.4;
-    const wallColorHex = plaster ? 0xfff8ee : lopenseHouse ? 0xbba58d : brickPalette[Math.floor(rand() * brickPalette.length)];
+    const plaster = heersdijk || (Math.abs(station - 24755) < 15 && bldg.h === 7.4);
+    const wallColorHex = plaster ? 0xfff8ee : lopenseHouse ? 0xbba58d :
+      pallande || mousten ? 0x765849 : brickPalette[Math.floor(rand() * brickPalette.length)];
     tmpCol.setHex(wallColorHex);
 
-    // Extrude footprint perimeter walls with metric facade UVs (3.2 m wide x 3.0 m floor height)
-    for (let i = 0; i < contour.length; i++) {
-      const j = (i + 1) % contour.length;
-      const edgeLen = Math.hypot(contour[j].x - contour[i].x, contour[j].y - contour[i].y);
-      const uLen = Math.max(1, Math.round(edgeLen / (hall ? 26 : 5.4)));
-      const vLen = hall ? 1 : Math.round(eaves / 3.0);
-      const positions = hall ? shedPos : wallPos;
-      const wb = positions.length / 3;
-      positions.push(
-        contour[i].x, groundY, contour[i].y,
-        contour[j].x, groundY, contour[j].y,
-        contour[j].x, eaveY, contour[j].y,
-        contour[i].x, eaveY, contour[i].y,
-      );
-      // Small returns are brickwork or plain siding, not compressed pairs of windows or doors.
-      const u = edgeLen < (hall ? 8 : 2.8) ? (hall ? 0.06 : 0.09) : uLen;
-      (hall ? shedUv : wallUv).push(0, 0, u, 0, u, vLen, 0, vLen);
-      (hall ? shedIdx : wallIdx).push(wb, wb + 1, wb + 2, wb, wb + 2, wb + 3);
-      if (hall) continue;
-      for (let k = 0; k < 4; k++) {
-        const shade = k < 2 ? 0.86 : 1.0;
-        wallCol.push(tmpCol.r * shade, tmpCol.g * shade, tmpCol.b * shade);
+    // Pick one full-width bay on the frontage nearest the route, never an upper floor.
+    let frontage = -1;
+    let closest = Infinity;
+    if (!hall && ni >= 0 && bldg.h > 3.2) {
+      for (let i = 0; i < contour.length; i++) {
+        const p = contour[i], q = contour[(i + 1) % contour.length];
+        if (p.distanceTo(q) < 4) continue;
+        const d = Math.hypot((p.x + q.x) / 2 - route.x[ni], (p.y + q.y) / 2 - route.z[ni]);
+        if (d < closest) {
+          closest = d;
+          frontage = i;
+        }
       }
     }
 
-    const roofColorHex = hall || plaster ? 0x505963 : lopenseHouse ? 0x994f39 : roofPalette[Math.floor(rand() * roofPalette.length)];
+    for (let i = 0; i < contour.length; i++) {
+      const p = contour[i], q = contour[(i + 1) % contour.length];
+      const edgeLen = p.distanceTo(q);
+      const uLen = Math.max(1, Math.round(edgeLen / (hall ? 26 : 5.4)));
+      const vLen = hall ? 1 : Math.round(eaves / 3.0);
+      const u = edgeLen < (hall ? 8 : 2.8) ? (hall ? 0.06 : 0.09) : uLen;
+      for (let floor = 0; floor < vLen; floor++) {
+        const bottom = groundY + floor * eaves / vLen;
+        const top = groundY + (floor + 1) * eaves / vLen;
+        const door = floor === 0 && i === frontage;
+        const split = door && u > 1 ? p.clone().lerp(q, 1 / u) : q;
+        for (let bay = 0; bay < (split === q ? 1 : 2); bay++) {
+          const a = bay ? split : p, b = bay ? q : split;
+          const positions = hall ? shedPos : wallPos;
+          const wb = positions.length / 3;
+          positions.push(a.x, bottom, a.y, b.x, bottom, b.y, b.x, top, b.y, a.x, top, a.y);
+          const v = door && !bay ? 0.5 : 0;
+          const endV = hall ? 1 : v + 0.5;
+          const repeat = bay ? u - 1 : door ? 1 : u;
+          (hall ? shedUv : wallUv).push(0, v, repeat, v, repeat, endV, 0, endV);
+          (hall ? shedIdx : wallIdx).push(wb, wb + 1, wb + 2, wb, wb + 2, wb + 3);
+          if (hall) continue;
+          for (let k = 0; k < 4; k++) {
+            const shade = k < 2 && floor === 0 ? 0.74 : k >= 2 && floor === vLen - 1 ? 0.78 : 1;
+            wallCol.push(tmpCol.r * shade, tmpCol.g * shade, tmpCol.b * shade);
+          }
+        }
+      }
+    }
+
+    const roofColorHex = farm ? 0x49443e : hall || plaster ? 0x505963 : lopenseHouse ? 0x994f39 : roofPalette[Math.floor(rand() * roofPalette.length)];
     tmpCol.setHex(roofColorHex);
     const winding = Math.sign(THREE.ShapeUtils.area(contour));
-    const gable = rural || contour.length === 4 ? gableSlopes(contour, hall) : null;
-    if (gable) {
+    // Heersdijk's two rear wings cross the main ridge; split along surveyed recesses.
+    const outlines = heersdijk
+      ? [contour.slice(0, 6), contour.slice(6, 10), [contour[0], contour[5], contour[6], ...contour.slice(9)]]
+      : [contour];
+    const gables = rural || farm || contour.length === 4 ? outlines.map(outline => gableSlopes(outline, hall)) : [];
+    if (gables.length && gables.every(gable => gable !== null)) {
       const brick = new THREE.Color(wallColorHex);
-      for (const slope of gable.slopes) {
+      for (const gable of gables) for (const slope of gable.slopes) {
         const base = roofPos.length / 3;
         for (const pt of slope) {
           roofPos.push(pt.x, eaveY + gable.height(pt), pt.y);
@@ -414,7 +452,8 @@ function addBuildings(
           pos.push(p.x, eaveY, p.y, q.x, eaveY, q.y, q.x, eaveY + hq, q.y, p.x, eaveY + hp, p.y);
           // Sample only unbroken brick below the sills or corrugation above the shed doors.
           const v = hall ? 0.74 : 0.02;
-          (hall ? shedUv : wallUv).push(0, v, 1, v, 1, v + hq * 0.06, 0, v + hp * 0.06);
+          const scale = hall ? 0.06 : 0.03;
+          (hall ? shedUv : wallUv).push(0, v, 1, v, 1, v + hq * scale, 0, v + hp * scale);
           if (hq > 0.001) idx.push(w, w + 1, w + 2);
           if (hp > 0.001) idx.push(w, w + 2, w + 3);
           if (!hall) for (let k = 0; k < 4; k++) wallCol.push(brick.r, brick.g, brick.b);
@@ -529,12 +568,16 @@ function addTreeCell(
       const [x, z, scale] = deciduous[i];
       const y = heightField.heightAt(x, z, fallbackEle);
       const yaw = rand() * Math.PI * 2;
-      const s = scale * (0.95 + rand() * 0.25);
+      const natural = scale * (0.95 + rand() * 0.25);
+      const height = nearbyCrownHeight(x, z);
+      const s = height === undefined ? natural : THREE.MathUtils.clamp(height / 10, 0.7, 2.1);
 
       dummy.position.set(x, y, z);
       dummy.rotation.set(0, yaw, 0);
       const park = heightField.nearestIndex(x, z) * route.step < 1211;
-      dummy.scale.set(s, s * (0.92 + rand() * 0.2) * (park ? 1.28 : 1), s);
+      const variation = 0.92 + rand() * 0.2;
+      const vertical = height === undefined ? s * variation * (park ? 1.28 : 1) : s * 1.1;
+      dummy.scale.set(s, vertical, s);
       dummy.updateMatrix();
       trunks.setMatrixAt(i, dummy.matrix);
       if (park) {

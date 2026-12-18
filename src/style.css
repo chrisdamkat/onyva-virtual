@@ -213,6 +213,37 @@ button:disabled {
   opacity: 1;
 }
 
+.last-rider-cue {
+  position: fixed;
+  top: 50%;
+  z-index: 20;
+  padding: 8px 12px;
+  border: 1px solid rgba(226, 232, 240, 0.75);
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.9);
+  color: #f8fafc;
+  font-size: 0.9rem;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(-50%) scale(0.94);
+  transition: opacity 0.2s ease, transform 0.2s ease;
+}
+
+.last-rider-cue.left {
+  left: max(10px, env(safe-area-inset-left));
+}
+
+.last-rider-cue.right {
+  right: max(10px, env(safe-area-inset-right));
+}
+
+.last-rider-cue.visible {
+  opacity: 1;
+  transform: translateY(-50%) scale(1);
+}
+
 /* Settings Panel (top-right) */
 .settings-panel {
   width: 228px;

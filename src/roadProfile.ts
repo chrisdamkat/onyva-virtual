@@ -116,6 +116,7 @@ export type RoadMaterialKey =
   | 'park_path'
   | 'underpass'
   | 'fietspad_grey'
+  | 'red_table'
   | 'asphalt_rural60'
   | 'asphalt_lane'
   | 'asphalt_sandy'
@@ -127,10 +128,25 @@ export type RoadMaterialKey =
   | 'concrete'
   | 'gravel';
 
+// Street View approach bars at Nieuwedijk and Achterste Heistraat, in live route metres.
+export const junctionTables = [
+  { start: 23161, end: 23191, ramp: 4 },
+  { start: 31119, end: 31129, ramp: 3 },
+];
+
+export function junctionLift(s: number): number {
+  for (const { start, end, ramp } of junctionTables) {
+    if (s >= start && s <= end) return 0.08 * Math.min(1, (s - start) / ramp, (end - s) / ramp);
+  }
+  return 0;
+}
+
 /** Route distances include the collection approach. Keep road rendering and camera feedback in sync. */
 export function routeSurfaceAt(seg: RoadSegment, s: number): RoadSurface {
   if (s >= 96 && s <= 117) return 'klinkers';
   if (s > 117 && s < 1211) return 'fietspad';
+  if (s >= 2295 && s < 2370) return 'fietspad';
+  if (s >= 31119 && s < 31129) return 'asphalt';
   if (s >= 4270 && s <= 4480) return 'fietspad';
   if (s >= 9740 && s < 10090) return 'fietspad';
   if (s >= 18390 && s < 19310) return 'fietspad';
@@ -141,6 +157,10 @@ export function routeSurfaceAt(seg: RoadSegment, s: number): RoadSurface {
 export function routeMaterialAt(seg: RoadSegment, s: number): RoadMaterialKey {
   if (s < 100) return 'asphalt_urban';
   if (s < 1211) return 'park_path';
+  if (s >= 2304 && s < 2336.5) return 'asphalt_urban';
+  if (s >= 2295 && s < 2370) return 'park_path';
+  if (s >= 23159 && s < 23193) return 'red_table';
+  if (s >= 31119 && s < 31129) return 'asphalt_urban';
   if (s >= 3260 && s <= 3420) return 'underpass';
   if (s >= 43970 && s < 44270) return 'asphalt_urban';
   if (s >= 36440 && s < 36630) return 'asphalt_sandy';
