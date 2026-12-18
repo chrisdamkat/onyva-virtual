@@ -1504,6 +1504,26 @@ function buildWheelGeometry(aero: boolean): THREE.BufferGeometry {
   return geo.rotateZ(Math.PI / 2);
 }
 
+const HAIR_COLORS = [0x251e1b, 0x66432e, 0x392b23, 0xb18b54, 0x191719, 0x854a32, 0x625b55];
+
+function buildHairGeometry(): THREE.BufferGeometry {
+  const hair = new THREE.PlaneGeometry(1, 1, 20, 8);
+  const { position, normal, uv } = hair.attributes;
+  // Wrap the back of the head (+Z), raising the hairline at the temples.
+  for (let i = 0; i < position.count; i++) {
+    const phi = uv.getX(i) * Math.PI;
+    const rear = Math.sin(phi);
+    const edge = 1.78 + 0.63 * rear ** 2 + 0.025 * Math.sin(17 * phi);
+    const theta = THREE.MathUtils.lerp(edge, 0.82, uv.getY(i));
+    const x = -Math.cos(phi) * Math.sin(theta);
+    const y = Math.cos(theta);
+    const z = rear * Math.sin(theta);
+    normal.setXYZ(i, x, y, z);
+    position.setXYZ(i, x * 0.11, y * 0.11, z * 0.11);
+  }
+  return hair;
+}
+
 function createHelmetTexture(): THREE.CanvasTexture {
   const canvas = document.createElement('canvas');
   canvas.width = 256;
@@ -1690,6 +1710,7 @@ export class ChaingangScene {
   private readonly armInst: THREE.InstancedMesh;
   private readonly neckInst: THREE.InstancedMesh;
   private readonly headInst: THREE.InstancedMesh;
+  private readonly hairInst: THREE.InstancedMesh;
   private readonly helmetInst: THREE.InstancedMesh;
   private readonly visorInst: THREE.InstancedMesh;
   private readonly thighInst: THREE.InstancedMesh;
@@ -1949,6 +1970,8 @@ export class ChaingangScene {
 
     const headGeo = new THREE.SphereGeometry(0.105, 10, 8);
     this.headInst = new THREE.InstancedMesh(headGeo, skinMat, riderCount);
+    const hairMat = new THREE.MeshStandardMaterial({ roughness: 0.92 });
+    this.hairInst = new THREE.InstancedMesh(buildHairGeometry(), hairMat, riderCount);
 
     const visorGeo = new THREE.BoxGeometry(0.165, 0.045, 0.075);
     const visorMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.14, metalness: 0.82 });
@@ -2005,6 +2028,7 @@ export class ChaingangScene {
       this.armInst,
       this.neckInst,
       this.headInst,
+      this.hairInst,
       this.visorInst,
       this.helmetInst,
       this.thighInst,
@@ -2125,6 +2149,7 @@ export class ChaingangScene {
         this.armInst.setMatrixAt(i * 2 + 1, this.zeroMatrix);
         this.neckInst.setMatrixAt(i, this.zeroMatrix);
         this.headInst.setMatrixAt(i, this.zeroMatrix);
+        this.hairInst.setMatrixAt(i, this.zeroMatrix);
         this.visorInst.setMatrixAt(i, this.zeroMatrix);
         this.helmetInst.setMatrixAt(i, this.zeroMatrix);
         this.thighInst.setMatrixAt(i * 2, this.zeroMatrix);
@@ -2302,6 +2327,8 @@ export class ChaingangScene {
       this.dummy.updateMatrix();
       this.composedMatrix.multiplyMatrices(this.riderMatrix, this.dummy.matrix);
       this.headInst.setMatrixAt(i, this.composedMatrix);
+      this.hairInst.setMatrixAt(i, this.composedMatrix);
+      this.hairInst.setColorAt(i, color.setHex(HAIR_COLORS[r.id % HAIR_COLORS.length]));
 
       this.dummy.position.set(0, headY + 0.01 * headScale, headZ - 0.08 * headScale);
       this.dummy.rotation.set(-0.15, 0, 0);
@@ -2396,6 +2423,7 @@ export class ChaingangScene {
       this.armInst,
       this.neckInst,
       this.headInst,
+      this.hairInst,
       this.visorInst,
       this.helmetInst,
       this.thighInst,
