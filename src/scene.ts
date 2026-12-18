@@ -1509,10 +1509,61 @@ function cameraFovForAspect(aspect: number): number {
   return aspect < 1 ? Math.min(78, 62 + (1 - aspect) * 26) : 62;
 }
 
+function createCockpitFisheyeMaterial(environmentMap: THREE.CubeTexture): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      uEnvironment: { value: environmentMap },
+      uCameraRight: { value: new THREE.Vector3() },
+      uCameraUp: { value: new THREE.Vector3() },
+      uCameraForward: { value: new THREE.Vector3() },
+      uTanHalfHorizontal: { value: 0 },
+      uTanHalfVertical: { value: 0 },
+    },
+    vertexShader: `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = vec4(position.xy, 0.0, 1.0);
+      }
+    `,
+    fragmentShader: `
+      uniform samplerCube uEnvironment;
+      uniform vec3 uCameraRight;
+      uniform vec3 uCameraUp;
+      uniform vec3 uCameraForward;
+      uniform float uTanHalfHorizontal;
+      uniform float uTanHalfVertical;
+      varying vec2 vUv;
+
+      void main() {
+        vec2 screen = vUv * 2.0 - 1.0;
+        vec2 tangent = screen * vec2(uTanHalfHorizontal, uTanHalfVertical);
+        // Inverse Panini (d = 1): widen the view smoothly without bending verticals.
+        float forward = 1.0 - 0.25 * tangent.x * tangent.x;
+        vec3 worldRay = normalize(
+          uCameraRight * tangent.x +
+          uCameraUp * tangent.y +
+          uCameraForward * forward
+        );
+        gl_FragColor = textureCube(uEnvironment, worldRay);
+        #include <colorspace_fragment>
+      }
+    `,
+    depthTest: false,
+    depthWrite: false,
+    toneMapped: false,
+  });
+}
+
 export class ChaingangScene {
   private readonly renderer: THREE.WebGLRenderer;
   private readonly scene: THREE.Scene;
   private readonly camera: THREE.PerspectiveCamera;
+  private readonly cockpitCubeTarget: THREE.WebGLCubeRenderTarget;
+  private readonly cockpitCubeCamera: THREE.CubeCamera;
+  private readonly cockpitFisheyeScene: THREE.Scene;
+  private readonly cockpitFisheyeCamera: THREE.OrthographicCamera;
+  private readonly cockpitFisheyeMaterial: THREE.ShaderMaterial;
   private readonly sun: THREE.DirectionalLight;
   private readonly sunOffset = new THREE.Vector3(-62, 46, -42);
   private readonly sunLiveOffset = new THREE.Vector3(-62, 46, -42);
@@ -1615,6 +1666,18 @@ export class ChaingangScene {
       0.2,
       1400,
     );
+    this.cockpitCubeTarget = new THREE.WebGLCubeRenderTarget(isMobile ? 1024 : 2048, {
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+      generateMipmaps: false,
+    });
+    this.cockpitCubeCamera = new THREE.CubeCamera(this.camera.near, this.camera.far, this.cockpitCubeTarget);
+    this.cockpitFisheyeMaterial = createCockpitFisheyeMaterial(this.cockpitCubeTarget.texture);
+    this.cockpitFisheyeScene = new THREE.Scene();
+    const cockpitFisheyeMesh = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), this.cockpitFisheyeMaterial);
+    cockpitFisheyeMesh.frustumCulled = false;
+    this.cockpitFisheyeScene.add(cockpitFisheyeMesh);
+    this.cockpitFisheyeCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
 
     // Balanced golden-hour sky/ground bounce so directional sun casts crisp volumetric contrast
     const hemi = new THREE.HemisphereLight(0xdceeff, 0x534b39, 0.78);
@@ -1862,6 +1925,30 @@ export class ChaingangScene {
     this.camera.fov = cameraFovForAspect(aspect);
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(width, height);
+  }
+
+  private renderCockpitFisheye(): void {
+    this.cockpitCubeCamera.position.copy(this.camera.position);
+    const shadowAutoUpdate = this.renderer.shadowMap.autoUpdate;
+    this.renderer.shadowMap.autoUpdate = false;
+    this.renderer.shadowMap.needsUpdate = true;
+    try {
+      this.cockpitCubeCamera.update(this.renderer, this.scene);
+    } finally {
+      this.renderer.shadowMap.autoUpdate = shadowAutoUpdate;
+    }
+
+    this.camera.getWorldDirection(this.tmpDir);
+    this.cockpitFisheyeMaterial.uniforms.uCameraForward.value.copy(this.tmpDir);
+    this.tmpVecA.setFromMatrixColumn(this.camera.matrixWorld, 0);
+    this.cockpitFisheyeMaterial.uniforms.uCameraRight.value.copy(this.tmpVecA);
+    this.tmpVecA.setFromMatrixColumn(this.camera.matrixWorld, 1);
+    this.cockpitFisheyeMaterial.uniforms.uCameraUp.value.copy(this.tmpVecA);
+
+    const verticalHalfAngleTan = Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2));
+    this.cockpitFisheyeMaterial.uniforms.uTanHalfHorizontal.value = verticalHalfAngleTan * this.camera.aspect;
+    this.cockpitFisheyeMaterial.uniforms.uTanHalfVertical.value = verticalHalfAngleTan;
+    this.renderer.render(this.cockpitFisheyeScene, this.cockpitFisheyeCamera);
   }
 
   /** Helper to place a unit-Y cylinder limb between two rider-local points. */
@@ -2334,6 +2421,10 @@ export class ChaingangScene {
     this.skyDome.update(this.camera.position, this.skyElapsed, this.sunLiveOffset, evening);
     this.horizonTreeline.update(anchorX, this.sample.ground, anchorZ);
 
-    this.renderer.render(this.scene, this.camera);
+    if (this.cameraMode === 'cockpit') {
+      this.renderCockpitFisheye();
+    } else {
+      this.renderer.render(this.scene, this.camera);
+    }
   }
 }
