@@ -12,6 +12,7 @@ export interface ActivityPoint {
   speedMs: number;
   powerW: number;
   cadenceRpm: number;
+  heartRateBpm?: number;
 }
 
 export interface FitExportMeta {
@@ -187,7 +188,7 @@ function encodeSpeedU32(speedMs: number): number {
 
 /**
  * Records 1 Hz player telemetry during a ride and exports a standard Garmin/Strava-compatible
- * FIT (.fit) Virtual Ride activity file with GPS, elevation, distance, speed, cadence, and power.
+ * FIT (.fit) Virtual Ride with GPS, elevation, distance, speed, cadence, power and optional heart rate.
  */
 export class ActivityRecorder {
   private readonly points: ActivityPoint[] = [];
@@ -214,7 +215,7 @@ export class ActivityRecorder {
   }
 
   /** Call once per frame or tick; appends a 1 Hz trackpoint from Main Start ('chaingang') to finish. */
-  public record(sim: PelotonSim, nowEpochMs = Date.now()): void {
+  public record(sim: PelotonSim, nowEpochMs = Date.now(), heartRateBpm?: number): void {
     const p = sim.player;
     if (p.phase === 'assembly' || p.phase === 'warmup') {
       if (this.points.length > 0) this.reset();
@@ -247,6 +248,7 @@ export class ActivityRecorder {
       speedMs: p.speed,
       powerW: Math.max(0, Math.round(p.powerW)),
       cadenceRpm: Math.max(0, Math.min(254, Math.round(p.cadenceRpm))),
+      heartRateBpm,
     });
   }
 
@@ -254,6 +256,11 @@ export class ActivityRecorder {
   public toFitBytes(meta?: FitExportMeta): Uint8Array {
     return buildFitFile(this.points, meta);
   }
+}
+
+// FIT heart rate is uint8; 0xff marks missing or unrepresentable measurements.
+function encodeHeartRate(bpm?: number): number {
+  return bpm !== undefined && Number.isInteger(bpm) && bpm > 0 && bpm < 255 ? bpm : 0xff;
 }
 
 /**
@@ -278,6 +285,9 @@ export function buildFitFile(points: readonly ActivityPoint[], meta?: FitExportM
   let sumCad = 0;
   let maxCad = 0;
   let cadSamples = 0;
+  let sumHr = 0;
+  let maxHr = 0;
+  let hrSamples = 0;
   let energyJ = 0;
 
   for (let i = 0; i < points.length; i++) {
@@ -290,6 +300,12 @@ export function buildFitFile(points: readonly ActivityPoint[], meta?: FitExportM
       cadSamples++;
     }
     if (pt.cadenceRpm > maxCad) maxCad = pt.cadenceRpm;
+    const hr = encodeHeartRate(pt.heartRateBpm);
+    if (hr !== 0xff) {
+      sumHr += hr;
+      maxHr = Math.max(maxHr, hr);
+      hrSamples++;
+    }
     if (i > 0) {
       const dt = Math.max(0, (pt.timeMs - points[i - 1].timeMs) / 1000);
       energyJ += pt.powerW * dt;
@@ -300,6 +316,7 @@ export function buildFitFile(points: readonly ActivityPoint[], meta?: FitExportM
   const maxPowerClamped = Math.min(0xfffe, Math.round(maxPower));
   const avgCadence = cadSamples > 0 ? Math.min(254, Math.round(sumCad / cadSamples)) : 0;
   const maxCadence = Math.min(254, Math.round(maxCad));
+  const avgHr = hrSamples > 0 ? Math.round(sumHr / hrSamples) : undefined;
   const avgSpeed = totalDistM / totalTimeSec;
   // Cycling gross efficiency ~24%: 1 kJ mechanical work ~= 1 kcal metabolic expenditure
   const calories = Math.min(0xfffe, Math.round(energyJ / 1000));
@@ -376,6 +393,7 @@ export function buildFitFile(points: readonly ActivityPoint[], meta?: FitExportM
     { num: 0, size: 4, baseType: BASE_SINT32 }, // position_lat (semicircles)
     { num: 1, size: 4, baseType: BASE_SINT32 }, // position_long (semicircles)
     { num: 2, size: 2, baseType: BASE_UINT16 }, // altitude (scale 5, offset 500)
+    ...(hrSamples ? [{ num: 3, size: 1, baseType: BASE_UINT8 }] : []), // heart_rate
     { num: 4, size: 1, baseType: BASE_UINT8 }, // cadence (rpm)
     { num: 5, size: 4, baseType: BASE_UINT32 }, // distance (scale 100, m)
     { num: 6, size: 2, baseType: BASE_UINT16 }, // speed (scale 1000, m/s)
@@ -391,6 +409,7 @@ export function buildFitFile(points: readonly ActivityPoint[], meta?: FitExportM
     w.i32(toSemicircles(pt.lat));
     w.i32(toSemicircles(pt.lon));
     w.u16(encodeAltitudeU16(pt.eleM));
+    if (hrSamples) w.u8(encodeHeartRate(pt.heartRateBpm));
     w.u8(Math.max(0, Math.min(254, Math.round(pt.cadenceRpm))));
     w.u32(relDistCm);
     w.u16(encodeSpeedU16(pt.speedMs));
@@ -423,6 +442,10 @@ export function buildFitFile(points: readonly ActivityPoint[], meta?: FitExportM
     { num: 11, size: 2, baseType: BASE_UINT16 }, // total_calories
     { num: 13, size: 2, baseType: BASE_UINT16 }, // avg_speed (scale 1000)
     { num: 14, size: 2, baseType: BASE_UINT16 }, // max_speed (scale 1000)
+    ...(hrSamples ? [
+      { num: 15, size: 1, baseType: BASE_UINT8 }, // avg_heart_rate
+      { num: 16, size: 1, baseType: BASE_UINT8 }, // max_heart_rate
+    ] : []),
     { num: 17, size: 1, baseType: BASE_UINT8 }, // avg_cadence
     { num: 18, size: 1, baseType: BASE_UINT8 }, // max_cadence
     { num: 19, size: 2, baseType: BASE_UINT16 }, // avg_power
@@ -447,6 +470,10 @@ export function buildFitFile(points: readonly ActivityPoint[], meta?: FitExportM
   w.u16(calories);
   w.u16(encodeSpeedU16(avgSpeed));
   w.u16(encodeSpeedU16(maxSpeed));
+  if (avgHr !== undefined) {
+    w.u8(avgHr);
+    w.u8(maxHr);
+  }
   w.u8(avgCadence);
   w.u8(maxCadence);
   w.u16(avgPower);
@@ -472,6 +499,10 @@ export function buildFitFile(points: readonly ActivityPoint[], meta?: FitExportM
     { num: 11, size: 2, baseType: BASE_UINT16 }, // total_calories
     { num: 14, size: 2, baseType: BASE_UINT16 }, // avg_speed (scale 1000)
     { num: 15, size: 2, baseType: BASE_UINT16 }, // max_speed (scale 1000)
+    ...(hrSamples ? [
+      { num: 16, size: 1, baseType: BASE_UINT8 }, // avg_heart_rate
+      { num: 17, size: 1, baseType: BASE_UINT8 }, // max_heart_rate
+    ] : []),
     { num: 18, size: 1, baseType: BASE_UINT8 }, // avg_cadence
     { num: 19, size: 1, baseType: BASE_UINT8 }, // max_cadence
     { num: 20, size: 2, baseType: BASE_UINT16 }, // avg_power
@@ -497,6 +528,10 @@ export function buildFitFile(points: readonly ActivityPoint[], meta?: FitExportM
   w.u16(calories);
   w.u16(encodeSpeedU16(avgSpeed));
   w.u16(encodeSpeedU16(maxSpeed));
+  if (avgHr !== undefined) {
+    w.u8(avgHr);
+    w.u8(maxHr);
+  }
   w.u8(avgCadence);
   w.u8(maxCadence);
   w.u16(avgPower);

@@ -71,7 +71,11 @@ function boot(): void {
       };
     }
   });
+  let heartRateBpm: number | undefined;
+  let heartRateAtMs = -Infinity;
   const heartRate = new HeartRateMonitor((status, bpm, error) => {
+    heartRateBpm = bpm;
+    heartRateAtMs = performance.now();
     hud.setHeartRate(status, bpm);
     if (error) sim.notice = { text: `Heart rate: ${error}`, timeSec: sim.simTimeSec };
   });
@@ -311,8 +315,8 @@ function boot(): void {
       }
     }
 
-    // Record 1 Hz GPS + power + cadence activity telemetry
-    recorder.record(sim);
+    // Don't repeat a stale reading if BLE notifications stop without a disconnect.
+    recorder.record(sim, Date.now(), now - heartRateAtMs < 5000 ? heartRateBpm : undefined);
 
     const renderAlpha = Math.max(0, Math.min(1, accumulator / FIXED_DT));
     scene.render(sim, rawDt, renderAlpha);
