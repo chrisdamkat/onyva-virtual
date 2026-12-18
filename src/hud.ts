@@ -39,6 +39,7 @@ export interface HudCallbacks {
   onSurgeChange?: (active: boolean) => void;
   onToggleTrainer?: () => void;
   onToggleClick: () => void;
+  onToggleHeartRate: () => void;
   onShift: (direction: 1 | -1) => void;
   onExportActivity?: () => void;
 }
@@ -83,6 +84,8 @@ export class ChaingangHud {
   private readonly mobileMenuBtn: HTMLButtonElement;
   private readonly trainerBtn: HTMLButtonElement;
   private readonly clickBtn: HTMLButtonElement;
+  private readonly heartRateBtn: HTMLButtonElement;
+  private readonly heartRateEl: HTMLElement;
   private readonly gearEl: HTMLElement;
   private readonly exportBtn: HTMLButtonElement;
   private readonly minimapPanelEl: HTMLElement;
@@ -144,6 +147,7 @@ export class ChaingangHud {
               <button id="btn-fullscreen" type="button" aria-pressed="false" title="Toggle fullscreen">Fullscreen</button>
               <button id="btn-trainer" title="Connect smart trainer (KICKR / FTMS) or power meter (4iiii / BLE) via Bluetooth">Connect BLE</button>
               <button id="btn-click" title="Pair original Zwift Click (+/−) for virtual shifting in SIM mode">Pair Click</button>
+              <button id="btn-hr" title="Pair a Bluetooth heart rate monitor (e.g. Polar H9)">Pair HR</button>
               <button id="btn-export" disabled title="Export recorded ride as .fit Virtual Ride for Strava / Garmin Connect">Export FIT</button>
             </div>
           </div>
@@ -207,6 +211,7 @@ export class ChaingangHud {
             <div>
               <div class="metric-val"><span id="hud-speed">0.0</span><span class="metric-unit">km/h</span></div>
               <div class="metric-sub" id="hud-cadence">0 rpm</div>
+              <div class="metric-sub" id="hud-hr" hidden></div>
             </div>
           </div>
 
@@ -331,6 +336,9 @@ export class ChaingangHud {
     this.mobileMenuBtn = hud.querySelector('#btn-toggle-menu')!;
     this.trainerBtn = hud.querySelector('#btn-trainer')!;
     this.clickBtn = hud.querySelector('#btn-click')!;
+    this.heartRateBtn = hud.querySelector('#btn-hr')!;
+    this.heartRateEl = hud.querySelector('#hud-hr')!;
+    this.heartRateBtn.addEventListener('click', callbacks.onToggleHeartRate);
     this.gearEl = hud.querySelector('#hud-gear')!;
     this.clickBtn.addEventListener('click', callbacks.onToggleClick);
     this.exportBtn = hud.querySelector('#btn-export')!;
@@ -532,6 +540,18 @@ export class ChaingangHud {
     this.exportBtn.disabled = !enabled;
   }
 
+  public setHeartRate(status: TrainerStatus, bpm?: number): void {
+    const connected = status === 'connected';
+    this.heartRateBtn.disabled = status === 'connecting' || status === 'unsupported';
+    this.heartRateBtn.classList.toggle('trainer-connected', connected);
+    this.heartRateBtn.textContent = connected ? 'Disconnect HR'
+      : status === 'connecting' ? 'Pairing HR…' : 'Pair HR';
+    this.heartRateBtn.title = connected ? 'Disconnect heart rate monitor'
+      : 'Pair a Bluetooth heart rate monitor (e.g. Polar H9)';
+    this.heartRateEl.hidden = !connected;
+    this.heartRateEl.textContent = connected ? `${bpm ?? '--'} bpm` : '';
+  }
+
   public setClickStatus(status: TrainerStatus): void {
     this.clickBtn.disabled = status === 'connecting' || status === 'unsupported';
     this.clickBtn.classList.toggle('trainer-connected', status === 'connected');
@@ -549,6 +569,7 @@ export class ChaingangHud {
 
     if (t.status === 'unsupported') {
       this.setClickStatus('unsupported');
+      this.setHeartRate('unsupported');
       this.trainerBtn.disabled = true;
       this.trainerBtn.textContent = 'BLE N/A';
       this.trainerBtn.title = 'Web Bluetooth requires Chrome or Edge over HTTPS / localhost';

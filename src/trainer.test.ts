@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+  HeartRateMonitor,
   SmartTrainer,
   ZwiftClick,
   computeCrankCadenceRpm,
@@ -10,6 +11,51 @@ import {
   parseCyclingPowerMeasurement,
   parseIndoorBikeData,
 } from './trainer.ts';
+
+describe('Bluetooth heart rate monitor', () => {
+  it('reads Polar H9 and 16-bit measurements, clears lost contact and stops on disconnect', async () => {
+    const measurement = Object.assign(new EventTarget(), {
+      value: new DataView(new ArrayBuffer(0)),
+      startNotifications: vi.fn(),
+    });
+    const device = Object.assign(new EventTarget(), {
+      name: 'Polar H9',
+      gatt: {
+        connected: true,
+        connect() { return this; },
+        disconnect: vi.fn(),
+        getPrimaryService: (id: number) => id === 0x180d && {
+          getCharacteristic: (id: number) => id === 0x2a37 && measurement,
+        },
+      },
+    });
+    vi.stubGlobal('navigator', { bluetooth: { requestDevice: async () => device } });
+    const report = vi.fn();
+    const monitor = new HeartRateMonitor(report);
+    const send = (...bytes: number[]) => {
+      measurement.value = new DataView(Uint8Array.from(bytes).buffer);
+      measurement.dispatchEvent(new Event('characteristicvaluechanged'));
+    };
+    try {
+      await monitor.toggle();
+      expect(measurement.startNotifications).toHaveBeenCalledOnce();
+      send(0x16, 145, 0xa8, 1);
+      expect(report).toHaveBeenLastCalledWith('connected', 145);
+      send(1, 0);
+      expect(report).toHaveBeenLastCalledWith('connected', 145);
+      send(1, 2, 1);
+      expect(report).toHaveBeenLastCalledWith('connected', 258);
+      send(4, 145);
+      expect(report).toHaveBeenLastCalledWith('connected', undefined);
+      await monitor.toggle();
+      expect(device.gatt.disconnect).toHaveBeenCalledOnce();
+      send(0, 120);
+      expect(report).toHaveBeenLastCalledWith('disconnected', undefined, undefined);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
 
 describe('Wahoo KICKR CORE / FTMS BLE protocol', () => {
   it('shifts trainer SIM load once per Click press without changing measured watts', async () => {
