@@ -44,8 +44,6 @@ import {
 export type CameraMode = 'chase' | 'cockpit' | 'echelon';
 
 const CAMERA_MODES: readonly CameraMode[] = ['chase', 'cockpit', 'echelon'];
-const COCKPIT_LINEAR_CENTER_WIDTH = 0.7;
-const COCKPIT_LINEAR_CENTER_HEIGHT = 0.8;
 
 function mulberry32(seed: number): () => number {
   let a = seed >>> 0;
@@ -1520,8 +1518,6 @@ function createCockpitFisheyeMaterial(environmentMap: THREE.CubeTexture): THREE.
       uCameraForward: { value: new THREE.Vector3() },
       uTanHalfHorizontal: { value: 0 },
       uTanHalfVertical: { value: 0 },
-      uLinearHalfWidth: { value: COCKPIT_LINEAR_CENTER_WIDTH },
-      uLinearHalfHeight: { value: COCKPIT_LINEAR_CENTER_HEIGHT },
     },
     vertexShader: `
       varying vec2 vUv;
@@ -1537,42 +1533,17 @@ function createCockpitFisheyeMaterial(environmentMap: THREE.CubeTexture): THREE.
       uniform vec3 uCameraForward;
       uniform float uTanHalfHorizontal;
       uniform float uTanHalfVertical;
-      uniform float uLinearHalfWidth;
-      uniform float uLinearHalfHeight;
       varying vec2 vUv;
 
       void main() {
         vec2 screen = vUv * 2.0 - 1.0;
         vec2 tangent = screen * vec2(uTanHalfHorizontal, uTanHalfVertical);
-        float transitionX = (abs(screen.x) - uLinearHalfWidth) / (1.0 - uLinearHalfWidth);
-        float transitionY = (abs(screen.y) - uLinearHalfHeight) / (1.0 - uLinearHalfHeight);
-        float transition = clamp(max(transitionX, transitionY), 0.0, 1.0);
-        vec3 localRay;
-
-        if (transition <= 0.0) {
-          localRay = normalize(vec3(tangent, -1.0));
-        } else {
-          vec2 angularDirection = normalize(tangent);
-          float boundaryScale = min(
-            uLinearHalfWidth / max(abs(screen.x), 0.000001),
-            uLinearHalfHeight / max(abs(screen.y), 0.000001)
-          );
-          vec2 boundaryTangent = boundaryScale * tangent;
-          float perspectiveAngle = atan(length(tangent));
-          float boundaryAngle = atan(length(boundaryTangent));
-          float transitionSquared = transition * transition;
-          float transitionFourth = transitionSquared * transitionSquared;
-          float smoothTransition = transitionFourth *
-            (35.0 + transition * (-84.0 + transition * (70.0 - 20.0 * transition)));
-          float fisheyeAngle = mix(boundaryAngle, 1.57079632679, transition);
-          float angle = mix(perspectiveAngle, fisheyeAngle, smoothTransition);
-          localRay = vec3(angularDirection * sin(angle), -cos(angle));
-        }
-
+        // Inverse Panini (d = 1): widen the view smoothly without bending verticals.
+        float forward = 1.0 - 0.25 * tangent.x * tangent.x;
         vec3 worldRay = normalize(
-          uCameraRight * localRay.x +
-          uCameraUp * localRay.y +
-          uCameraForward * -localRay.z
+          uCameraRight * tangent.x +
+          uCameraUp * tangent.y +
+          uCameraForward * forward
         );
         gl_FragColor = textureCube(uEnvironment, worldRay);
         #include <colorspace_fragment>
