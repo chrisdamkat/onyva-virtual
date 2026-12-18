@@ -293,6 +293,26 @@ describe('double paceline & multi-group simulation', () => {
     expect(sim.player.s).toBeGreaterThan(g.tailS - 1.5);
   });
 
+  it('releases neutral ERG load promptly after a short bridge crest at main group pace', () => {
+    const route = makeStraightRoute(5);
+    const crest = 1600;
+    for (let i = 0; i < route.grade.length; i++) {
+      const x = i * route.step - crest;
+      if (Math.abs(x) <= 100) route.grade[i] = -0.05 * Math.sin(x * Math.PI / 100);
+    }
+    const sim = createPelotonSim(route, { collectionS: 100, startS: 500, finishS: 4500 }, {
+      startGroupId: 1, startTimeSec: 0, wind: { speedMs: 0, fromDeg: 0 },
+    });
+    const p = sim.player;
+    for (let i = 0; i < 15000 && p.s < crest; i++) stepPelotonSim(sim, 1 / 60);
+    expect(p.s).toBeGreaterThanOrEqual(crest);
+    expect(p.powerW).toBeGreaterThan(300);
+    for (let i = 0; i < 120; i++) stepPelotonSim(sim, 1 / 60);
+    expect(p.powerW).toBeLessThan(100);
+    for (let i = 0; i < 120; i++) stepPelotonSim(sim, 1 / 60);
+    expect(p.powerW).toBeLessThan(30);
+  });
+
   it('maintains realistic climbing speed (~18-24 km/h) and avoids downhill power spikes over an overpass during warmup', () => {
     const route = makeStraightRoute(5);
     // Inject a 6.5 m viaduct: +5.2% climb (1500..1680 m), flat deck (1680..1740 m), -5.2% descent (1740..1920 m)

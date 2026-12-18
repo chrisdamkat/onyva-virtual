@@ -891,7 +891,7 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
 
       if (nearNeutral) {
         // Critically damped slot-coupled ERG (zeta ~= 1.02 -> zero oscillation or brake-switch chatter).
-        // ERG power is the true physical wattage (wind + grade + 2D draft + inertia), smoothed for trainer feel.
+        // ERG follows local road load plus a smoothed contribution from slot acceleration.
         sim.playerLine = slot.isAdvancing ? 'fast' : 'slow';
         targetLat = slot.lateral;
 
@@ -910,13 +910,15 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
           DEFAULT_RIDER_AERO,
         );
         // Allow real corner braking (coasting) & corner-exit surges while keeping KICKR-friendly ERG smoothness.
-        // Sum gravity + inertia inside requiredPowerWithAccel so downhill acceleration never causes fake power spikes.
         let physicalW: number;
         if (currentGroup.accel < -0.45 && accel < -0.25) {
           // Braking into a corner: ease off the pedals
           physicalW = 0;
         } else {
-          const smoothAccel = Math.max(-0.55, Math.min(0.55, accel));
+          // The front accelerates over a crest before the rider. Fade positive slot
+          // corrections out by -3% grade, retaining local road load and braking.
+          const accelWeight = accel > 0 ? Math.max(0, Math.min(1, 1 + _sample.grade / 0.03)) : 1;
+          const smoothAccel = Math.max(-0.55, Math.min(0.55, accel)) * accelWeight;
           const netW = requiredPowerWithAccel(
             p.speed,
             smoothAccel,
@@ -930,8 +932,9 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
         }
         sim.playerErgBaseW = steadyW;
 
-        // ~1.6 s smoothing matches KICKR ERG mechanical response (2–3 s settle) without jagged spikes
-        const alpha = Math.min(1, dt / 1.6);
+        // Release downhill load faster before the trainer's own mechanical smoothing.
+        const release = _sample.grade < 0 && physicalW < p.powerW;
+        const alpha = Math.min(1, dt / (release ? 0.45 : 1.6));
         p.powerW += (physicalW - p.powerW) * alpha;
         sim.playerHoldPowerW = p.powerW;
 
