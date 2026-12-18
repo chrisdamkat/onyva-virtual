@@ -35,6 +35,7 @@ export interface RiderState {
   id: number;
   name: string;
   isPlayer: boolean;
+  readonly bike: 'road' | 'aero';
   groupId: number | null; // null = solo (dropped)
   slotIndex: number; // 0..slotCount-1 within the rotating group
   /** Rider standing height in metres (1.66–1.94 m). */
@@ -442,6 +443,9 @@ export function createPelotonSim(
         id,
         name: isPlayer ? 'You' : `G${g.config.id}-${slot + 1}`,
         isPlayer,
+        bike: g.config.id === 1 ||
+          (g.config.id === 2 && [1, 4, 8].includes(slot)) ||
+          (g.config.id === 3 && slot === 3) ? 'aero' : 'road',
         groupId: g.config.id,
         slotIndex: slot,
         ...profile,

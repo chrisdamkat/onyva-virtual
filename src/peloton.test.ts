@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   advanceSimTime,
   createPelotonSim,
+  DEFAULT_GROUP_CONFIGS,
   doublePacelineSlot,
   echelonTailPassSide,
   echelonLateralForOffset,
@@ -24,6 +25,20 @@ function makeStraightRoute(lengthKm = 15): ReturnType<typeof buildRoute> {
 }
 
 describe('double paceline & multi-group simulation', () => {
+  it('tapers aero bikes by starting group, including the player', () => {
+    const route = makeStraightRoute();
+    const waypoints = { collectionS: 500, startS: 900, finishS: 12000 };
+    for (const { id: startGroupId } of DEFAULT_GROUP_CONFIGS) {
+      const sim = createPelotonSim(route, waypoints, { startGroupId, startTimeSec: 0 });
+      const counts = sim.groups.map(({ config }) =>
+        sim.riders.filter((r) => r.groupId === config.id && r.bike === 'aero').length,
+      );
+      expect(counts.slice(0, 3)).toEqual([10, 3, 1]);
+      expect(counts.slice(3).every((count) => count === 0)).toBe(true);
+      expect(sim.player.bike).toBe(startGroupId === 1 ? 'aero' : 'road');
+    }
+  });
+
   it('identifies when an echelon tail passes and which side it passes on', () => {
     expect(echelonTailPassSide(2, -0.1, 0.8, 0.7, -1)).toBe('right');
     expect(echelonTailPassSide(2, 0, -0.8, 0.7, 1)).toBe('left');
