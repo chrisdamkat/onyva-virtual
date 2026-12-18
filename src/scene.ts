@@ -1316,7 +1316,7 @@ function mergeGeometriesSimple(geometries: THREE.BufferGeometry[]): THREE.Buffer
 }
 
 /** Build a single cylinder tube between two local 3D points (local forward = -Z, up = +Y, right = +X). */
-function makeTube(a: [number, number, number], b: [number, number, number], radius: number): THREE.BufferGeometry {
+function makeTube(a: [number, number, number], b: [number, number, number], radius: number, depth = radius): THREE.BufferGeometry {
   const va = new THREE.Vector3(a[0], a[1], a[2]);
   const vb = new THREE.Vector3(b[0], b[1], b[2]);
   const dir = new THREE.Vector3().subVectors(vb, va);
@@ -1327,13 +1327,13 @@ function makeTube(a: [number, number, number], b: [number, number, number], radi
     new THREE.Vector3(0, 1, 0),
     dir.clone().normalize(),
   );
-  const m = new THREE.Matrix4().compose(mid, quat, new THREE.Vector3(1, 1, 1));
+  const m = new THREE.Matrix4().compose(mid, quat, new THREE.Vector3(1, 1, depth / radius));
   geo.applyMatrix4(m);
   return geo;
 }
 
 /** Build a sleek merged racing road-bike frame + fork + drop handlebars + saddle (forward = -Z). */
-function buildRoadBikeFrameGeometry(): THREE.BufferGeometry {
+function buildRoadBikeFrameGeometry(aero: boolean): THREE.BufferGeometry {
   const bb: [number, number, number] = [0, 0.30, 0.04];
   const seatCluster: [number, number, number] = [0, 0.80, 0.21];
   const seatTop: [number, number, number] = [0, 0.91, 0.24];
@@ -1342,23 +1342,25 @@ function buildRoadBikeFrameGeometry(): THREE.BufferGeometry {
   const frontHub: [number, number, number] = [0, 0.34, -0.52];
   const rearHub: [number, number, number] = [0, 0.34, 0.48];
   const stemFront: [number, number, number] = [0, 0.88, -0.46];
+  const stayY = aero ? 0.68 : seatCluster[1];
+  const stayZ = bb[2] + (stayY - bb[1]) * (seatCluster[2] - bb[2]) / (seatCluster[1] - bb[1]);
 
   const parts: THREE.BufferGeometry[] = [
     // Main diamond triangle
-    makeTube(bb, seatCluster, 0.020), // seat tube
-    makeTube(seatCluster, headTop, 0.018), // top tube
-    makeTube(bb, headBot, 0.024), // down tube
-    makeTube(headBot, headTop, 0.022), // head tube
+    makeTube(bb, seatCluster, 0.017, aero ? 0.035 : 0.017),
+    makeTube(seatCluster, headTop, aero ? 0.021 : 0.015, 0.014),
+    makeTube(bb, headBot, 0.022, aero ? 0.044 : 0.022),
+    makeTube(headBot, headTop, 0.023, aero ? 0.036 : 0.023),
     // Rear triangle (left & right chainstays + seatstays)
     makeTube([-0.02, bb[1], bb[2]], [-0.055, rearHub[1], rearHub[2]], 0.013),
     makeTube([0.02, bb[1], bb[2]], [0.055, rearHub[1], rearHub[2]], 0.013),
-    makeTube([-0.015, seatCluster[1], seatCluster[2]], [-0.055, rearHub[1], rearHub[2]], 0.011),
-    makeTube([0.015, seatCluster[1], seatCluster[2]], [0.055, rearHub[1], rearHub[2]], 0.011),
+    makeTube([-0.015, stayY, stayZ], [-0.055, rearHub[1], rearHub[2]], 0.009),
+    makeTube([0.015, stayY, stayZ], [0.055, rearHub[1], rearHub[2]], 0.009),
     // Front fork blades
-    makeTube([-0.02, headBot[1], headBot[2]], [-0.045, frontHub[1], frontHub[2]], 0.014),
-    makeTube([0.02, headBot[1], headBot[2]], [0.045, frontHub[1], frontHub[2]], 0.014),
+    makeTube([-0.02, headBot[1], headBot[2]], [-0.045, frontHub[1], frontHub[2]], 0.011, aero ? 0.027 : 0.015),
+    makeTube([0.02, headBot[1], headBot[2]], [0.045, frontHub[1], frontHub[2]], 0.011, aero ? 0.027 : 0.015),
     // Seatpost & stem
-    makeTube(seatCluster, seatTop, 0.015),
+    makeTube(seatCluster, seatTop, 0.014, aero ? 0.026 : 0.014),
     makeTube(headTop, stemFront, 0.016),
     // Drop handlebars (crossbar + left/right forward hoods + drops)
     makeTube([-0.20, 0.88, -0.46], [0.20, 0.88, -0.46], 0.014),
@@ -1368,25 +1370,17 @@ function buildRoadBikeFrameGeometry(): THREE.BufferGeometry {
     makeTube([0.20, 0.86, -0.56], [0.20, 0.74, -0.50], 0.012),
   ];
 
-  // Out-front GPS bike computer + curved brake/shift hoods (visible in cockpit & echelon views)
-  const computer = new THREE.BoxGeometry(0.052, 0.018, 0.082);
-  computer.translate(0, 0.90, -0.535);
+  // Brake/shift hoods
   const leverL = new THREE.BoxGeometry(0.022, 0.09, 0.025);
   leverL.translate(-0.20, 0.84, -0.575);
   const leverR = new THREE.BoxGeometry(0.022, 0.09, 0.025);
   leverR.translate(0.20, 0.84, -0.575);
-  parts.push(computer, leverL, leverR);
+  parts.push(leverL, leverR);
 
   // Saddle
   const saddle = new THREE.BoxGeometry(0.13, 0.04, 0.25);
   saddle.translate(0, 0.93, 0.23);
   parts.push(saddle);
-
-  // 52T aero chainring disc on drive side (+X)
-  const chainring = new THREE.CylinderGeometry(0.105, 0.105, 0.012, 12);
-  chainring.rotateZ(Math.PI / 2);
-  chainring.translate(0.048, bb[1], bb[2]);
-  parts.push(chainring);
 
   // Dual bidons (water bottles) inside the main triangle
   const downBottle = new THREE.CylinderGeometry(0.036, 0.036, 0.21, 8);
@@ -1407,6 +1401,95 @@ function buildRoadBikeFrameGeometry(): THREE.BufferGeometry {
   parts.push(fHub, rHub);
 
   return mergeGeometriesSimple(parts);
+}
+
+const CRANK_LENGTH = 0.17;
+
+function driveDisc(radius: number, width: number, x: number, y: number, z: number) {
+  return new THREE.CylinderGeometry(radius, radius, width, 20)
+    .rotateZ(Math.PI / 2).translate(x, y, z);
+}
+
+function buildCrankGeometry(): THREE.BufferGeometry {
+  const parts: THREE.BufferGeometry[] = [
+    driveDisc(0.105, 0.008, 0.048, 0, 0),
+    driveDisc(0.021, 0.15, 0, 0, 0),
+  ];
+  for (const side of [-1, 1]) {
+    const y = -side * CRANK_LENGTH;
+    parts.push(
+      new THREE.BoxGeometry(0.019, CRANK_LENGTH, 0.032).translate(side * 0.066, y / 2, 0),
+      driveDisc(0.016, 0.022, side * 0.066, y, 0),
+      driveDisc(0.009, 0.084, side * 0.108, y, 0),
+    );
+  }
+  return mergeGeometriesSimple(parts);
+}
+
+function buildBikeHardwareGeometry(): THREE.BufferGeometry {
+  const dark = [
+    // Out-front computer mount and bezel
+    makeTube([0, 0.88, -0.46], [0, 0.885, -0.532], 0.008),
+    new THREE.BoxGeometry(0.055, 0.017, 0.083).translate(0, 0.896, -0.532),
+    // Rear derailleur hanger, knuckle, cage and jockey wheels
+    makeTube([0.055, 0.34, 0.48], [0.076, 0.283, 0.505], 0.013),
+    new THREE.BoxGeometry(0.04, 0.045, 0.052).translate(0.07, 0.275, 0.505),
+    makeTube([0.062, 0.252, 0.5], [0.062, 0.177, 0.447], 0.011),
+    driveDisc(0.022, 0.018, 0.048, 0.252, 0.5),
+    driveDisc(0.024, 0.018, 0.048, 0.177, 0.447),
+  ];
+  const metal = [
+    driveDisc(0.062, 0.012, 0.032, 0.34, 0.48),
+    driveDisc(0.046, 0.014, 0.045, 0.34, 0.48),
+    makeTube([0.048, 0.405, 0.04], [0.048, 0.386, 0.48], 0.003),
+    makeTube([0.048, 0.34, 0.526], [0.048, 0.252, 0.522], 0.003),
+    makeTube([0.048, 0.252, 0.522], [0.048, 0.166, 0.468], 0.003),
+    makeTube([0.048, 0.153, 0.447], [0.048, 0.195, 0.03], 0.003),
+  ];
+  const screen = new THREE.BoxGeometry(0.045, 0.002, 0.067).translate(0, 0.905, -0.532);
+  const parts: THREE.BufferGeometry[] = [];
+  const colors: number[] = [];
+  function add(geometries: THREE.BufferGeometry[], hex: number) {
+    const color = new THREE.Color(hex);
+    for (const geo of geometries) {
+      parts.push(geo);
+      const count = geo.index?.count ?? geo.attributes.position.count;
+      for (let i = 0; i < count; i++) colors.push(color.r, color.g, color.b);
+    }
+  }
+  add(dark, 0x20242a);
+  add(metal, 0x939ca6);
+  add([screen], 0x9fdbe2);
+  const geo = mergeGeometriesSimple(parts);
+  geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+  return geo;
+}
+
+function buildWheelGeometry(aero: boolean): THREE.BufferGeometry {
+  const inner = 0.312 - (aero ? 0.064 : 0.024);
+  // Revolve the rounded tread and tapered rim together, keeping both tyres 28 mm wide.
+  const profile = [
+    new THREE.Vector2(inner, 0),
+    new THREE.Vector2(inner + 0.005, -0.009),
+    new THREE.Vector2(0.31, -0.014),
+    new THREE.Vector2(0.312, -0.012),
+    new THREE.Vector2(0.326, -0.014),
+    new THREE.Vector2(0.336, -0.010),
+    new THREE.Vector2(0.34, 0),
+  ];
+  for (let i = profile.length - 2; i >= 0; i--) {
+    profile.push(new THREE.Vector2(profile[i].x, -profile[i].y));
+  }
+  const geo = new THREE.LatheGeometry(profile, 40);
+  const rim = new THREE.Color(aero ? 0x252a33 : 0x505660);
+  const tyre = new THREE.Color(0x121316);
+  const colors = [];
+  for (let i = 0; i < geo.attributes.position.count; i++) {
+    const color = profile[i % profile.length].x <= 0.31 ? rim : tyre;
+    colors.push(color.r, color.g, color.b);
+  }
+  geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+  return geo.rotateZ(Math.PI / 2);
 }
 
 function createHelmetTexture(): THREE.CanvasTexture {
@@ -1457,7 +1540,7 @@ function createWheelSpokeTexture(): THREE.CanvasTexture {
     const ang = (i / 16) * Math.PI * 2;
     ctx.beginPath();
     ctx.moveTo(cx + Math.cos(ang) * 9, cy + Math.sin(ang) * 9);
-    ctx.lineTo(cx + Math.cos(ang) * 60, cy + Math.sin(ang) * 60);
+    ctx.lineTo(cx + Math.cos(ang) * 64, cy + Math.sin(ang) * 64);
     ctx.stroke();
   }
   // Subtle metallic disc-brake rotor ring around hub
@@ -1581,8 +1664,10 @@ export class ChaingangScene {
   private skyElapsed = 0;
 
   // Instanced road bikes & articulated cyclists
-  private readonly frameInst: THREE.InstancedMesh;
-  private readonly wheelInst: THREE.InstancedMesh;
+  private readonly frames: Record<'road' | 'aero', THREE.InstancedMesh>;
+  private readonly hardwareInst: THREE.InstancedMesh;
+  private readonly crankInst: THREE.InstancedMesh;
+  private readonly wheels: Record<'road' | 'aero', THREE.InstancedMesh>;
   private readonly spokeInst: THREE.InstancedMesh;
   private readonly tailLightInst: THREE.InstancedMesh;
   private readonly shortsInst: THREE.InstancedMesh;
@@ -1770,15 +1855,19 @@ export class ChaingangScene {
     this.scene.add(buildGantry(route, waypoints.finishS, 'FINISH · ONYVA', '#111827', '#facc15', true));
 
     // Instanced racing road bikes & articulated cyclists with PBR materials for crisp golden-hour highlights
-    const frameGeo = buildRoadBikeFrameGeometry();
     const frameMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.28, metalness: 0.45 });
-    this.frameInst = new THREE.InstancedMesh(frameGeo, frameMat, riderCount);
-
-    // Hollow 700c deep-section road wheels (torus lying in YZ plane) + spinning aero spoke discs + evening LED tail-lights
-    const wheelGeo = new THREE.TorusGeometry(0.325, 0.030, 8, 20);
-    wheelGeo.rotateY(Math.PI / 2);
-    const wheelMat = new THREE.MeshStandardMaterial({ color: 0x111827, roughness: 0.42, metalness: 0.22 });
-    this.wheelInst = new THREE.InstancedMesh(wheelGeo, wheelMat, riderCount * 2);
+    this.frames = {
+      road: new THREE.InstancedMesh(buildRoadBikeFrameGeometry(false), frameMat, riderCount),
+      aero: new THREE.InstancedMesh(buildRoadBikeFrameGeometry(true), frameMat, riderCount),
+    };
+    const wheelMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.42, metalness: 0.22 });
+    this.hardwareInst = new THREE.InstancedMesh(buildBikeHardwareGeometry(), wheelMat, riderCount);
+    const crankMat = new THREE.MeshStandardMaterial({ color: 0x343942, metalness: 0.55, roughness: 0.32 });
+    this.crankInst = new THREE.InstancedMesh(buildCrankGeometry(), crankMat, riderCount);
+    this.wheels = {
+      road: new THREE.InstancedMesh(buildWheelGeometry(false), wheelMat, riderCount * 2),
+      aero: new THREE.InstancedMesh(buildWheelGeometry(true), wheelMat, riderCount * 2),
+    };
 
     const spokeGeo = new THREE.CircleGeometry(0.30, 16);
     spokeGeo.rotateY(Math.PI / 2);
@@ -1877,8 +1966,10 @@ export class ChaingangScene {
     }
 
     for (const inst of [
-      this.frameInst,
-      this.wheelInst,
+      this.frames.road, this.frames.aero,
+      this.wheels.road, this.wheels.aero,
+      this.hardwareInst,
+      this.crankInst,
       this.spokeInst,
       this.tailLightInst,
       this.shortsInst,
@@ -1978,6 +2069,8 @@ export class ChaingangScene {
   public render(sim: PelotonSim, dt: number, renderAlpha = 1): void {
     const color = new THREE.Color();
     const riders = sim.riders;
+    this.frames.road.count = this.frames.aero.count = 0;
+    this.wheels.road.count = this.wheels.aero.count = 0;
 
     for (const key of this.torsoCounts.keys()) {
       this.torsoCounts.set(key, 0);
@@ -1991,9 +2084,8 @@ export class ChaingangScene {
 
       // Hide the player's own avatar in first-person cockpit mode so it never obstructs the view
       if (r.isPlayer && this.cameraMode === 'cockpit') {
-        this.frameInst.setMatrixAt(i, this.zeroMatrix);
-        this.wheelInst.setMatrixAt(i * 2, this.zeroMatrix);
-        this.wheelInst.setMatrixAt(i * 2 + 1, this.zeroMatrix);
+        this.hardwareInst.setMatrixAt(i, this.zeroMatrix);
+        this.crankInst.setMatrixAt(i, this.zeroMatrix);
         this.spokeInst.setMatrixAt(i * 2, this.zeroMatrix);
         this.spokeInst.setMatrixAt(i * 2 + 1, this.zeroMatrix);
         this.tailLightInst.setMatrixAt(i, this.zeroMatrix);
@@ -2058,7 +2150,11 @@ export class ChaingangScene {
       // Road bike frame scaled subtly for rider height (wheels remain standard 700c)
       this.localMatrix.makeScale(1, frameScaleY, 0.94 + 0.06 * hScale);
       this.composedMatrix.multiplyMatrices(this.riderMatrix, this.localMatrix);
-      this.frameInst.setMatrixAt(i, this.composedMatrix);
+      const frames = this.frames[r.bike];
+      const wheels = this.wheels[r.bike];
+      const bikeIndex = frames.count++;
+      frames.setMatrixAt(bikeIndex, this.composedMatrix);
+      this.hardwareInst.setMatrixAt(i, this.composedMatrix);
 
       // Accumulate crank phase smoothly (forward pedaling: Top -> Front -> Bottom -> Back)
       if (r.speed > 0.3 && r.cadenceRpm > 0) {
@@ -2066,14 +2162,20 @@ export class ChaingangScene {
           (this.crankPhases[i] + dt * (r.cadenceRpm / 60) * Math.PI * 2) % (Math.PI * 2);
       }
       const crankAngle = this.crankPhases[i];
+      const wheelZ = 0.94 + 0.06 * hScale;
+      const bbY = 0.30 * frameScaleY;
+      const bbZ = 0.04 * wheelZ;
+      this.localMatrix.makeRotationX(-crankAngle).setPosition(0, bbY, bbZ);
+      this.composedMatrix.multiplyMatrices(this.riderMatrix, this.localMatrix);
+      this.crankInst.setMatrixAt(i, this.composedMatrix);
+
       // Rolling distance drives the spokes even when the rider is coasting.
-      const wheelSpin = -renderS / 0.355;
+      const wheelSpin = -renderS / 0.34;
 
       // Front & rear 700c wheels + spinning aero spoke discs
-      const wheelZ = 0.94 + 0.06 * hScale;
       this.localMatrix.makeTranslation(0, 0.34, -0.52 * wheelZ);
       this.composedMatrix.multiplyMatrices(this.riderMatrix, this.localMatrix);
-      this.wheelInst.setMatrixAt(i * 2, this.composedMatrix);
+      wheels.setMatrixAt(wheels.count++, this.composedMatrix);
       this.dummy.position.set(0, 0.34, -0.52 * wheelZ);
       this.dummy.rotation.set(wheelSpin, 0, 0);
       this.dummy.scale.set(1, 1, 1);
@@ -2083,7 +2185,7 @@ export class ChaingangScene {
 
       this.localMatrix.makeTranslation(0, 0.34, 0.48 * wheelZ);
       this.composedMatrix.multiplyMatrices(this.riderMatrix, this.localMatrix);
-      this.wheelInst.setMatrixAt(i * 2 + 1, this.composedMatrix);
+      wheels.setMatrixAt(wheels.count++, this.composedMatrix);
       this.dummy.position.set(0, 0.34, 0.48 * wheelZ);
       this.dummy.rotation.set(wheelSpin, 0, 0);
       this.dummy.scale.set(1, 1, 1);
@@ -2181,9 +2283,6 @@ export class ChaingangScene {
       this.helmetInst.setMatrixAt(i, this.composedMatrix);
 
       // 2-bone IK animated pedaling legs scaled to rider height (left & right cranks 180° apart)
-      const crankR = 0.17;
-      const bbY = 0.30;
-      const bbZ = 0.04;
       const thighLen = 0.43 * hScale;
       const shinLen = 0.41 * hScale;
       for (let side = 0; side < 2; side++) {
@@ -2192,8 +2291,8 @@ export class ChaingangScene {
         const hipX = sgn * 0.105 * wScale;
         const kneeX = sgn * (0.115 * (0.7 + 0.3 * wScale));
         const footX = sgn * 0.125;
-        const footY = bbY + Math.cos(angle) * crankR;
-        const footZ = bbZ - Math.sin(angle) * crankR;
+        const footY = bbY + Math.cos(angle) * CRANK_LENGTH + 0.035;
+        const footZ = bbZ - Math.sin(angle) * CRANK_LENGTH;
         const knee = solveKneeYZ(hipY, hipZ, footY, footZ, thighLen, shinLen);
 
         // Split lower leg into upper calf (skin) and lower aero sock
@@ -2214,7 +2313,7 @@ export class ChaingangScene {
       // Per-rider pro-team kit colors
       const kit = r.kit;
       color.setHex(kit.frameHex);
-      this.frameInst.setColorAt(i, color);
+      frames.setColorAt(bikeIndex, color);
       color.setHex(kit.sleeveHex);
       this.sleeveInst.setColorAt(i * 2, color);
       this.sleeveInst.setColorAt(i * 2 + 1, color);
@@ -2250,8 +2349,10 @@ export class ChaingangScene {
     }
 
     for (const inst of [
-      this.frameInst,
-      this.wheelInst,
+      this.frames.road, this.frames.aero,
+      this.wheels.road, this.wheels.aero,
+      this.hardwareInst,
+      this.crankInst,
       this.spokeInst,
       this.tailLightInst,
       this.shortsInst,
