@@ -367,6 +367,36 @@ describe('double paceline & multi-group simulation', () => {
     expect(maxPowerJump).toBeLessThan(35);
   });
 
+  it('spreads ERG work across the apex without replacing mechanical coasting or the exit sprint', () => {
+    const sim = createPelotonSim(buildRoute(makeCornerPoints(1), 5), {
+      collectionS: 100, startS: 200, finishS: 5500,
+    }, { startTimeSec: 0, wind: { speedMs: 0, fromDeg: 0 }, groupConfigs: DEFAULT_GROUP_CONFIGS.slice(0, 1) });
+    advanceSimTime(sim, 240);
+    const g = sim.groups[0];
+    const targets: number[] = [];
+    let beforeApexW = 0;
+    let peakMechanicalW = 0;
+    let workJ = 0;
+    let targetWorkJ = 0;
+    for (let i = 0; i < 90 * 60 && g.leadS < 3400; i++) {
+      stepPelotonSim(sim, 1 / 60);
+      if (g.leadS < 2800) continue;
+      const target = sim.playerErgTargetW;
+      targets.push(target);
+      workJ += sim.player.powerW / 60;
+      targetWorkJ += target / 60;
+      peakMechanicalW = Math.max(peakMechanicalW, sim.player.powerW);
+      if (g.leadS > 2990 && g.leadS < 3000 && sim.player.powerW === 0) beforeApexW = target;
+    }
+    expect(Math.min(...targets)).toBeCloseTo(100);
+    expect(beforeApexW).toBeGreaterThan(150);
+    expect(peakMechanicalW).toBeGreaterThan(600);
+    expect(Math.max(...targets)).toBeLessThan(0.8 * peakMechanicalW);
+    // The KICKR receives discrete commands at least 650 ms (39 frames) apart.
+    expect(Math.max(...targets.slice(39).map((w, i) => Math.abs(w - targets[i])))).toBeLessThan(41);
+    expect(Math.abs(targetWorkJ / workJ - 1)).toBeLessThan(0.02);
+  });
+
   it('smoothly catches back up when swinging across at the tail or dangling behind the pack', () => {
     const route = makeStraightRoute(15);
     const wp = { collectionS: 100, startS: 200, finishS: 12000 };

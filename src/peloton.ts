@@ -113,6 +113,8 @@ export interface PelotonSim {
   playerTargetCadenceRpm: number;
   /** Trainer command, separate from the mechanical watts used for ride metrics. */
   playerErgTargetW: number;
+  /** Simulated work minus commanded work during a corner and its recovery. */
+  ergCorner: { balanceJ: number; remainingSec: number } | null;
   /** Non-ERG power guidance for holding group pace/position or chasing. */
   playerHoldPowerW: number | null;
   /** Manual power target when ergMode is false. */
@@ -478,6 +480,7 @@ export function createPelotonSim(
     ergMode: true,
     playerTargetCadenceRpm: NEUTRAL_CADENCE_RPM,
     playerErgTargetW: 0,
+    ergCorner: null,
     playerHoldPowerW: null,
     playerTargetPowerW: 250,
     notice: { text: 'Assembling at Collection Point — Rollout at 19:00', timeSec: startTimeSec },
@@ -607,8 +610,55 @@ function forecastGroupSlotPosition(sim: PelotonSim, group: GroupState, slotIndex
   return leadS + slot.ds;
 }
 
-function ergTargetPower(previousW: number, watts: number, grade: number, dt: number): number {
-  const targetW = Math.min(720, watts);
+const ERG_PREVIEW_SEC = 7;
+const ERG_CORNER_FLOOR_W = 100;
+const ERG_CORNER_RAMP_W_PER_SEC = 60;
+const ERG_MAX_W = 720;
+
+function forecastCornerWork(sim: PelotonSim, group: GroupState): number {
+  // Follow the same braking and recovery plan without moving the real group.
+  // Hold the current slot offset and draft; correct prediction errors from actual work.
+  const future = { ...group };
+  const offset = sim.player.s - group.leadS;
+  const step = POSITION_TARGET_FORECAST_STEP_SEC;
+  let workJ = 0;
+  for (let t = 0; t < ERG_PREVIEW_SEC; t += step) {
+    const s = future.leadS + offset;
+    if (s >= sim.waypoints.finishS) break;
+    const speed = future.speed;
+    advanceGroup(sim, future, step);
+    const road = sampleRoute(sim.route, s, _powerForecastSample);
+    workJ += step * requiredPowerWithAccel(
+      (speed + future.speed) / 2, future.accel, road.grade, road.heading,
+      localWindAt(sim, s), sim.player.draftReduction,
+    );
+  }
+  return workJ;
+}
+
+function ergTargetPower(sim: PelotonSim, group: GroupState, cornerLimited: boolean, grade: number, dt: number): number {
+  const previousW = sim.playerErgTargetW;
+  const watts = sim.player.powerW;
+  if (cornerLimited) {
+    sim.ergCorner ??= { balanceJ: 0, remainingSec: 0 };
+    sim.ergCorner.remainingSec = 3 * ERG_PREVIEW_SEC;
+  }
+  const corner = sim.ergCorner;
+  if (corner) {
+    // Spread the next few seconds of work across the apex. Fade out the forecast
+    // on the straight and settle the balance using actual mechanical power.
+    const preview = Math.max(0, Math.min(1, corner.remainingSec / ERG_PREVIEW_SEC - 1));
+    const aheadW = preview > 0 ? forecastCornerWork(sim, group) / ERG_PREVIEW_SEC : watts;
+    const desiredW = watts + preview * (aheadW - watts) + corner.balanceJ / ERG_PREVIEW_SEC;
+    const change = ERG_CORNER_RAMP_W_PER_SEC * dt;
+    const nextW = previousW + Math.max(-change, Math.min(change, desiredW - previousW));
+    const targetW = Math.max(ERG_CORNER_FLOOR_W, Math.min(ERG_MAX_W, nextW));
+    corner.balanceJ += (watts - targetW) * dt;
+    corner.remainingSec -= dt;
+    if (corner.remainingSec <= 0) sim.ergCorner = null;
+    return targetW;
+  }
+  const targetW = Math.min(ERG_MAX_W, watts);
   const tau = grade < 0 && targetW < previousW ? 0.45 : 1.6;
   return previousW + (targetW - previousW) * Math.min(1, dt / tau);
 }
@@ -635,6 +685,125 @@ function advanceSlotRider(sim: PelotonSim, rider: RiderState, accel: number, roa
   );
 }
 
+/** Advance one launched group and report whether the bend constrained its speed. */
+function advanceGroup(sim: PelotonSim, g: GroupState, dt: number): boolean {
+  g.phase = phaseForDistance(g.leadS, sim.waypoints, true);
+  let cornerLimited = false;
+  // Orient double-paceline / echelon so the leeward (sheltered) row advances and the windward row recedes
+  sampleRoute(sim.route, g.leadS, _sample);
+  const localHeading = _sample.heading;
+  const localGrade = _sample.grade;
+  const localRadius = _sample.radius;
+  const wind = localWindAt(sim, g.leadS);
+  const aw = computeApparentWind(Math.max(5, g.speed), localHeading, wind);
+  // Wind from right (+crosswind) -> left (-1) is leeward/sheltered advancing row, right (+1) is windward receding wall
+  const direction = Math.abs(aw.crosswindFromRight) > 0.6 ? Math.sign(aw.crosswindFromRight) : -g.fastLaneSign;
+  const baseRate = g.phase === 'chaingang' ? ROTATION_SLOTS_PER_SEC
+    : g.phase === 'warmup' ? WARMUP_ROTATION_SLOTS_PER_SEC : 0;
+  g.targetRotationRate = direction * baseRate;
+
+  const vaLong = Math.max(2.0, Math.max(5, g.speed) + aw.headwind);
+  const targetWakeSlope = Math.max(-0.55, Math.min(0.55, -aw.crosswindFromRight / vaLong));
+  const targetEchelon = Math.max(0, Math.min(1, (Math.abs(aw.crosswindFromRight) - 0.8) / 3.2));
+  const adaptAlpha = Math.min(1, dt * 1.4);
+  g.wakeSlope += (targetWakeSlope - g.wakeSlope) * adaptAlpha;
+  g.echelonStrength += (targetEchelon - g.echelonStrength) * adaptAlpha;
+
+  // Mass-integrated group-leader physics (F = m_eff * a):
+  // Carries real momentum into bridge ramps, accelerates naturally out of corners and into tailwinds.
+  let leadPowerW = 0;
+  let exitW = 0;
+
+  if (g.phase !== 'finished') {
+    const warmupW = requiredPowerForSpeed(
+      WARMUP_SPEED_KMH / 3.6,
+      0,
+      0,
+      CALM_WIND,
+      0,
+      DEFAULT_RIDER_AERO,
+    );
+    const chaingangW = requiredPowerForSpeed(
+      (sim.course?.cruiseKmh(g.config.targetKmh) ?? g.config.targetKmh) / 3.6,
+      0,
+      0,
+      CALM_WIND,
+      0,
+      DEFAULT_RIDER_AERO,
+    );
+
+    // Gradual effort ramp across the first 80 m of rollout from standstill (never speed-gated,
+    // so climbing a bridge ramp never triggers a power-collapse feedback loop) and 400 m of Main Start
+    let targetW: number;
+    if (g.phase === 'warmup') {
+      const rolloutDist = Math.max(0, g.leadS - sim.waypoints.collectionS);
+      const rolloutFrac = Math.min(1, 0.45 + (rolloutDist / 80) * 0.55);
+      targetW = warmupW * rolloutFrac;
+    } else {
+      const mainFrac = Math.max(0, Math.min(1, (g.leadS - sim.waypoints.startS) / 400));
+      targetW = warmupW + (chaingangW - warmupW) * mainFrac;
+    }
+
+    // Realistic climbing grit on Dutch bridge/viaduct ramps: riders naturally push harder over short climbs
+    // instead of stalling at flat-ground wattage (~230-260 W in warmup -> ~20 km/h over a 5% ramp)
+    const climbAddW =
+      localGrade > 0.005
+        ? Math.min(145, DEFAULT_RIDER_AERO.massKg * 9.81 * localGrade * 3.4)
+        : 0;
+    // Riders take on part of the headwind load and ease off with a tailwind.
+    const windEffort = 0.22 * Math.tanh(aw.headwind / 3);
+    const climbEffort = Math.min(0.16, Math.max(0, localGrade) * 1.5);
+    if (g.speed <= 18.5) {
+      leadPowerW = (targetW + climbAddW) * (1 + windEffort + climbEffort);
+      if (g.phase === 'chaingang' && g.leadS >= sim.waypoints.startS + 400) {
+        // Recover the kinetic energy lost to this bend over a short, bounded effort.
+        exitW = Math.min(0.9 * targetW, g.cornerEnergyJ / (2.5 * DRIVETRAIN_EFF));
+        leadPowerW += exitW;
+      }
+    }
+  }
+
+  const prevSpeed = g.speed;
+  let nextSpeed = integrateRiderSpeed(
+    g.speed,
+    leadPowerW,
+    localGrade,
+    localRadius,
+    localHeading,
+    wind,
+    0,
+    dt,
+    DEFAULT_RIDER_AERO,
+  );
+  if (g.phase === 'finished') {
+    nextSpeed = Math.max(0, nextSpeed - 1.4 * dt);
+  } else {
+    // Ease towards the upcoming envelope, but respect the apex even if it is inside the preview.
+    const preview = 1.5;
+    const cap = lineValue(sim.route, sim.route.cornerSpeed, g.leadS + nextSpeed * dt);
+    const ahead = lineValue(sim.route, sim.route.cornerSpeed, g.leadS + g.speed * preview);
+    const limit = Math.min(cap, g.speed + (ahead - g.speed) * dt / preview);
+    cornerLimited = limit < nextSpeed;
+    nextSpeed = Math.min(nextSpeed, Math.max(g.speed - 2.8 * dt, limit));
+    if (g.phase === 'chaingang') {
+      const deltaK = 0.5 * DEFAULT_RIDER_AERO.massKg * 1.02 * (nextSpeed ** 2 - g.speed ** 2);
+      // A bend can prevent the planned exit effort. Count only actual kinetic energy
+      // changes while constrained, and work against wind or grade once clear.
+      const recovered = cornerLimited ? deltaK : Math.max(deltaK, exitW * DRIVETRAIN_EFF * dt);
+      g.cornerEnergyJ = Math.max(0, g.cornerEnergyJ - recovered);
+    }
+  }
+  g.speed = nextSpeed;
+  g.accel = dt > 0 ? (g.speed - prevSpeed) / dt : 0;
+  g.leadS = Math.min(sim.route.length - 10, g.leadS + g.speed * dt);
+
+  const rate = nextRotationRate(g, -g.fastLaneSign * g.rotationRate, g.speed, dt);
+  g.rotationRate = Math.abs(rate);
+  if (rate !== 0) g.fastLaneSign = rate > 0 ? -1 : 1;
+  g.rotationPhase = (((g.rotationPhase + rate * dt) % g.slotCount) + g.slotCount) % g.slotCount;
+  return cornerLimited;
+}
+
 /** Advance simulation by dt seconds (fixed timestep, e.g. 1/60 s). */
 export function stepPelotonSim(sim: PelotonSim, dt: number): void {
   sim.simTimeSec += dt;
@@ -647,6 +816,7 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
   }
 
   // 1. Update each group's virtual paceline leader & rotation
+  let playerCornerLimited = false;
   for (const g of sim.groups) {
     if (!g.launched && sim.simTimeSec >= g.config.rolloutSec) {
       g.launched = true;
@@ -669,127 +839,15 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
     }
 
     const prevPhase = g.phase;
-    g.phase = phaseForDistance(g.leadS, sim.waypoints, true);
-
-    if (prevPhase === 'warmup' && g.phase === 'chaingang' && sim.player.groupId === g.config.id) {
+    const cornerLimited = advanceGroup(sim, g, dt);
+    if (sim.player.groupId !== g.config.id) continue;
+    playerCornerLimited = cornerLimited;
+    if (prevPhase === 'warmup' && g.phase === 'chaingang') {
       sim.notice = {
         text: `Main segment started! ${g.config.name} ramping to ${g.config.targetKmh} km/h`,
         timeSec: sim.simTimeSec,
       };
     }
-
-    // Orient double-paceline / echelon so the leeward (sheltered) row advances and the windward row recedes
-    sampleRoute(sim.route, g.leadS, _sample);
-    const localHeading = _sample.heading;
-    const localGrade = _sample.grade;
-    const localRadius = _sample.radius;
-    const wind = localWindAt(sim, g.leadS);
-    const aw = computeApparentWind(Math.max(5, g.speed), localHeading, wind);
-    // Wind from right (+crosswind) -> left (-1) is leeward/sheltered advancing row, right (+1) is windward receding wall
-    const direction = Math.abs(aw.crosswindFromRight) > 0.6 ? Math.sign(aw.crosswindFromRight) : -g.fastLaneSign;
-    const baseRate = g.phase === 'chaingang' ? ROTATION_SLOTS_PER_SEC
-      : g.phase === 'warmup' ? WARMUP_ROTATION_SLOTS_PER_SEC : 0;
-    g.targetRotationRate = direction * baseRate;
-
-    const vaLong = Math.max(2.0, Math.max(5, g.speed) + aw.headwind);
-    const targetWakeSlope = Math.max(-0.55, Math.min(0.55, -aw.crosswindFromRight / vaLong));
-    const targetEchelon = Math.max(0, Math.min(1, (Math.abs(aw.crosswindFromRight) - 0.8) / 3.2));
-    const adaptAlpha = Math.min(1, dt * 1.4);
-    g.wakeSlope += (targetWakeSlope - g.wakeSlope) * adaptAlpha;
-    g.echelonStrength += (targetEchelon - g.echelonStrength) * adaptAlpha;
-
-    // Mass-integrated group-leader physics (F = m_eff * a):
-    // Carries real momentum into bridge ramps, accelerates naturally out of corners and into tailwinds.
-    let leadPowerW = 0;
-    let exitW = 0;
-
-    if (g.phase !== 'finished') {
-      const warmupW = requiredPowerForSpeed(
-        WARMUP_SPEED_KMH / 3.6,
-        0,
-        0,
-        CALM_WIND,
-        0,
-        DEFAULT_RIDER_AERO,
-      );
-      const chaingangW = requiredPowerForSpeed(
-        (sim.course?.cruiseKmh(g.config.targetKmh) ?? g.config.targetKmh) / 3.6,
-        0,
-        0,
-        CALM_WIND,
-        0,
-        DEFAULT_RIDER_AERO,
-      );
-
-      // Gradual effort ramp across the first 80 m of rollout from standstill (never speed-gated,
-      // so climbing a bridge ramp never triggers a power-collapse feedback loop) and 400 m of Main Start
-      let targetW: number;
-      if (g.phase === 'warmup') {
-        const rolloutDist = Math.max(0, g.leadS - sim.waypoints.collectionS);
-        const rolloutFrac = Math.min(1, 0.45 + (rolloutDist / 80) * 0.55);
-        targetW = warmupW * rolloutFrac;
-      } else {
-        const mainFrac = Math.max(0, Math.min(1, (g.leadS - sim.waypoints.startS) / 400));
-        targetW = warmupW + (chaingangW - warmupW) * mainFrac;
-      }
-
-      // Realistic climbing grit on Dutch bridge/viaduct ramps: riders naturally push harder over short climbs
-      // instead of stalling at flat-ground wattage (~230-260 W in warmup -> ~20 km/h over a 5% ramp)
-      const climbAddW =
-        localGrade > 0.005
-          ? Math.min(145, DEFAULT_RIDER_AERO.massKg * 9.81 * localGrade * 3.4)
-          : 0;
-      // Riders take on part of the headwind load and ease off with a tailwind.
-      const windEffort = 0.22 * Math.tanh(aw.headwind / 3);
-      const climbEffort = Math.min(0.16, Math.max(0, localGrade) * 1.5);
-      if (g.speed <= 18.5) {
-        leadPowerW = (targetW + climbAddW) * (1 + windEffort + climbEffort);
-        if (g.phase === 'chaingang' && g.leadS >= sim.waypoints.startS + 400) {
-          // Recover the kinetic energy lost to this bend over a short, bounded effort.
-          exitW = Math.min(0.9 * targetW, g.cornerEnergyJ / (2.5 * DRIVETRAIN_EFF));
-          leadPowerW += exitW;
-        }
-      }
-    }
-
-    const prevSpeed = g.speed;
-    let nextSpeed = integrateRiderSpeed(
-      g.speed,
-      leadPowerW,
-      localGrade,
-      localRadius,
-      localHeading,
-      wind,
-      0,
-      dt,
-      DEFAULT_RIDER_AERO,
-    );
-    if (g.phase === 'finished') {
-      nextSpeed = Math.max(0, nextSpeed - 1.4 * dt);
-    } else {
-      // Ease towards the upcoming envelope, but respect the apex even if it is inside the preview.
-      const preview = 1.5;
-      const cap = lineValue(sim.route, sim.route.cornerSpeed, g.leadS + nextSpeed * dt);
-      const ahead = lineValue(sim.route, sim.route.cornerSpeed, g.leadS + g.speed * preview);
-      const limit = Math.min(cap, g.speed + (ahead - g.speed) * dt / preview);
-      const cornerLimited = limit < nextSpeed;
-      nextSpeed = Math.min(nextSpeed, Math.max(g.speed - 2.8 * dt, limit));
-      if (g.phase === 'chaingang') {
-        const deltaK = 0.5 * DEFAULT_RIDER_AERO.massKg * 1.02 * (nextSpeed ** 2 - g.speed ** 2);
-        // A bend can prevent the planned exit effort. Count only actual kinetic energy
-        // changes while constrained, and work against wind or grade once clear.
-        const recovered = cornerLimited ? deltaK : Math.max(deltaK, exitW * DRIVETRAIN_EFF * dt);
-        g.cornerEnergyJ = Math.max(0, g.cornerEnergyJ - recovered);
-      }
-    }
-    g.speed = nextSpeed;
-    g.accel = dt > 0 ? (g.speed - prevSpeed) / dt : 0;
-    g.leadS = Math.min(sim.route.length - 10, g.leadS + g.speed * dt);
-
-    const rate = nextRotationRate(g, -g.fastLaneSign * g.rotationRate, g.speed, dt);
-    g.rotationRate = Math.abs(rate);
-    if (rate !== 0) g.fastLaneSign = rate > 0 ? -1 : 1;
-    g.rotationPhase = (((g.rotationPhase + rate * dt) % g.slotCount) + g.slotCount) % g.slotCount;
   }
 
   // 2. Compute 2D wake drafting for all riders
@@ -1175,12 +1233,12 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
       }
     }
   }
-  if (!sim.ergMode || p.phase === 'assembly' || p.phase === 'finished') {
-    sim.playerErgTargetW = 0;
-  } else if (slotLocked) {
-    sim.playerErgTargetW = ergTargetPower(sim.playerErgTargetW, p.powerW, _sample.grade, dt);
+  const activeErg = sim.ergMode && p.phase !== 'assembly' && p.phase !== 'finished';
+  if (activeErg && slotLocked && currentGroup) {
+    sim.playerErgTargetW = ergTargetPower(sim, currentGroup, playerCornerLimited, _sample.grade, dt);
   } else {
-    sim.playerErgTargetW = p.powerW;
+    sim.ergCorner = null;
+    sim.playerErgTargetW = activeErg ? p.powerW : 0;
   }
 }
 
@@ -1210,6 +1268,7 @@ export function skipToPlayerRollout(sim: PelotonSim): void {
 
 /** Warp directly to just before the Main Segment Start with the player's group. */
 export function skipToMainSegment(sim: PelotonSim): void {
+  sim.ergCorner = null;
   const targetS = Math.max(sim.waypoints.collectionS + 50, sim.waypoints.startS - 100);
   const g = sim.groups[(sim.player.groupId ?? sim.playerStartGroupId) - 1];
   const warmupMs = WARMUP_SPEED_KMH / 3.6;
