@@ -2,10 +2,12 @@ import './style.css';
 import gpxRaw from '../ONYVA27.gpx?raw';
 import { ActivityRecorder, downloadFitFile } from './activityExport.ts';
 import { ROUTE_ENV } from './environment.ts';
+import { onyvaCourse } from './onyvaCourse.ts';
 import {
   NEUTRAL_CADENCE_RPM,
   createPelotonSim,
   echelonTailPassSide,
+  localWindAt,
   stepPelotonSim,
 } from './peloton.ts';
 import { AIR_DENSITY, DEFAULT_RIDER_AERO, computeApparentWind } from './physics.ts';
@@ -52,7 +54,7 @@ function boot(): void {
   const route = buildRoute(points, SAMPLE_STEP_M, origin);
   applyStructures(route, ROUTE_STRUCTURES);
   const waypoints = computeWaypoints(route);
-  const sim = createPelotonSim(route, waypoints);
+  const sim = createPelotonSim(route, waypoints, { course: onyvaCourse(route) });
 
   const viewport = document.querySelector<HTMLDivElement>('#viewport')!;
   const scene = new ChaingangScene(viewport, route, waypoints, sim.riders.length);
@@ -305,7 +307,7 @@ function boot(): void {
           trainer.setErgPower(sim.playerErgTargetW, now);
         } else {
           sampleRoute(sim.route, sim.player.s, trainerSample);
-          const aw = computeApparentWind(sim.player.speed, trainerSample.heading, sim.wind);
+          const aw = computeApparentWind(sim.player.speed, trainerSample.heading, localWindAt(sim, sim.player.s));
           const gradePct = sim.player.phase === 'assembly' ? 0 : trainerSample.grade * 100;
           const cdaEff = DEFAULT_RIDER_AERO.baseCda * (1 - sim.player.draftReduction);
           const cw = 0.5 * AIR_DENSITY * cdaEff;

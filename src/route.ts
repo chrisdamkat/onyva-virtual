@@ -114,7 +114,7 @@ export function parseGpx(xml: string): GpxPoint[] {
   return points;
 }
 
-function movingAverage(values: Float64Array, half: number): Float64Array {
+export function movingAverage(values: Float64Array, half: number): Float64Array {
   const n = values.length;
   const out = new Float64Array(n);
   for (let j = 0; j < n; j++) {

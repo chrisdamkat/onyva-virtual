@@ -92,7 +92,13 @@ where $\sigma(u) = 3u^2 - 2u^3$. Road gradient $g(s) = \mathrm{d}y_{\text{road}}
 \label{sec:physics}
 
 \subsection{Apparent Wind}
-Default ambient wind is calibrated to 10-year (2015--2024) ERA5 hourly reanalysis for Eindhoven/Veldhoven ($51.45^\circ\text{N},\ 5.42^\circ\text{E}$): annual mean speed $w = 3.8\,\mathrm{m/s}$ from the prevailing southwest ($\phi_w = 225^\circ$, meteorological \emph{from} convention), adjustable live in the HUD. For a rider traveling at speed $v$ along heading $\theta$, the relative wind angle $\alpha = \phi_w - \theta$ yields headwind, crosswind (positive from rider's right), apparent airspeed, and yaw angle:
+Default ambient wind is calibrated to 10-year (2015--2024) ERA5 hourly reanalysis for Eindhoven/Veldhoven ($51.45^\circ\text{N},\ 5.42^\circ\text{E}$): annual mean speed $w_{10} = 3.8\,\mathrm{m/s}$ from the prevailing southwest ($\phi_w = 225^\circ$, meteorological \emph{from} convention). The slider sets this 10\,m reference. The HUD and force calculations use local wind at 1.2\,m, estimated by a neutral logarithmic profile with open-ground roughness length $z_0 = 0.03\,\mathrm{m}$:
+\begin{equation}
+ w(s) = w_{10}\frac{\ln(1.2/z_0)}{\ln(10/z_0)}\,E(s,\phi_w).
+\end{equation}
+On \texttt{ONYVA27}, the exposure $E$ blends left and right roadside shelter according to wind direction (forest 55\% shelter, urban 20\%). Probes 8, 16, 24 and 32\,m upwind check mapped buildings and tree crowns. We use the strongest screen rather than stacking overlapping obstacles, then average over $\pm25$\,m. These are estimates, not measured roadside winds. Other routes without shelter data use $E=1$.
+
+For a rider traveling at speed $v$ along heading $\theta$, the relative wind angle $\alpha = \phi_w - \theta$ yields headwind, crosswind (positive from rider's right), apparent airspeed, and yaw angle:
 \begin{align}
   w_{\parallel} &= w\cos\alpha, & w_{\perp} &= w\sin\alpha, \\
   v_{a,\parallel} &= v + w_{\parallel}, & v_a &= \sqrt{v_{a,\parallel}^2 + w_{\perp}^2}, & \psi &= \operatorname{atan2}(w_{\perp}, \max(0.5, v_{a,\parallel})).
@@ -205,18 +211,14 @@ linearly interpolated by $E$.
 \subsection{\texorpdfstring{$C^1$}{C1}-Smooth Stadium-Loop Rotation}
 A group of $N$ riders (nominally $N=10$, half-count $H = N/2$) rotates continuously at phase $\phi(t) \in [0, N)$ with base rate $|\dot{\phi}| = 0.10\,\mathrm{slots/s}$ in the chaingang ($0.08\,\mathrm{slots/s}$ in warm-up), scaled smoothly to zero below 2.5\,m/s. In both control modes the main-ride slots hand off every 10\,s at full rotation rate. Each rider $k$ evaluates slot phase $u = (k + \phi) \bmod N$ along a stadium loop of straight length $L = (H - 1)\cdot 2.3\,\mathrm{m}$ and turnaround span $\tau_{\text{tr}} = \min(1.25,\, 0.45 H)$ (straight span $S = H - \tau_{\text{tr}}$, longitudinal spacing $v_{\text{str}} = L / S$ in metres per slot).
 
-At the front, let $x = u - S - \tau_{\text{tr}}/2$ measure phase from the apex and $b = \min(0.5,\tau_{\text{tr}})$ be the lane-change span. The rider holds column speed until the lane change, then reverses relative velocity linearly. Integrating gives the longitudinal extension
+At the front, let $x = u - S - \tau_{\text{tr}}/2$ measure phase from the apex. Relative velocity reverses over $b=\min(0.75,\tau_{\text{tr}})$ slots. Acceleration ramps up and down over $e=b/5$ slots at either end. With $p=\max(0,b/2-|x|)$ and $q=\max(0,p-e)$, integrating this trapezoidal acceleration gives the longitudinal extension
 \begin{equation}
-  \Delta s(x) = v_{\text{str}}
-  \begin{cases}
-    \tau_{\text{tr}}/2 - |x|, & |x| \ge b/2,\\
-    \tau_{\text{tr}}/2 - b/4 - x^2/b, & |x| < b/2.
-  \end{cases}
+  \Delta s(x) = v_{\text{str}}\left(\tau_{\text{tr}}/2 - |x| - \frac{p^3-q^3}{3e(b-e)}\right).
 \end{equation}
-The peak extension is $a_{\text{ext}}=\Delta s(0)\approx 1.23\,\mathrm{m}$. The tail mirrors this as $-L-\Delta s(x)$ with $x$ measured from the rear apex. Lateral transfer follows $\tfrac12(1-\cos\pi t)$ with $t=\operatorname{clip}(1/2+x/b,0,1)$. At steady main-ride pace, the foremost rider holds advancing speed for 2.5\,s, eases across for 5\,s, then rides at receding speed for 2.5\,s before being passed. When a bend reverses the crosswind, the signed rotation rate changes by at most $0.05\,\mathrm{slots/s^2}$, taking four seconds for a full reversal. The advancing side changes as the rate crosses zero.
+The tail mirrors this as $-L-\Delta s(x)$ with $x$ measured from the rear apex. Lateral transfer follows $\tfrac12(1-\cos\pi t)$ with $t=\operatorname{clip}(1/2+x/\min(0.5,\tau_{\text{tr}}),0,1)$. At full main-ride pace the 7.5\,s speed transition surrounds the 5\,s lane change within a 10\,s handoff. When a bend reverses the crosswind, the signed rotation rate changes by at most $0.05\,\mathrm{slots/s^2}$, taking four seconds for a full reversal. The advancing side changes as the rate crosses zero.
 
 \subsection{Mass-Integrated Group Leader and AI Tracking}
-Rather than enforcing a constant cruise speed, each group's virtual leader integrates Eq.~\eqref{eq:accel} directly from a front-pull mechanical power baseline $P_{\text{calm}}(v_{\text{nom}})$ corresponding to the group's nominal calm-flat speed (e.g., 42\,km/h for Group~1). This is not a guaranteed route average. Front effort ramps gradually during rollout and over the first 400\,m of the main segment, applies a grit factor $1 + 0.012 w_\parallel + 1.5\max(0,g)$ clamped to $[0.93, 1.16]$, and allows $+15\%$ low-speed effort below $0.92\,v_{\text{nom}}$ after the ramp.
+Each group's virtual leader integrates Eq.~\eqref{eq:accel} from a calm-flat front-pull baseline. For a labelled average $V$ in km/h on \texttt{ONYVA27}, the baseline uses a cruising speed $V+1.48(V/42)^5$ in km/h, fitted to main-segment replays at 32--46\,km/h in default weather. This compensates for route losses without forcing speed or tracking a finish time. Other weather can change the average. Front effort ramps gradually during rollout and over the first 400\,m of the main segment. The effort multiplier is $1+0.22\tanh(w_\parallel/3)+\min(0.16,1.5\max(0,g))$ with wind in m/s.
 
 The pack follows a shared cubic B-spline sampled at one-metre route intervals. Lateral offsets favour the outside on entry and exit and the inside at the apex, reserving space for both columns. Riders keep right on out-and-back reversals. To avoid treating individual GPX vertices as entire bends, we estimate radius $R_d$ from the chord and heading change between $s-d$ and $s+d$. The group uses $d=15$\,m, with a shorter $d=8$\,m for steering and a local grip check. A backward pass computes the braking envelope:
 \begin{equation}
@@ -224,7 +226,7 @@ The pack follows a shared cubic B-spline sampled at one-metre route intervals. L
   \sqrt{v_{\text{cap}}(s+\delta)^2 + 2 a_{\text{brk}}\delta}\right), \quad
   a_{\text{brk}} = 0.55\,\mathrm{m/s^2}.
 \end{equation}
-The leader eases towards the envelope 1.5\,s ahead while checking the next step separately so a short apex cannot be skipped. In the main segment, braking accumulates a kinetic energy deficit $E$. After the pace ramp the extra exit effort is $\min(0.9P_{\text{target}}, E/(2.5\,\mathrm{s}\cdot\eta))$, replacing the low-speed supplement when larger. The deficit falls by the greater of kinetic energy regained and extra work delivered at the wheel, so a descent can end the effort early and a headwind cannot sustain it indefinitely.
+The leader eases towards the envelope 1.5\,s ahead while checking the next step separately so a short apex cannot be skipped. In the main segment, braking accumulates a kinetic energy deficit $E$. After the pace ramp the extra exit effort is $\min(0.9P_{\text{target}}, E/(2.5\,\mathrm{s}\cdot\eta))$, independent of wind pacing. The deficit falls by the greater of kinetic energy regained and extra work delivered at the wheel, so a descent can end the effort early and a headwind cannot sustain it indefinitely.
 
 Individual AI riders track their rotating slot target $(s_k^*, v_k^*)$ via a critically damped spring-damper ($\zeta = 3.4 / (2\sqrt{2.8}) \approx 1.01$):
 \begin{equation}
@@ -255,7 +257,7 @@ The 60 Hz physics loop is decoupled from the browser's \texttt{requestAnimationF
 \label{sec:validation}
 We benchmarked the simulator against a real 1\,Hz Strava/Garmin recording of the ride (\texttt{Onyva.gpx}, 4{,}757 exact 1.0\,s samples across the 54.20\,km main segment) by running headless Group~1 simulations (nominal 42\,km/h, SW 3.8\,m/s wind, neutral 90\,\text{rpm} ERG) on both \texttt{Onyva.gpx} and \texttt{ONYVA27.gpx}. Table~\ref{tab:validation} reports the original benchmark, before the revised cornering model.
 
-For the revised model, we matched 49 bends by location and direction rather than elapsed distance, excluding divergent sections. Across the 17 turns of at least $60^\circ$, the median minimum speed within 35\,m of the bend was 27.0\,km/h recorded and 26.8\,km/h simulated (four-second speed windows). A 60\,Hz Group~1 replay on the 51.96\,km main segment of \texttt{ONYVA27.gpx} averaged 40.43\,km/h and 287\,W. The recording is from a different route variant and a single rider.
+For the cornering revision, we matched 49 bends by location and direction rather than elapsed distance, excluding divergent sections. Across the 17 turns of at least $60^\circ$, the median minimum speed within 35\,m of the bend was 27.0\,km/h recorded and 26.8\,km/h simulated (four-second speed windows). Before wind and pace calibration a 60\,Hz Group~1 replay on the 51.96\,km main segment of \texttt{ONYVA27.gpx} averaged 40.43\,km/h and 287\,W. With local wind and calibrated effort the same replay averaged 42.00\,km/h and 298\,W in default weather. The recording is from a different route variant and a single rider.
 
 \begin{table}[t]
 \centering
@@ -285,7 +287,7 @@ Mean draft (\%) & --- & 28.3 & 28.1 \\
 On the identical 54.20\,km route, simulated duration matches reality within 12\,s (79.1 vs.\ 79.3\,min), tailwind speed peaks align within 0.4\,km/h (48.2 vs.\ 47.8\,km/h), and mean power agrees within 4.3\% (286.7 vs.\ 299.6\,W). The lower Variability Index ($1.01$ vs.\ $1.09$) and smaller 1\,s power deltas ($p_{50}=6\,\mathrm{W}$ vs.\ 33\,W) reflect the deliberate $\tau = 1.6\,\mathrm{s}$ ERG smoothing and absence of stochastic human surges, ensuring comfortable resistance tracking on physical smart trainers.
 
 \section{Limitations and Future Work}
-Current limitations include spatially uniform ambient wind (neglecting local forest wind-sheltering), homogeneous rider mass and $C_d A_0$ across virtual teammates, and deterministic rotation cadence. Web Bluetooth supports Wahoo KICKR (FTMS \texttt{0x1826}) and 4iiii crank power meters (CPS \texttt{0x1818}). Heart-rate straps (HRS \texttt{0x180D}) remain planned.
+Current limitations include estimated shelter without local gusts or wind deflection, homogeneous rider mass and $C_d A_0$ across virtual teammates, and deterministic rotation cadence. Web Bluetooth supports Wahoo KICKR (FTMS \texttt{0x1826}) and 4iiii crank power meters (CPS \texttt{0x1818}). Heart-rate straps (HRS \texttt{0x180D}) remain planned.
 
 For a single Zwift Cog, pair the KICKR CORE via \emph{Connect BLE}, switch from ERG to \emph{SIM: ROAD}, and pair the original two-button remote via \emph{Pair Click}. The Click, W/S keys and on-screen controls adjust virtual gears 1--17. Each step offsets only the trainer's FTMS simulation grade by 0.5 percentage points relative to neutral gear 9. This approximates shifting rather than changing a native trainer gear ratio. Measured watts drive the rider; the route grade and target power calculation are unchanged.
 

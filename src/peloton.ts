@@ -12,6 +12,7 @@ import {
   integrateRiderSpeed,
   requiredPowerForSpeed,
   requiredPowerWithAccel,
+  riderWind,
   type WindConfig,
 } from './physics.ts';
 import { sampleRoute, type Route, type RouteSample, type RouteWaypoints } from './route.ts';
@@ -89,9 +90,15 @@ export interface SimEventNotice {
   timeSec: number;
 }
 
+export interface CourseConditions {
+  exposureAt(s: number, fromDeg: number): number;
+  cruiseKmh(targetKmh: number): number;
+}
+
 export interface PelotonSim {
   route: RidingLine;
   waypoints: RouteWaypoints;
+  course?: CourseConditions;
   wind: WindConfig;
   /** Seconds relative to 19:00:00 (negative = before 19:00). */
   simTimeSec: number;
@@ -294,14 +301,17 @@ export function doublePacelineSlot(
     };
   }
 
-  // Hold column speed until clear, then reverse relative velocity over half a slot.
-  // Integrating that linear ramp gives a parabola tangent to both straights.
-  const turn = Math.min(0.5, trans);
+  // Ease acceleration in and out while keeping the lateral crossing inside half a slot.
+  const turn = Math.min(0.75, trans);
+  const edge = turn / 5;
   const x = phase - span - trans / 2;
-  const t = Math.max(0, Math.min(1, 0.5 + x / turn));
-  const extension = vStraight * (Math.abs(x) >= turn / 2
-    ? trans / 2 - Math.abs(x)
-    : trans / 2 - turn / 4 - x * x / turn);
+  const t = Math.max(0, Math.min(1, 0.5 + x / Math.min(0.5, trans)));
+  // Integrate the same trapezoidal acceleration for velocity and position on each half.
+  const elapsed = Math.max(0, turn / 2 - Math.abs(x));
+  const pastEdge = Math.max(0, elapsed - edge);
+  const scale = edge * (turn - edge);
+  const relativeSpeed = (1 - (elapsed ** 2 - pastEdge ** 2) / scale) * (x > 0 ? -1 : 1);
+  const extension = vStraight * (trans / 2 - Math.abs(x) - (elapsed ** 3 - pastEdge ** 3) / (3 * scale));
   const d = frontHalf ? 0 : packLength;
   const across = 0.5 - 0.5 * Math.cos(Math.PI * t);
   const left = leftLatAt(d);
@@ -309,7 +319,7 @@ export function doublePacelineSlot(
     ds: frontHalf ? extension : -packLength - extension,
     lateral: left + (rightLatAt(d) - left) * (frontHalf ? across : 1 - across),
     isAdvancing: direction * x < 0,
-    dsPerSlot: direction * vStraight * (1 - 2 * t),
+    dsPerSlot: direction * vStraight * relativeSpeed,
   };
 }
 
@@ -382,6 +392,7 @@ export function createPelotonSim(
     startGroupId?: number;
     startTimeSec?: number;
     wind?: WindConfig;
+    course?: CourseConditions;
     groupConfigs?: readonly GroupConfig[];
   },
 ): PelotonSim {
@@ -456,6 +467,7 @@ export function createPelotonSim(
   return {
     route: buildRidingLine(route),
     waypoints,
+    course: options?.course,
     wind,
     simTimeSec: startTimeSec,
     groups,
@@ -529,6 +541,10 @@ function phaseForDistance(s: number, wp: RouteWaypoints, launched: boolean): Rid
   return 'warmup';
 }
 
+export function localWindAt(sim: PelotonSim, s: number): WindConfig {
+  return riderWind(sim.wind, sim.course?.exposureAt(s, sim.wind.fromDeg) ?? 1);
+}
+
 function forecastPlayerPosition(sim: PelotonSim, powerW: number): typeof _playerPositionForecast {
   let s = sim.player.s;
   let speed = sim.player.speed;
@@ -542,7 +558,7 @@ function forecastPlayerPosition(sim: PelotonSim, powerW: number): typeof _player
       _powerForecastSample.grade,
       _powerForecastSample.radius,
       _powerForecastSample.heading,
-      sim.wind,
+      localWindAt(sim, s),
       sim.player.draftReduction,
       step,
       DEFAULT_RIDER_AERO,
@@ -614,7 +630,7 @@ function advanceSlotRider(sim: PelotonSim, rider: RiderState, accel: number, roa
     dt > 0 ? (rider.speed - prevSpeed) / dt : 0,
     road.grade,
     road.heading,
-    sim.wind,
+    localWindAt(sim, rider.prevS),
     rider.draftReduction,
   );
 }
@@ -667,7 +683,8 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
     const localHeading = _sample.heading;
     const localGrade = _sample.grade;
     const localRadius = _sample.radius;
-    const aw = computeApparentWind(Math.max(5, g.speed), localHeading, sim.wind);
+    const wind = localWindAt(sim, g.leadS);
+    const aw = computeApparentWind(Math.max(5, g.speed), localHeading, wind);
     // Wind from right (+crosswind) -> left (-1) is leeward/sheltered advancing row, right (+1) is windward receding wall
     const direction = Math.abs(aw.crosswindFromRight) > 0.6 ? Math.sign(aw.crosswindFromRight) : -g.fastLaneSign;
     const baseRate = g.phase === 'chaingang' ? ROTATION_SLOTS_PER_SEC
@@ -696,7 +713,7 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
         DEFAULT_RIDER_AERO,
       );
       const chaingangW = requiredPowerForSpeed(
-        g.config.targetKmh / 3.6,
+        (sim.course?.cruiseKmh(g.config.targetKmh) ?? g.config.targetKmh) / 3.6,
         0,
         0,
         CALM_WIND,
@@ -722,18 +739,15 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
         localGrade > 0.005
           ? Math.min(145, DEFAULT_RIDER_AERO.massKg * 9.81 * localGrade * 3.4)
           : 0;
-      const gritFactor = Math.max(
-        0.93,
-        Math.min(1.16, 1 + aw.headwind * 0.012 + Math.max(0, localGrade) * 1.5),
-      );
+      // Riders take on part of the headwind load and ease off with a tailwind.
+      const windEffort = 0.22 * Math.tanh(aw.headwind / 3);
+      const climbEffort = Math.min(0.16, Math.max(0, localGrade) * 1.5);
       if (g.speed <= 18.5) {
-        leadPowerW = (targetW + climbAddW) * gritFactor;
+        leadPowerW = (targetW + climbAddW) * (1 + windEffort + climbEffort);
         if (g.phase === 'chaingang' && g.leadS >= sim.waypoints.startS + 400) {
-          // Keep the existing low-speed effort in headwinds and on climbs.
-          const lowSpeedW = g.speed < (g.config.targetKmh / 3.6) * 0.92 ? leadPowerW * 0.15 : 0;
           // Recover the kinetic energy lost to this bend over a short, bounded effort.
           exitW = Math.min(0.9 * targetW, g.cornerEnergyJ / (2.5 * DRIVETRAIN_EFF));
-          leadPowerW += Math.max(lowSpeedW, exitW);
+          leadPowerW += exitW;
         }
       }
     }
@@ -745,7 +759,7 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
       localGrade,
       localRadius,
       localHeading,
-      sim.wind,
+      wind,
       0,
       dt,
       DEFAULT_RIDER_AERO,
@@ -785,7 +799,7 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
       continue;
     }
     sampleRoute(sim.route, r.s, _sample);
-    r.draftReduction = computeDraftReduction(i, sim.riders, _sample.heading, sim.wind);
+    r.draftReduction = computeDraftReduction(i, sim.riders, _sample.heading, localWindAt(sim, r.s));
   }
 
   // 3. Step AI riders with critically damped slot tracking (zero bunching/oscillation)
@@ -860,6 +874,7 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
     sim.playerHoldPowerW = null;
   } else {
     sampleRoute(sim.route, p.s, _sample);
+    const playerWind = localWindAt(sim, p.s);
 
     // Power & mechanical paceline/echelon positioning (no manual steering)
     let targetLat = 0.45; // Solo default: right-of-center
@@ -939,7 +954,7 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
           const smoothGroupAccel = Math.max(-0.55, Math.min(0.55, currentGroup.accel));
           const paceHoldW = requiredPowerWithAccel(
             currentGroup.speed, smoothGroupAccel, _sample.grade, _sample.heading,
-            sim.wind, p.draftReduction, DEFAULT_RIDER_AERO,
+            playerWind, p.draftReduction, DEFAULT_RIDER_AERO,
           );
           if (sim.ergMode) {
             rawHoldW = paceHoldW;
@@ -954,12 +969,13 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
             const correctionAccel = positionMismatchM / (POSITION_TARGET_FORECAST_SEC ** 2);
 
             sampleRoute(sim.route, playerForecast.s, _powerForecastSample);
+            const forecastWind = localWindAt(sim, playerForecast.s);
             const baselinePowerW = requiredPowerWithAccel(
               playerForecast.speed,
               smoothGroupAccel,
               _powerForecastSample.grade,
               _powerForecastSample.heading,
-              sim.wind,
+              forecastWind,
               p.draftReduction,
               DEFAULT_RIDER_AERO,
             );
@@ -968,7 +984,7 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
               smoothGroupAccel + correctionAccel,
               _powerForecastSample.grade,
               _powerForecastSample.heading,
-              sim.wind,
+              forecastWind,
               p.draftReduction,
               DEFAULT_RIDER_AERO,
             );
@@ -988,7 +1004,7 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
               currentGroup.speed,
               _sample.grade,
               _sample.heading,
-              sim.wind,
+              playerWind,
               p.draftReduction,
               DEFAULT_RIDER_AERO,
             ) + accelFeedforwardW;
@@ -1006,7 +1022,7 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
           _sample.grade,
           _sample.radius,
           _sample.heading,
-          sim.wind,
+          playerWind,
           p.draftReduction,
           dt,
           DEFAULT_RIDER_AERO,
@@ -1040,7 +1056,7 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
                 matchSpeed,
                 _sample.grade,
                 _sample.heading,
-                sim.wind,
+                playerWind,
                 p.draftReduction,
                 DEFAULT_RIDER_AERO,
               ),
@@ -1061,7 +1077,7 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
           soloCruiseMs,
           _sample.grade,
           _sample.heading,
-          sim.wind,
+          playerWind,
           p.draftReduction,
           DEFAULT_RIDER_AERO,
         );
@@ -1081,7 +1097,7 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
         _sample.grade,
         _sample.radius,
         _sample.heading,
-        sim.wind,
+        playerWind,
         p.draftReduction,
         dt,
         DEFAULT_RIDER_AERO,
@@ -1209,7 +1225,7 @@ export function skipToMainSegment(sim: PelotonSim): void {
       grp.speed = warmupMs;
       grp.phase = phaseForDistance(grp.leadS, sim.waypoints, true);
       sampleRoute(sim.route, grp.leadS, _sample);
-      const aw = computeApparentWind(warmupMs, _sample.heading, sim.wind);
+      const aw = computeApparentWind(warmupMs, _sample.heading, localWindAt(sim, grp.leadS));
       if (aw.crosswindFromRight > 0.6) grp.fastLaneSign = -1;
       else if (aw.crosswindFromRight < -0.6) grp.fastLaneSign = 1;
       const vaLong = Math.max(2.0, warmupMs + aw.headwind);
@@ -1269,7 +1285,7 @@ function chasePower(sim: PelotonSim, chase: { group: GroupState; gapM: number },
   // Aim above pack pace, tapering the speed advantage as the rear wheel approaches.
   const speed = chase.group.speed + Math.max(0.6, Math.min(1.5, chase.gapM / 25));
   const accel = Math.max(0, Math.min(0.25, (speed - sim.player.speed) / 8));
-  return requiredPowerWithAccel(speed, accel, sample.grade, sample.heading, sim.wind,
+  return requiredPowerWithAccel(speed, accel, sample.grade, sample.heading, localWindAt(sim, sim.player.s),
     sim.player.draftReduction, DEFAULT_RIDER_AERO);
 }
 

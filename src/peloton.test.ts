@@ -7,8 +7,10 @@ import {
   echelonTailPassSide,
   echelonLateralForOffset,
   findChaseGroup,
+  localWindAt,
   stepPelotonSim,
 } from './peloton.ts';
+import { onyvaCourse } from './onyvaCourse.ts';
 import { DEFAULT_RIDER_AERO, DRIVETRAIN_EFF, integrateRiderSpeed, requiredPowerForSpeed } from './physics.ts';
 import { bikeCornering, buildRidingLine } from './ridingLine.ts';
 import { buildRoute, sampleRoute, type GpxPoint } from './route.ts';
@@ -53,7 +55,9 @@ describe('double paceline & multi-group simulation', () => {
   it('detects the tail rider passing a player who is riding in the same echelon', () => {
     const route = makeStraightRoute(15);
     const waypoints = { collectionS: 500, startS: 900, finishS: 12000 };
-    const sim = createPelotonSim(route, waypoints, { startGroupId: 1, startTimeSec: 0 });
+    const sim = createPelotonSim(route, waypoints, {
+      startGroupId: 1, startTimeSec: 0, wind: { speedMs: 6, fromDeg: 225 },
+    });
     const group = sim.groups[0];
     let passingSide: 'left' | 'right' | null = null;
 
@@ -354,7 +358,7 @@ describe('double paceline & multi-group simulation', () => {
     expect(sim.player.s).toBeGreaterThan(g.tailS - 1.5);
   });
 
-  it('keeps a steady exposed pull before each ten-second handoff at unchanged group pace', () => {
+  it('eases into each ten-second handoff after a steady exposed pull at unchanged group pace', () => {
     const sim = createPelotonSim(makeStraightRoute(6), { collectionS: 100, startS: 500, finishS: 5500 }, {
       startTimeSec: 0, wind: { speedMs: 0, fromDeg: 0 }, groupConfigs: DEFAULT_GROUP_CONFIGS.slice(0, 1),
     });
@@ -366,6 +370,8 @@ describe('double paceline & multi-group simulation', () => {
     let leader = sim.riders.reduce((a, b) => a.s > b.s ? a : b);
     let takeover = -1;
     let maxPowerError = 0;
+    const power: number[] = [];
+    let maxHalfSecondChange = 0;
     let maxAccel = 0;
     let maxHandoffGap = 0;
     for (let i = 0; i < 110 / dt; i++) {
@@ -380,7 +386,9 @@ describe('double paceline & multi-group simulation', () => {
         leader = first;
         takeover = i;
       }
-      if (takeover >= 0 && (i - takeover) * dt < 2.4) {
+      power.push(sim.player.powerW);
+      if (i >= 30) maxHalfSecondChange = Math.max(maxHalfSecondChange, Math.abs(power[i] - power[i - 30]));
+      if (takeover >= 0 && (i - takeover) * dt < 1.2) {
         const exposedW = requiredPowerForSpeed(leader.speed, 0, 0, sim.wind, 0);
         maxPowerError = Math.max(maxPowerError, Math.abs(leader.powerW - exposedW));
         expect(leader.speed).toBeGreaterThan(group.speed);
@@ -396,7 +404,8 @@ describe('double paceline & multi-group simulation', () => {
     }
     expect(pulls.size).toBe(sim.riders.length);
     expect(maxPowerError).toBeLessThan(2);
-    expect(maxAccel).toBeLessThan(0.12);
+    expect(maxHalfSecondChange).toBeLessThan(40);
+    expect(maxAccel).toBeLessThan(0.1);
     expect(maxHandoffGap).toBeLessThan(2.5);
     expect((group.leadS - startS) / 110 * 3.6).toBeCloseTo(42, 2);
   });
@@ -416,7 +425,7 @@ describe('double paceline & multi-group simulation', () => {
       const before = sim.riders.map(r => r.speed);
       stepPelotonSim(sim, dt);
       sim.riders.forEach((r, j) => {
-        const steadyW = requiredPowerForSpeed((before[j] + r.speed) / 2, 0, 0, sim.wind, r.draftReduction);
+        const steadyW = requiredPowerForSpeed((before[j] + r.speed) / 2, 0, 0, localWindAt(sim, r.prevS), r.draftReduction);
         const workJ = (r.powerW - steadyW) * DRIVETRAIN_EFF * dt;
         const deltaK = 0.5 * DEFAULT_RIDER_AERO.massKg * 1.02 * (r.speed ** 2 - before[j] ** 2);
         maxErrorJ = Math.max(maxErrorJ, Math.abs(workJ - deltaK));
@@ -432,6 +441,39 @@ describe('double paceline & multi-group simulation', () => {
     expect(rearWorkJ).toBeGreaterThan(0);
     expect(maxErrorJ).toBeLessThan(0.01);
     expect(minClearance).toBeGreaterThan(1.3);
+  });
+
+  it('reduces wind at rider height and blends shelter only from the upwind verge', () => {
+    // Northbound at the one-sided woodland, isolated from the surveyed structures.
+    const route = makeStraightRoute(38);
+    route.x.fill(50000);
+    const sim = createPelotonSim(route, { collectionS: 100, startS: 500, finishS: 37500 }, {
+      course: onyvaCourse(route), wind: { speedMs: 4, fromDeg: 90 },
+    });
+    const woods = localWindAt(sim, 36700).speedMs;
+    sim.wind.fromDeg = 270;
+    const edge = localWindAt(sim, 36600).speedMs;
+    const open = localWindAt(sim, 36700).speedMs;
+    expect(woods).toBeLessThan(edge);
+    expect(edge).toBeLessThan(open);
+    expect(open).toBeGreaterThan(2);
+    expect(open).toBeLessThan(3);
+    sim.wind.speedMs = 0;
+    expect(localWindAt(sim, 36700).speedMs).toBe(0);
+  });
+
+  it('does not switch effort abruptly at 92% of group pace', () => {
+    const sim = createPelotonSim(makeStraightRoute(6), { collectionS: 100, startS: 500, finishS: 5500 }, {
+      startTimeSec: 0, wind: { speedMs: 4, fromDeg: 0 }, groupConfigs: DEFAULT_GROUP_CONFIGS.slice(0, 1),
+    });
+    advanceSimTime(sim, 180);
+    const group = sim.groups[0];
+    const accel = (fraction: number) => {
+      group.speed = group.config.targetKmh / 3.6 * fraction;
+      stepPelotonSim(sim, 1 / 60);
+      return group.accel;
+    };
+    expect(Math.abs(accel(0.9199) - accel(0.9201))).toBeLessThan(0.001);
   });
 
   it('releases climbing load while still powering the actual acceleration downhill', () => {

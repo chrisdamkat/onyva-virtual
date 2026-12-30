@@ -1,5 +1,5 @@
 export interface WindConfig {
-  /** Wind speed at rider height / 10 m proxy, m/s. */
+  /** Wind speed in m/s. Weather settings are at 10 m; force calculations take local wind. */
   speedMs: number;
   /** Meteorological FROM direction in degrees (0 = N, 90 = E, 180 = S, 225 = SW, 270 = W). */
   fromDeg: number;
@@ -49,6 +49,13 @@ export const PELOTON_CORNER_MU = 0.30;
 export const MAX_DRAFT_REDUCTION = 0.48;
 
 const DEG = Math.PI / 180;
+
+// Neutral logarithmic wind profile over open ground (roughness length 3 cm).
+const RIDER_WIND_FACTOR = Math.log(1.2 / 0.03) / Math.log(10 / 0.03);
+
+export function riderWind(weather: WindConfig, exposure: number): WindConfig {
+  return { speedMs: weather.speedMs * RIDER_WIND_FACTOR * exposure, fromDeg: weather.fromDeg };
+}
 
 /** Compute headwind, crosswind, apparent airspeed, and yaw angle for a rider. */
 export function computeApparentWind(

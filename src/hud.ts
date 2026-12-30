@@ -17,6 +17,7 @@ import {
   findApproachingGroup,
   findChaseGroup,
   formatEventClock,
+  localWindAt,
   selectStartGroup,
   setGroupTargetSpeed,
   skipToMainSegment,
@@ -173,7 +174,7 @@ export class ChaingangHud {
               <input id="rng-group-speed" type="range" min="26" max="48" step="1" value="42" />
             </div>
             <div>
-              <label><span>Wind Speed</span><span id="lbl-wind-speed">${sim.wind.speedMs.toFixed(1)} m/s</span></label>
+              <label><span>Wind at 10 m</span><span id="lbl-wind-speed">${sim.wind.speedMs.toFixed(1)} m/s</span></label>
               <input id="rng-wind-speed" type="range" min="0" max="12" step="0.2" value="${sim.wind.speedMs}" />
             </div>
             <div>
@@ -255,7 +256,7 @@ export class ChaingangHud {
             </div>
           </div>
           <div class="metric-sub" id="hud-location-info" style="color:#e2e8f0;font-weight:600;">Eindhoven</div>
-          <div class="metric-sub" id="hud-wind-info">Wind: SW 3.8 m/s</div>
+          <div class="metric-sub" id="hud-wind-info">Local wind</div>
         </div>
 
         <div class="bottom-center-col">
@@ -790,10 +791,11 @@ export class ChaingangHud {
     const extraPart = loc.nearbyWater ? ` · ${loc.nearbyWater}` : ` · ${biomeLabel[loc.biome]}`;
     this.locationInfoEl.textContent = `${loc.town}${roadPart}${extraPart}`;
 
-    const aw = computeApparentWind(p.speed, this.sample.heading, sim.wind);
+    const wind = localWindAt(sim, p.s);
+    const aw = computeApparentWind(p.speed, this.sample.heading, wind);
     const headSign = aw.headwind >= 0 ? 'Head' : 'Tail';
     const crossDir = aw.crosswindFromRight >= 0 ? 'R→L' : 'L→R';
-    this.windInfoEl.textContent = `Wind ${compassLabel(sim.wind.fromDeg)} ${sim.wind.speedMs.toFixed(1)} m/s · ${headSign} ${Math.abs(aw.headwind).toFixed(1)} · Cross ${Math.abs(aw.crosswindFromRight).toFixed(1)} (${crossDir})`;
+    this.windInfoEl.textContent = `Local ${compassLabel(wind.fromDeg)} ${wind.speedMs.toFixed(1)} m/s · ${headSign} ${Math.abs(aw.headwind).toFixed(1)} · Cross ${Math.abs(aw.crosswindFromRight).toFixed(1)} (${crossDir})`;
 
     if (this.radarPanelEl.getClientRects().length > 0) {
       this.drawRadar(sim, aw.crosswindFromRight, aw.headwind);
@@ -1101,8 +1103,9 @@ export class ChaingangHud {
     }
 
     // Wind direction indicator badge in top-left corner of the map (shows direction air blows TO)
-    if (sim.wind.speedMs > 0.1) {
-      const fromRad = (sim.wind.fromDeg * Math.PI) / 180;
+    const wind = localWindAt(sim, sim.player.s);
+    if (wind.speedMs > 0.1) {
+      const fromRad = (wind.fromDeg * Math.PI) / 180;
       const rel = this.minimapMode === 'local' ? fromRad - heading : fromRad;
       const wx = -Math.sin(rel);
       const wy = Math.cos(rel);
@@ -1147,7 +1150,7 @@ export class ChaingangHud {
       ctx.font = 'bold 9px system-ui, sans-serif';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'top';
-      ctx.fillText(`${sim.wind.speedMs.toFixed(1)}`, cx, cy + r + 2);
+      ctx.fillText(`${wind.speedMs.toFixed(1)}`, cx, cy + r + 2);
     }
   }
 
