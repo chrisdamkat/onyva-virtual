@@ -730,7 +730,7 @@ export class ChaingangHud {
       if (sim.ergMode && p.phase !== 'assembly') {
         const cadDiff = sim.playerTargetCadenceRpm - NEUTRAL_CADENCE_RPM;
         const cadSign = cadDiff >= 0 ? '+' : '';
-        this.wkgValEl.textContent = `${(p.powerW / riderKg).toFixed(2)} W/kg · ERG ${Math.round(sim.playerErgBaseW)}W (${cadSign}${cadDiff} rpm)`;
+        this.wkgValEl.textContent = `${(p.powerW / riderKg).toFixed(2)} W/kg · ERG ${Math.round(sim.playerErgTargetW)}W (${cadSign}${cadDiff} rpm)`;
       } else {
         this.wkgValEl.textContent = `${(p.powerW / riderKg).toFixed(2)} W/kg`;
       }

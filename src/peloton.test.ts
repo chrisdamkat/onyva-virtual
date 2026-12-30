@@ -9,7 +9,8 @@ import {
   findChaseGroup,
   stepPelotonSim,
 } from './peloton.ts';
-import { buildRoute, type GpxPoint } from './route.ts';
+import { DEFAULT_RIDER_AERO, DRIVETRAIN_EFF, integrateRiderSpeed, requiredPowerForSpeed } from './physics.ts';
+import { buildRoute, sampleRoute, type GpxPoint } from './route.ts';
 
 function makeStraightRoute(lengthKm = 15): ReturnType<typeof buildRoute> {
   const pts: GpxPoint[] = [];
@@ -234,7 +235,7 @@ describe('double paceline & multi-group simulation', () => {
     expect(simTail.groups[0].speed * 3.6).toBeGreaterThan(simHead.groups[0].speed * 3.6 + 8);
 
     // Calm wind: approach the 90-degree corner at s=3000 m, verify slowdown at apex, speedup after,
-    // AND verify the player stays cleanly inside the peloton (never gaps off the front) with smooth power
+    // AND verify the player stays inside the peloton with a smooth trainer command.
     const simCorner = createPelotonSim(route, wp, {
       startGroupId: 1,
       startTimeSec: 0,
@@ -257,9 +258,9 @@ describe('double paceline & multi-group simulation', () => {
       if (s > 2500 && s < 3600) {
         maxAheadOfFront = Math.max(maxAheadOfFront, simCorner.player.s - g.frontS);
         if (prevPower > 0) {
-          maxPowerJump = Math.max(maxPowerJump, Math.abs(simCorner.player.powerW - prevPower));
+          maxPowerJump = Math.max(maxPowerJump, Math.abs(simCorner.playerErgTargetW - prevPower));
         }
-        prevPower = simCorner.player.powerW;
+        prevPower = simCorner.playerErgTargetW;
       }
     }
     expect(speedBefore).toBeGreaterThan(40);
@@ -293,7 +294,37 @@ describe('double paceline & multi-group simulation', () => {
     expect(sim.player.s).toBeGreaterThan(g.tailS - 1.5);
   });
 
-  it('releases neutral ERG load promptly after a short bridge crest at main group pace', () => {
+  it('accounts for kinetic energy through both turns of a tailwind rotation', () => {
+    const sim = createPelotonSim(makeStraightRoute(6), { collectionS: 100, startS: 500, finishS: 5500 }, {
+      startTimeSec: 0, wind: { speedMs: 3.8, fromDeg: 180 }, groupConfigs: DEFAULT_GROUP_CONFIGS.slice(0, 1),
+    });
+    advanceSimTime(sim, 200);
+    const p = sim.player;
+    const dt = 1 / 60;
+    let frontWorkJ = 0;
+    let rearWorkJ = 0;
+    let maxErrorJ = 0;
+    let minClearance = Infinity;
+    for (let i = 0; i < 62.5 / dt; i++) {
+      const before = p.speed;
+      stepPelotonSim(sim, dt);
+      const steadyW = requiredPowerForSpeed((before + p.speed) / 2, 0, 0, sim.wind, p.draftReduction);
+      const workJ = (p.powerW - steadyW) * DRIVETRAIN_EFF * dt;
+      const deltaK = 0.5 * DEFAULT_RIDER_AERO.massKg * 1.02 * (p.speed ** 2 - before ** 2);
+      maxErrorJ = Math.max(maxErrorJ, Math.abs(workJ - deltaK));
+      if (p.s >= sim.groups[0].frontS) frontWorkJ += workJ;
+      if (p.s <= sim.groups[0].tailS) rearWorkJ += workJ;
+      for (const r of sim.riders) {
+        if (r !== p) minClearance = Math.min(minClearance, Math.hypot(p.s - r.s, p.lateral - r.lateral));
+      }
+    }
+    expect(frontWorkJ).toBeLessThan(0);
+    expect(rearWorkJ).toBeGreaterThan(0);
+    expect(maxErrorJ).toBeLessThan(0.01);
+    expect(minClearance).toBeGreaterThan(1.3);
+  });
+
+  it('releases climbing load while still powering the actual acceleration downhill', () => {
     const route = makeStraightRoute(5);
     const crest = 1600;
     for (let i = 0; i < route.grade.length; i++) {
@@ -306,11 +337,20 @@ describe('double paceline & multi-group simulation', () => {
     const p = sim.player;
     for (let i = 0; i < 15000 && p.s < crest; i++) stepPelotonSim(sim, 1 / 60);
     expect(p.s).toBeGreaterThanOrEqual(crest);
-    expect(p.powerW).toBeGreaterThan(300);
-    for (let i = 0; i < 120; i++) stepPelotonSim(sim, 1 / 60);
-    expect(p.powerW).toBeLessThan(100);
-    for (let i = 0; i < 120; i++) stepPelotonSim(sim, 1 / 60);
-    expect(p.powerW).toBeLessThan(30);
+    const crestTargetW = sim.playerErgTargetW;
+    const sample = { x: 0, z: 0, ele: 0, ground: 0, heading: 0, grade: 0, radius: 0 };
+    const dt = 1 / 60;
+    for (let i = 0; i < 240; i++) {
+      sampleRoute(route, p.s, sample);
+      const before = p.speed;
+      stepPelotonSim(sim, dt);
+      // Applying the calculated power should reproduce the slot's speed change.
+      const mid = (before + p.speed) / 2;
+      const next = integrateRiderSpeed(mid, p.powerW, sample.grade, sample.radius, sample.heading,
+        sim.wind, p.draftReduction, dt);
+      expect(next - mid).toBeCloseTo(p.speed - before, 6);
+    }
+    expect(sim.playerErgTargetW).toBeLessThan(crestTargetW);
   });
 
   it('maintains realistic climbing speed (~18-24 km/h) and avoids downhill power spikes over an overpass during warmup', () => {

@@ -302,8 +302,7 @@ function boot(): void {
       }
       if (t.hasControl) {
         if (sim.ergMode) {
-          const ergW = sim.player.phase === 'assembly' || sim.player.phase === 'finished' ? 0 : sim.player.powerW;
-          trainer.setErgPower(ergW, now);
+          trainer.setErgPower(sim.playerErgTargetW, now);
         } else {
           sampleRoute(route, sim.player.s, trainerSample);
           const aw = computeApparentWind(sim.player.speed, trainerSample.heading, sim.wind);

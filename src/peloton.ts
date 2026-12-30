@@ -102,8 +102,8 @@ export interface PelotonSim {
   ergMode: boolean;
   /** Target cadence in ERG mode (90 rpm = neutral; higher surges, lower eases/drops). */
   playerTargetCadenceRpm: number;
-  /** Latest computed ERG base wattage before cadence modulation. */
-  playerErgBaseW: number;
+  /** Trainer command, separate from the mechanical watts used for ride metrics. */
+  playerErgTargetW: number;
   /** Non-ERG power guidance for holding group pace/position or chasing. */
   playerHoldPowerW: number | null;
   /** Manual power target when ergMode is false. */
@@ -481,7 +481,7 @@ export function createPelotonSim(
     playerStartGroupId: startGroupId,
     ergMode: true,
     playerTargetCadenceRpm: NEUTRAL_CADENCE_RPM,
-    playerErgBaseW: 0,
+    playerErgTargetW: 0,
     playerHoldPowerW: null,
     playerTargetPowerW: 250,
     notice: { text: 'Assembling at Collection Point — Rollout at 19:00', timeSec: startTimeSec },
@@ -603,6 +603,12 @@ function forecastGroupSlotPosition(sim: PelotonSim, group: GroupState, slotIndex
     smoothRoadHalfWidthAt(ROAD_PROFILE, leadS),
   );
   return leadS + slot.ds;
+}
+
+function ergTargetPower(previousW: number, watts: number, grade: number, dt: number): number {
+  const targetW = Math.min(720, watts);
+  const tau = grade < 0 && targetW < previousW ? 0.45 : 1.6;
+  return previousW + (targetW - previousW) * Math.min(1, dt / tau);
 }
 
 /** Advance simulation by dt seconds (fixed timestep, e.g. 1/60 s). */
@@ -783,6 +789,8 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
   }
 
   // 3. Step AI riders with critically damped slot tracking (zero bunching/oscillation)
+  // In ERG the whole formation, including the player, tracks slots already advanced by dt.
+  const slotLeadTime = sim.ergMode ? dt : 0;
   for (const g of sim.groups) {
     g.frontS = -Infinity;
     g.tailS = Infinity;
@@ -825,7 +833,7 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
     const desiredV = Math.max(0, g.speed + slotVelMs);
 
     // Critically damped spring-damper: zeta = 3.4 / (2 * sqrt(2.8)) ~= 1.01
-    const errS = targetS - r.s;
+    const errS = targetS - (r.s + r.speed * slotLeadTime);
     const accel = Math.max(-4.0, Math.min(2.8, 2.8 * errS + 3.4 * (desiredV - r.speed)));
     r.speed = Math.max(0, r.speed + accel * dt);
     r.s = Math.min(sim.route.length - 5, r.s + r.speed * dt);
@@ -857,6 +865,7 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
   // 4. Step Player rider
   const p = sim.player;
   const currentGroup = p.groupId !== null ? sim.groups[p.groupId - 1] : null;
+  let slotLocked = false;
 
   if (currentGroup && !currentGroup.launched) {
     // Waiting at collection point
@@ -887,55 +896,29 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
       const slotVelMs = slot.dsPerSlot * baseRotRate * speedScale;
       const slotTargetS = currentGroup.leadS + slot.ds;
       const slotDesiredV = Math.max(0, currentGroup.speed + slotVelMs);
-      const nearNeutral = sim.ergMode && Math.abs(cadDelta) <= 3;
+      slotLocked = sim.ergMode && Math.abs(cadDelta) <= 3;
 
-      if (nearNeutral) {
+      if (slotLocked) {
         // Critically damped slot-coupled ERG (zeta ~= 1.02 -> zero oscillation or brake-switch chatter).
-        // ERG follows local road load plus a smoothed contribution from slot acceleration.
         sim.playerLine = slot.isAdvancing ? 'fast' : 'slow';
         targetLat = slot.lateral;
 
-        const errS = slotTargetS + cadDelta * 0.25 - p.s;
+        const errS = slotTargetS + cadDelta * 0.25 - (p.s + p.speed * slotLeadTime);
         const errV = slotDesiredV - p.speed;
         const accel = Math.max(-3.5, Math.min(2.2, 2.0 * errS + 2.9 * errV));
-        p.speed = Math.max(0, p.speed + accel * dt);
+        const prevSpeed = p.speed;
+        p.speed = Math.max(0, prevSpeed + accel * dt);
         p.s = Math.min(sim.route.length - 5, p.s + p.speed * dt);
 
-        const steadyW = requiredPowerForSpeed(
-          p.speed,
+        // Midpoint speed makes inertial work exactly equal to the change in kinetic energy.
+        p.powerW = requiredPowerWithAccel(
+          (prevSpeed + p.speed) / 2,
+          dt > 0 ? (p.speed - prevSpeed) / dt : 0,
           _sample.grade,
           _sample.heading,
           sim.wind,
           p.draftReduction,
-          DEFAULT_RIDER_AERO,
         );
-        // Allow real corner braking (coasting) & corner-exit surges while keeping KICKR-friendly ERG smoothness.
-        let physicalW: number;
-        if (currentGroup.accel < -0.45 && accel < -0.25) {
-          // Braking into a corner: ease off the pedals
-          physicalW = 0;
-        } else {
-          // The front accelerates over a crest before the rider. Fade positive slot
-          // corrections out by -3% grade, retaining local road load and braking.
-          const accelWeight = accel > 0 ? Math.max(0, Math.min(1, 1 + _sample.grade / 0.03)) : 1;
-          const smoothAccel = Math.max(-0.55, Math.min(0.55, accel)) * accelWeight;
-          const netW = requiredPowerWithAccel(
-            p.speed,
-            smoothAccel,
-            _sample.grade,
-            _sample.heading,
-            sim.wind,
-            p.draftReduction,
-            DEFAULT_RIDER_AERO,
-          );
-          physicalW = Math.max(0, Math.min(720, netW + cadDelta * CADENCE_MOD_W_PER_RPM));
-        }
-        sim.playerErgBaseW = steadyW;
-
-        // Release downhill load faster before the trainer's own mechanical smoothing.
-        const release = _sample.grade < 0 && physicalW < p.powerW;
-        const alpha = Math.min(1, dt / (release ? 0.45 : 1.6));
-        p.powerW += (physicalW - p.powerW) * alpha;
         sim.playerHoldPowerW = p.powerW;
 
         const latErr = targetLat - p.lateral;
@@ -1048,13 +1031,11 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
               p.draftReduction,
               DEFAULT_RIDER_AERO,
             ) + accelFeedforwardW;
-          sim.playerErgBaseW = baseW;
           const cadScale = cadDelta > 0 ? 8.0 : CADENCE_MOD_W_PER_RPM;
           targetPowerW = Math.max(0, Math.min(850, baseW + cadDelta * cadScale));
           const alpha = Math.min(1, dt / 0.75);
           p.powerW += (targetPowerW - p.powerW) * alpha;
         } else {
-          sim.playerErgBaseW = 0;
           p.powerW = sim.playerTargetPowerW;
         }
 
@@ -1126,7 +1107,6 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
           p.draftReduction,
           DEFAULT_RIDER_AERO,
         );
-        sim.playerErgBaseW = baseW;
         const targetW =
           p.phase === 'finished'
             ? 0
@@ -1134,7 +1114,6 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
         const alpha = Math.min(1, dt / 0.8);
         p.powerW += (targetW - p.powerW) * alpha;
       } else {
-        sim.playerErgBaseW = 0;
         p.powerW = sim.playerTargetPowerW;
       }
 
@@ -1222,6 +1201,13 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
         }
       }
     }
+  }
+  if (!sim.ergMode || p.phase === 'assembly' || p.phase === 'finished') {
+    sim.playerErgTargetW = 0;
+  } else if (slotLocked) {
+    sim.playerErgTargetW = ergTargetPower(sim.playerErgTargetW, p.powerW, _sample.grade, dt);
+  } else {
+    sim.playerErgTargetW = p.powerW;
   }
 }
 
