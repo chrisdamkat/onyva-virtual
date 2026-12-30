@@ -46,6 +46,6 @@ export function onyvaCourse(route: Route): CourseConditions {
       return exposure[i] + (exposure[Math.ceil(index)] - exposure[i]) * (index - i);
     },
     // Calm cruising effort fitted to main-segment replays at 32-46 km/h in the default weather.
-    cruiseKmh: target => target + 1.48 * (target / 42) ** 5,
+    cruiseKmh: target => target + 1.62 * (target / 42) ** 5,
   };
 }

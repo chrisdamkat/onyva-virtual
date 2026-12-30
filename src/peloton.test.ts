@@ -332,6 +332,7 @@ describe('double paceline & multi-group simulation', () => {
     let maxAheadOfFront = -Infinity;
     let maxPowerJump = 0;
     let prevPower = 0;
+    const exitPower: number[] = [];
     for (let i = 0; i < 4500; i++) {
       stepPelotonSim(simCorner, 0.1);
       const g = simCorner.groups[0];
@@ -341,6 +342,7 @@ describe('double paceline & multi-group simulation', () => {
       if (s >= 2940 && !approachKmh) approachKmh = kmh;
       if (s > 2800 && s < 3000) peakBraking = Math.max(peakBraking, -g.accel);
       if (s > 2960 && s < 3040) minCornerSpeed = Math.min(minCornerSpeed, kmh);
+      if (s > 2960 && s < 3060) exitPower.push(simCorner.player.powerW);
       if (s >= 3060 && !exitKmh) exitKmh = kmh;
       if (s > 3400 && s < 3600) speedAfter = Math.max(speedAfter, kmh);
       if (s > 2500 && s < 3600) {
@@ -356,6 +358,8 @@ describe('double paceline & multi-group simulation', () => {
     expect(peakBraking).toBeLessThan(0.8);
     expect(minCornerSpeed).toBeGreaterThan(21);
     expect(minCornerSpeed).toBeLessThan(speedBefore - 7);
+    // At 10 Hz, check the actual one-second rise, not the filtered trainer command.
+    expect(Math.max(...exitPower.slice(10).map((w, i) => w - exitPower[i]))).toBeLessThan(350);
     expect(exitKmh).toBeGreaterThan(37);
     expect(speedAfter).toBeGreaterThan(minCornerSpeed + 7);
     expect(speedAfter).toBeLessThan(speedBefore + 0.5);
