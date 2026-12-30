@@ -68,7 +68,10 @@ export interface GroupState {
   speed: number;
   /** Current longitudinal acceleration of the group leader (m/s^2). */
   accel: number;
+  cornerEnergyJ: number; // kinetic energy still to recover after braking
   rotationPhase: number; // continuous slot phase for double paceline
+  rotationRate: number; // current magnitude in slots/s along fastLaneSign
+  targetRotationRate: number; // signed, positive when the left column should advance
   slotCount: number; // active number of riders in this group
   fastLaneSign: -1 | 1; // -1 = left lane advances (wind from left/calm), +1 = right lane advances (wind from right)
   /** Smoothed leeward wake slope (dLat / dsBehind) for echelon formation. */
@@ -395,7 +398,10 @@ export function createPelotonSim(
       leadS: stageS,
       speed: 0,
       accel: 0,
+      cornerEnergyJ: 0,
       rotationPhase: 0,
+      rotationRate: 0,
+      targetRotationRate: 0,
       slotCount: RIDERS_PER_GROUP,
       fastLaneSign: -1,
       wakeSlope: 0,
@@ -549,26 +555,28 @@ function forecastPlayerPosition(sim: PelotonSim, powerW: number): typeof _player
   return _playerPositionForecast;
 }
 
+function nextRotationRate(group: GroupState, rate: number, speed: number, dt: number): number {
+  if (group.phase === 'finished') return 0;
+  const target = group.targetRotationRate * Math.min(1, Math.max(0, (speed - 2.5) / 4));
+  // A bend can switch the windward side. Take four seconds to reverse at full pace.
+  const change = 2 * ROTATION_SLOTS_PER_SEC * dt / 4;
+  return rate + Math.max(-change, Math.min(change, target - rate));
+}
+
 function forecastGroupSlotPosition(sim: PelotonSim, group: GroupState, slotIndex: number): number {
   let leadS = group.leadS;
   let speed = group.speed;
   let rotationPhase = group.rotationPhase;
   let elapsed = 0;
-  const baseRotationRate =
-    group.phase === 'chaingang'
-      ? ROTATION_SLOTS_PER_SEC
-      : group.phase === 'warmup'
-        ? WARMUP_ROTATION_SLOTS_PER_SEC
-        : 0;
-  const rotationDirection = -group.fastLaneSign;
+  let rate = -group.fastLaneSign * group.rotationRate;
 
   while (elapsed < POSITION_TARGET_FORECAST_SEC) {
     const step = Math.min(POSITION_TARGET_FORECAST_STEP_SEC, POSITION_TARGET_FORECAST_SEC - elapsed);
     const previousSpeed = speed;
     speed = Math.max(0, speed + group.accel * step);
     leadS = Math.min(sim.route.length - 10, leadS + ((previousSpeed + speed) * 0.5) * step);
-    const speedScale = Math.min(1, Math.max(0, (speed - 2.5) / 4.0));
-    rotationPhase += rotationDirection * baseRotationRate * speedScale * step;
+    rate = nextRotationRate(group, rate, speed, step);
+    rotationPhase += rate * step;
     elapsed += step;
   }
 
@@ -661,8 +669,10 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
     const localRadius = _sample.radius;
     const aw = computeApparentWind(Math.max(5, g.speed), localHeading, sim.wind);
     // Wind from right (+crosswind) -> left (-1) is leeward/sheltered advancing row, right (+1) is windward receding wall
-    if (aw.crosswindFromRight > 0.6) g.fastLaneSign = -1;
-    else if (aw.crosswindFromRight < -0.6) g.fastLaneSign = 1;
+    const direction = Math.abs(aw.crosswindFromRight) > 0.6 ? Math.sign(aw.crosswindFromRight) : -g.fastLaneSign;
+    const baseRate = g.phase === 'chaingang' ? ROTATION_SLOTS_PER_SEC
+      : g.phase === 'warmup' ? WARMUP_ROTATION_SLOTS_PER_SEC : 0;
+    g.targetRotationRate = direction * baseRate;
 
     const vaLong = Math.max(2.0, Math.max(5, g.speed) + aw.headwind);
     const targetWakeSlope = Math.max(-0.55, Math.min(0.55, -aw.crosswindFromRight / vaLong));
@@ -671,17 +681,12 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
     g.wakeSlope += (targetWakeSlope - g.wakeSlope) * adaptAlpha;
     g.echelonStrength += (targetEchelon - g.echelonStrength) * adaptAlpha;
 
-    const cornerCap = lineValue(sim.route, sim.route.cornerSpeed, g.leadS);
-
     // Mass-integrated group-leader physics (F = m_eff * a):
     // Carries real momentum into bridge ramps, accelerates naturally out of corners and into tailwinds.
     let leadPowerW = 0;
-    let leadBrakeDecel = 0;
+    let exitW = 0;
 
-    if (g.phase === 'finished') {
-      leadPowerW = 0;
-      leadBrakeDecel = 1.4;
-    } else {
+    if (g.phase !== 'finished') {
       const warmupW = requiredPowerForSpeed(
         WARMUP_SPEED_KMH / 3.6,
         0,
@@ -721,20 +726,15 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
         0.93,
         Math.min(1.16, 1 + aw.headwind * 0.012 + Math.max(0, localGrade) * 1.5),
       );
-      const isCornerExit =
-        g.phase === 'chaingang' &&
-        g.leadS >= sim.waypoints.startS + 400 &&
-        g.speed < (g.config.targetKmh / 3.6) * 0.92;
-      const exitBoost = isCornerExit ? 1.15 : 1.0;
-
-      // Ease off pedals on fast descents (> 18.5 m/s) or when braking for an upcoming corner
-      if (g.speed > cornerCap + 0.1) {
-        leadPowerW = 0;
-        leadBrakeDecel = Math.min(2.8, (g.speed - cornerCap) * 2.2 + 0.5);
-      } else if (g.speed > 18.5) {
-        leadPowerW = 0;
-      } else {
-        leadPowerW = (targetW + climbAddW) * gritFactor * exitBoost;
+      if (g.speed <= 18.5) {
+        leadPowerW = (targetW + climbAddW) * gritFactor;
+        if (g.phase === 'chaingang' && g.leadS >= sim.waypoints.startS + 400) {
+          // Keep the existing low-speed effort in headwinds and on climbs.
+          const lowSpeedW = g.speed < (g.config.targetKmh / 3.6) * 0.92 ? leadPowerW * 0.15 : 0;
+          // Recover the kinetic energy lost to this bend over a short, bounded effort.
+          exitW = Math.min(0.9 * targetW, g.cornerEnergyJ / (2.5 * DRIVETRAIN_EFF));
+          leadPowerW += Math.max(lowSpeedW, exitW);
+        }
       }
     }
 
@@ -750,24 +750,31 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
       dt,
       DEFAULT_RIDER_AERO,
     );
-    if (leadBrakeDecel > 0) {
-      nextSpeed = Math.max(0, nextSpeed - leadBrakeDecel * dt);
+    if (g.phase === 'finished') {
+      nextSpeed = Math.max(0, nextSpeed - 1.4 * dt);
+    } else {
+      // Ease towards the upcoming envelope, but respect the apex even if it is inside the preview.
+      const preview = 1.5;
+      const cap = lineValue(sim.route, sim.route.cornerSpeed, g.leadS + nextSpeed * dt);
+      const ahead = lineValue(sim.route, sim.route.cornerSpeed, g.leadS + g.speed * preview);
+      const limit = Math.min(cap, g.speed + (ahead - g.speed) * dt / preview);
+      const braking = limit < nextSpeed && limit < g.speed;
+      nextSpeed = Math.min(nextSpeed, Math.max(g.speed - 2.8 * dt, limit));
+      if (g.phase === 'chaingang') {
+        const deltaK = 0.5 * DEFAULT_RIDER_AERO.massKg * 1.02 * (nextSpeed ** 2 - g.speed ** 2);
+        // A descent can restore speed sooner; a headwind must not prolong the effort indefinitely.
+        if (braking) g.cornerEnergyJ -= deltaK;
+        else g.cornerEnergyJ = Math.max(0, g.cornerEnergyJ - Math.max(deltaK, exitW * DRIVETRAIN_EFF * dt));
+      }
     }
     g.speed = nextSpeed;
     g.accel = dt > 0 ? (g.speed - prevSpeed) / dt : 0;
     g.leadS = Math.min(sim.route.length - 10, g.leadS + g.speed * dt);
 
-    // Scale rotation smoothly once rolling above 3 m/s so rollout stays super tidy
-    const speedScale = Math.min(1, Math.max(0, (g.speed - 2.5) / 4.0));
-    const baseRotRate =
-      g.phase === 'chaingang'
-        ? ROTATION_SLOTS_PER_SEC
-        : g.phase === 'warmup'
-          ? WARMUP_ROTATION_SLOTS_PER_SEC
-          : 0;
-    const rotRate = baseRotRate * speedScale;
-    const rotDir = -g.fastLaneSign; // +1 = clockwise (left advances), -1 = counter-clockwise (right advances)
-    g.rotationPhase = (((g.rotationPhase + rotDir * rotRate * dt) % g.slotCount) + g.slotCount) % g.slotCount;
+    const rate = nextRotationRate(g, -g.fastLaneSign * g.rotationRate, g.speed, dt);
+    g.rotationRate = Math.abs(rate);
+    if (rate !== 0) g.fastLaneSign = rate > 0 ? -1 : 1;
+    g.rotationPhase = (((g.rotationPhase + rate * dt) % g.slotCount) + g.slotCount) % g.slotCount;
   }
 
   // 2. Compute 2D wake drafting for all riders
@@ -814,14 +821,7 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
       g.echelonStrength,
       lineHalfWidth(sim.route, r.s),
     );
-    const speedScale = Math.min(1, Math.max(0, (g.speed - 2.5) / 4.0));
-    const baseRotRate =
-      g.phase === 'chaingang'
-        ? ROTATION_SLOTS_PER_SEC
-        : g.phase === 'warmup'
-          ? WARMUP_ROTATION_SLOTS_PER_SEC
-          : 0;
-    const slotVelMs = slot.dsPerSlot * baseRotRate * speedScale;
+    const slotVelMs = slot.dsPerSlot * g.rotationRate;
     const targetS = g.leadS + slot.ds;
     const desiredV = Math.max(0, g.speed + slotVelMs);
 
@@ -867,14 +867,7 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
 
     if (currentGroup && currentGroup.phase !== 'finished') {
       const slot = openPlayerSlot(sim, currentGroup);
-      const speedScale = Math.min(1, Math.max(0, (currentGroup.speed - 2.5) / 4.0));
-      const baseRotRate =
-        currentGroup.phase === 'chaingang'
-          ? ROTATION_SLOTS_PER_SEC
-          : currentGroup.phase === 'warmup'
-            ? WARMUP_ROTATION_SLOTS_PER_SEC
-            : 0;
-      const slotVelMs = slot.dsPerSlot * baseRotRate * speedScale;
+      const slotVelMs = slot.dsPerSlot * currentGroup.rotationRate;
       const slotTargetS = currentGroup.leadS + slot.ds;
       const slotDesiredV = Math.max(0, currentGroup.speed + slotVelMs);
       slotLocked = sim.ergMode && Math.abs(cadDelta) <= 3;
@@ -1208,6 +1201,8 @@ export function skipToMainSegment(sim: PelotonSim): void {
 
   for (const grp of sim.groups) {
     const elapsed = sim.simTimeSec - grp.config.rolloutSec;
+    grp.cornerEnergyJ = 0;
+    grp.rotationRate = elapsed >= 0 ? WARMUP_ROTATION_SLOTS_PER_SEC : 0;
     if (elapsed >= 0) {
       grp.launched = true;
       grp.leadS = Math.min(sim.waypoints.finishS - 200, sim.waypoints.collectionS + elapsed * warmupMs);

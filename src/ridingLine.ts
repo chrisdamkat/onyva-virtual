@@ -1,4 +1,4 @@
-import { CORNER_MU, GRAVITY, pelotonCornerSpeed } from './physics.ts';
+import { CORNER_MU, GRAVITY, maxCornerSpeed, pelotonCornerSpeed } from './physics.ts';
 import { ROAD_PROFILE, smoothRoadHalfWidthAt } from './roadProfile.ts';
 import { sampleRoute, type Route } from './route.ts';
 
@@ -69,18 +69,29 @@ export function buildRidingLine(road: Route): RidingLine {
     const b = Math.min(n - 1, j + 1);
     line.heading[j] = Math.atan2(line.x[b] - line.x[a], line.z[a] - line.z[b]);
   }
-  // Work backwards from each apex so even a short bend between GPS samples triggers braking.
-  const braking = 1.6;
-  const reach = Math.max(1, Math.round(3 / step));
-  for (let j = n - 1; j >= 0; j--) {
+  // Estimate the bend across several GPX samples, not just the tightest vertex.
+  // Keep a shorter baseline for steering and the individual grip limit in switchbacks.
+  const localReach = Math.max(1, Math.round(8 / step));
+  const bendReach = Math.max(1, Math.round(15 / step));
+  const curvature = (j: number, reach: number) => {
     const a = Math.max(0, j - reach);
     const b = Math.min(n - 1, j + reach);
     const chord = Math.hypot(line.x[b] - line.x[a], line.z[b] - line.z[a]);
-    const k = chord > 0.01 ? 2 * Math.sin(turnAngle(line.heading[a], line.heading[b]) / 2) / chord : 0;
+    return 2 * Math.sin(turnAngle(line.heading[a], line.heading[b]) / 2) / Math.max(0.01, chord);
+  };
+  const braking = 0.55;
+  for (let j = n - 1; j >= 0; j--) {
+    const k = curvature(j, localReach);
     line.curvature[j] = k;
     line.radius[j] = 1 / Math.max(0.0001, Math.abs(k));
+    const bendRadius = 1 / Math.max(0.0001, Math.abs(curvature(j, bendReach)));
     const next = j === n - 1 ? 35 : line.cornerSpeed[j + 1];
-    line.cornerSpeed[j] = Math.min(pelotonCornerSpeed(line.radius[j]), Math.sqrt(next * next + 2 * braking * step));
+    // Leave a small margin below individual grip so the pack doesn't trigger solo emergency braking.
+    line.cornerSpeed[j] = Math.min(
+      pelotonCornerSpeed(bendRadius),
+      0.97 * maxCornerSpeed(line.radius[j]),
+      Math.sqrt(next * next + 2 * braking * step),
+    );
   }
   return line;
 }

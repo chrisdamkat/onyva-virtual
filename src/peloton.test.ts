@@ -236,19 +236,33 @@ describe('double paceline & multi-group simulation', () => {
     expect(bikeCornering(line, 3000, 0, 0, 1).lean).toBeCloseTo(0);
   });
 
-  function makeCornerPoints(side: number): GpxPoint[] {
-    // Route heading north with a 90-degree turn at km 3.0
+  function makeCornerPoints(side: number, degrees = 90): GpxPoint[] {
+    // Route heading north with a single turn at km 3.0
     const pts: GpxPoint[] = [];
     const degLat = 1 / 111.195;
     const degLon = 1 / (111.195 * Math.cos((51.45 * Math.PI) / 180));
     for (let i = 0; i <= 300; i++) {
       pts.push({ lat: 51.45 + i * 0.01 * degLat, lon: 5.42, ele: 17 });
     }
+    const angle = degrees * Math.PI / 180;
     for (let i = 1; i <= 300; i++) {
-      pts.push({ lat: 51.45 + 3.0 * degLat, lon: 5.42 + side * i * 0.01 * degLon, ele: 17 });
+      pts.push({
+        lat: 51.45 + (3 + i * 0.01 * Math.cos(angle)) * degLat,
+        lon: 5.42 + side * i * 0.01 * Math.sin(angle) * degLon,
+        ele: 17,
+      });
     }
     return pts;
   }
+
+  it('carries cruising speed through a shallow kink but still slows for a hairpin', () => {
+    const apexKmh = (degrees: number) => {
+      const line = buildRidingLine(buildRoute(makeCornerPoints(1, degrees), 5));
+      return 3.6 * Math.min(...line.cornerSpeed.slice(2980, 3021));
+    };
+    expect(apexKmh(25)).toBeGreaterThan(42);
+    expect(apexKmh(150)).toBeLessThan(17);
+  });
 
   it('varies pack speed with wind direction and slows through corners before accelerating out', () => {
     const route = buildRoute(makeCornerPoints(1), 5);
@@ -277,7 +291,10 @@ describe('double paceline & multi-group simulation', () => {
       wind: { speedMs: 0, fromDeg: 0 },
     });
     let speedBefore = 0;
+    let approachKmh = 0;
+    let peakBraking = 0;
     let minCornerSpeed = Infinity;
+    let exitKmh = 0;
     let speedAfter = 0;
     let maxAheadOfFront = -Infinity;
     let maxPowerJump = 0;
@@ -288,7 +305,10 @@ describe('double paceline & multi-group simulation', () => {
       const s = g.leadS;
       const kmh = g.speed * 3.6;
       if (s > 2600 && s < 2700) speedBefore = Math.max(speedBefore, kmh);
+      if (s >= 2940 && !approachKmh) approachKmh = kmh;
+      if (s > 2800 && s < 3000) peakBraking = Math.max(peakBraking, -g.accel);
       if (s > 2960 && s < 3040) minCornerSpeed = Math.min(minCornerSpeed, kmh);
+      if (s >= 3060 && !exitKmh) exitKmh = kmh;
       if (s > 3400 && s < 3600) speedAfter = Math.max(speedAfter, kmh);
       if (s > 2500 && s < 3600) {
         maxAheadOfFront = Math.max(maxAheadOfFront, simCorner.player.s - g.frontS);
@@ -299,8 +319,13 @@ describe('double paceline & multi-group simulation', () => {
       }
     }
     expect(speedBefore).toBeGreaterThan(40);
+    expect(approachKmh).toBeLessThan(speedBefore - 3);
+    expect(peakBraking).toBeLessThan(0.8);
+    expect(minCornerSpeed).toBeGreaterThan(21);
     expect(minCornerSpeed).toBeLessThan(speedBefore - 7);
+    expect(exitKmh).toBeGreaterThan(37);
     expect(speedAfter).toBeGreaterThan(minCornerSpeed + 7);
+    expect(speedAfter).toBeLessThan(speedBefore + 0.5);
     expect(maxAheadOfFront).toBeLessThan(2.5);
     expect(maxPowerJump).toBeLessThan(35);
   });
@@ -492,6 +517,26 @@ describe('double paceline & multi-group simulation', () => {
     // Right column (u = 6) drops back clockwise (-1) and advances counter-clockwise (+1)
     expect(doublePacelineSlot(6, 10, -1).isAdvancing).toBe(false);
     expect(doublePacelineSlot(6, 10, 1).isAdvancing).toBe(true);
+  });
+
+  it('reverses the advancing column without a speed surge when the wind changes sides', () => {
+    const sim = createPelotonSim(makeStraightRoute(6), { collectionS: 100, startS: 500, finishS: 5500 }, {
+      startTimeSec: 0, wind: { speedMs: 3.8, fromDeg: 90 }, groupConfigs: DEFAULT_GROUP_CONFIGS.slice(0, 1),
+    });
+    advanceSimTime(sim, 220);
+    const group = sim.groups[0];
+    expect(group.fastLaneSign).toBe(-1);
+    sim.wind.fromDeg = 270;
+    let maxAccel = 0;
+    for (let i = 0; i < 5 * 60; i++) {
+      const before = sim.riders.map(r => r.speed);
+      stepPelotonSim(sim, 1 / 60);
+      sim.riders.forEach((r, j) => {
+        maxAccel = Math.max(maxAccel, Math.abs(r.speed - before[j]) * 60);
+      });
+    }
+    expect(group.fastLaneSign).toBe(1);
+    expect(maxAccel).toBeLessThan(0.3);
   });
 
   it('opens the nearest gap in either column and moves it across index zero without shuffling AI order', () => {
