@@ -33,6 +33,9 @@ export interface TrainerTelemetry {
   error: string | null;
 }
 
+/** The second argument is present only for notifications carrying a new power reading. */
+type TrainerListener = (telemetry: TrainerTelemetry, powerSampleW?: number) => void;
+
 export interface IndoorBikeData {
   speedKmh?: number;
   cadenceRpm?: number;
@@ -431,7 +434,7 @@ export class SmartTrainer {
   private lastErgW = -999;
   private lastSimKey = '';
 
-  private readonly listeners = new Set<(t: TrainerTelemetry) => void>();
+  private readonly listeners = new Set<TrainerListener>();
 
   public get telemetry(): Readonly<TrainerTelemetry> {
     return this.state;
@@ -441,13 +444,13 @@ export class SmartTrainer {
     return this.state.status === 'connected';
   }
 
-  public subscribe(fn: (t: TrainerTelemetry) => void): () => void {
+  public subscribe(fn: TrainerListener): () => void {
     this.listeners.add(fn);
     return () => this.listeners.delete(fn);
   }
 
-  private emit(): void {
-    for (const fn of this.listeners) fn(this.state);
+  private emit(powerSampleW?: number): void {
+    for (const fn of this.listeners) fn(this.state, powerSampleW);
   }
 
   public async connect(): Promise<boolean> {
@@ -641,7 +644,7 @@ export class SmartTrainer {
     }
     if (parsed.speedKmh !== undefined) this.state.speedKmh = parsed.speedKmh;
     this.state.lastDataAtMs = performance.now();
-    this.emit();
+    this.emit(parsed.powerW);
   };
 
   private readonly onCyclingPower = (e: Event): void => {
@@ -658,7 +661,7 @@ export class SmartTrainer {
       if (res.rpm !== null) this.state.cadenceRpm = res.rpm;
     }
     this.state.lastDataAtMs = nowMs;
-    this.emit();
+    this.emit(parsed.powerW);
   };
 
   private readonly onDisconnected = (): void => {

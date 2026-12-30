@@ -84,6 +84,54 @@ function decodeFit(bytes: Uint8Array): DecodedMessage[] {
 }
 
 describe('ActivityRecorder & FIT Virtual Ride export', () => {
+  it('averages sensor readings, keeps real zeros and leaves gaps before pairing and through dropouts', () => {
+    const sim = createPelotonSim(makeShortRoute(), { collectionS: 100, startS: 1500, finishS: 4500 });
+    const rec = new ActivityRecorder();
+    sim.player.phase = 'chaingang';
+    sim.playerErgTargetW = 450;
+    const tick = (connected: boolean, ...watts: number[]) => {
+      for (const w of watts) rec.addPowerSample(w);
+      sim.playerRideSec++;
+      rec.record(sim, 1_700_000_000_000 + sim.playerRideSec * 1000, undefined, connected);
+    };
+    tick(false);
+    tick(true);
+    tick(true, 200, 240, 280);
+    tick(true, 0);
+    tick(true);
+    tick(false);
+    sim.ergMode = false;
+    sim.player.powerW = 410;
+    tick(true, 300);
+
+    const messages = decodeFit(rec.toFitBytes());
+    expect(messages.filter(m => m.globalNum === 20).map(m => m.fields[7]))
+      .toEqual([0xffff, 0xffff, 240, 0, 0xffff, 0xffff, 300]);
+    expect(messages.find(m => m.globalNum === 19)?.fields).toMatchObject({ 19: 180, 20: 300 });
+    expect(messages.find(m => m.globalNum === 18)?.fields).toMatchObject({ 20: 180, 21: 300, 48: 540 });
+
+    rec.reset();
+    tick(false);
+    expect(rec.recordedPoints[0].powerW).toBe(410);
+  });
+
+  it('records ERG targets and manual watts in the same sensor-free ride', () => {
+    const sim = createPelotonSim(makeShortRoute(), { collectionS: 100, startS: 1500, finishS: 4500 });
+    const rec = new ActivityRecorder();
+    sim.player.phase = 'chaingang';
+    for (const [erg, watts, target] of [[true, 0, 100], [true, 780, 419.8], [false, 260, 0]] as const) {
+      sim.ergMode = erg;
+      sim.player.powerW = watts;
+      sim.playerErgTargetW = target;
+      sim.playerRideSec++;
+      rec.record(sim, 1_700_000_000_000 + sim.playerRideSec * 1000);
+    }
+    const messages = decodeFit(rec.toFitBytes());
+    expect(messages.filter(m => m.globalNum === 20).map(m => m.fields[7])).toEqual([100, 420, 260]);
+    expect(messages.find(m => m.globalNum === 19)?.fields).toMatchObject({ 19: 260, 20: 420 });
+    expect(messages.find(m => m.globalNum === 18)?.fields).toMatchObject({ 20: 260, 21: 420 });
+  });
+
   it('exports heart rate at 1 Hz and excludes gaps and out-of-range readings from summaries', () => {
     const sim = createPelotonSim(makeShortRoute(), { collectionS: 100, startS: 1500, finishS: 4500 },
       { startGroupId: 1, startTimeSec: -5 });

@@ -111,7 +111,7 @@ export interface PelotonSim {
   ergMode: boolean;
   /** Target cadence in ERG mode (90 rpm = neutral; higher surges, lower eases/drops). */
   playerTargetCadenceRpm: number;
-  /** Trainer command, separate from the mechanical watts used for ride metrics. */
+  /** Trainer command, separate from the mechanical watts used for motion. */
   playerErgTargetW: number;
   /** Simulated work minus commanded work during a corner and its recovery. */
   ergCorner: { balanceJ: number; remainingSec: number } | null;
@@ -546,6 +546,10 @@ function phaseForDistance(s: number, wp: RouteWaypoints, launched: boolean): Rid
 
 export function localWindAt(sim: PelotonSim, s: number): WindConfig {
   return riderWind(sim.wind, sim.course?.exposureAt(s, sim.wind.fromDeg) ?? 1);
+}
+
+export function ridePowerW(sim: PelotonSim): number {
+  return sim.ergMode ? sim.playerErgTargetW : sim.player.powerW;
 }
 
 function forecastPlayerPosition(sim: PelotonSim, powerW: number): typeof _playerPositionForecast {
@@ -1181,14 +1185,6 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
       };
     }
 
-    if (p.phase !== 'finished') {
-      sim.playerRideSec += dt;
-      sim.playerDistM += p.speed * dt;
-      sim.playerEnergyJ += p.powerW * dt;
-      sim.playerDraftSum += p.draftReduction;
-      sim.playerDraftSamples += 1;
-    }
-
     // 5. Dropped detection & mechanical speed-matched rejoin into a slower (or bridged) group
     if (p.phase !== 'finished') {
       if (p.groupId !== null) {
@@ -1239,6 +1235,14 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
   } else {
     sim.ergCorner = null;
     sim.playerErgTargetW = activeErg ? p.powerW : 0;
+  }
+
+  if (p.phase === 'warmup' || p.phase === 'chaingang') {
+    sim.playerRideSec += dt;
+    sim.playerDistM += p.speed * dt;
+    sim.playerEnergyJ += ridePowerW(sim) * dt;
+    sim.playerDraftSum += p.draftReduction;
+    sim.playerDraftSamples += 1;
   }
 }
 

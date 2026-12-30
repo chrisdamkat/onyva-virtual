@@ -1,4 +1,4 @@
-import type { PelotonSim } from './peloton.ts';
+import { ridePowerW, type PelotonSim } from './peloton.ts';
 import { sampleRoute, type RouteSample } from './route.ts';
 
 export interface ActivityPoint {
@@ -10,7 +10,7 @@ export interface ActivityPoint {
   /** Cumulative ridden distance (m). */
   distM: number;
   speedMs: number;
-  powerW: number;
+  powerW?: number;
   cadenceRpm: number;
   heartRateBpm?: number;
 }
@@ -195,6 +195,9 @@ export class ActivityRecorder {
   private readonly sample: RouteSample = { x: 0, z: 0, ele: 0, ground: 0, heading: 0, grade: 0, radius: 10000 };
   private startEpochMs: number | null = null;
   private lastSampleRideSec = -Infinity;
+  private measuredPowerOnly = false;
+  private powerSumW = 0;
+  private powerSamples = 0;
 
   public get pointCount(): number {
     return this.points.length;
@@ -212,14 +215,27 @@ export class ActivityRecorder {
     this.points.length = 0;
     this.startEpochMs = null;
     this.lastSampleRideSec = -Infinity;
+    this.measuredPowerOnly = false;
+    this.powerSumW = 0;
+    this.powerSamples = 0;
+  }
+
+  public addPowerSample(watts: number): void {
+    this.powerSumW += watts;
+    this.powerSamples++;
   }
 
   /** Call once per frame or tick; appends a 1 Hz trackpoint from Main Start ('chaingang') to finish. */
-  public record(sim: PelotonSim, nowEpochMs = Date.now(), heartRateBpm?: number): void {
+  public record(sim: PelotonSim, nowEpochMs = Date.now(), heartRateBpm?: number, powerSensorConnected = false): void {
     const p = sim.player;
     if (p.phase === 'assembly' || p.phase === 'warmup') {
-      if (this.points.length > 0) this.reset();
+      if (this.points.length || this.measuredPowerOnly || this.powerSamples) this.reset();
       return;
+    }
+    if (!this.measuredPowerOnly && ((powerSensorConnected && p.phase === 'chaingang') || this.powerSamples > 0)) {
+      // A late pairing must not mix earlier virtual watts with measured effort.
+      this.measuredPowerOnly = true;
+      for (const point of this.points) point.powerW = undefined;
     }
     if (sim.playerRideSec < 0.01) return;
     if (sim.playerRideSec - this.lastSampleRideSec < 1.0 && p.phase !== 'finished') return;
@@ -239,6 +255,12 @@ export class ActivityRecorder {
     const timeMs = this.startEpochMs + Math.round(sim.playerRideSec * 1000);
     this.lastSampleRideSec = sim.playerRideSec;
 
+    let powerW: number | undefined;
+    if (this.powerSamples) powerW = Math.round(this.powerSumW / this.powerSamples);
+    else if (!this.measuredPowerOnly) powerW = Math.max(0, Math.round(ridePowerW(sim)));
+    this.powerSumW = 0;
+    this.powerSamples = 0;
+
     this.points.push({
       timeMs,
       lat,
@@ -246,7 +268,7 @@ export class ActivityRecorder {
       eleM: this.sample.ele,
       distM: sim.playerDistM,
       speedMs: p.speed,
-      powerW: Math.max(0, Math.round(p.powerW)),
+      powerW,
       cadenceRpm: Math.max(0, Math.min(254, Math.round(p.cadenceRpm))),
       heartRateBpm,
     });
@@ -281,6 +303,7 @@ export function buildFitFile(points: readonly ActivityPoint[], meta?: FitExportM
 
   let maxSpeed = 0;
   let sumPower = 0;
+  let powerSamples = 0;
   let maxPower = 0;
   let sumCad = 0;
   let maxCad = 0;
@@ -293,8 +316,15 @@ export function buildFitFile(points: readonly ActivityPoint[], meta?: FitExportM
   for (let i = 0; i < points.length; i++) {
     const pt = points[i];
     if (pt.speedMs > maxSpeed) maxSpeed = pt.speedMs;
-    sumPower += pt.powerW;
-    if (pt.powerW > maxPower) maxPower = pt.powerW;
+    if (pt.powerW !== undefined) {
+      sumPower += pt.powerW;
+      powerSamples++;
+      if (pt.powerW > maxPower) maxPower = pt.powerW;
+      if (i > 0) {
+        const dt = Math.max(0, (pt.timeMs - points[i - 1].timeMs) / 1000);
+        energyJ += pt.powerW * dt;
+      }
+    }
     if (pt.cadenceRpm > 0) {
       sumCad += pt.cadenceRpm;
       cadSamples++;
@@ -306,21 +336,17 @@ export function buildFitFile(points: readonly ActivityPoint[], meta?: FitExportM
       maxHr = Math.max(maxHr, hr);
       hrSamples++;
     }
-    if (i > 0) {
-      const dt = Math.max(0, (pt.timeMs - points[i - 1].timeMs) / 1000);
-      energyJ += pt.powerW * dt;
-    }
   }
 
-  const avgPower = Math.min(0xfffe, Math.round(sumPower / points.length));
-  const maxPowerClamped = Math.min(0xfffe, Math.round(maxPower));
+  const avgPower = powerSamples ? Math.min(0xfffe, Math.round(sumPower / powerSamples)) : 0xffff;
+  const maxPowerClamped = powerSamples ? Math.min(0xfffe, Math.round(maxPower)) : 0xffff;
   const avgCadence = cadSamples > 0 ? Math.min(254, Math.round(sumCad / cadSamples)) : 0;
   const maxCadence = Math.min(254, Math.round(maxCad));
   const avgHr = hrSamples > 0 ? Math.round(sumHr / hrSamples) : undefined;
   const avgSpeed = totalDistM / totalTimeSec;
   // Cycling gross efficiency ~24%: 1 kJ mechanical work ~= 1 kcal metabolic expenditure
-  const calories = Math.min(0xfffe, Math.round(energyJ / 1000));
-  const totalWorkJ = Math.min(0xfffffffe, Math.round(energyJ));
+  const calories = powerSamples ? Math.min(0xfffe, Math.round(energyJ / 1000)) : 0xffff;
+  const totalWorkJ = powerSamples ? Math.min(0xfffffffe, Math.round(energyJ)) : 0xffffffff;
   const totalTimeMs = Math.round(totalTimeSec * 1000);
   const totalDistCm = Math.round(totalDistM * 100);
 
@@ -413,7 +439,7 @@ export function buildFitFile(points: readonly ActivityPoint[], meta?: FitExportM
     w.u8(Math.max(0, Math.min(254, Math.round(pt.cadenceRpm))));
     w.u32(relDistCm);
     w.u16(encodeSpeedU16(pt.speedMs));
-    w.u16(Math.max(0, Math.min(0xfffe, Math.round(pt.powerW))));
+    w.u16(pt.powerW === undefined ? 0xffff : Math.max(0, Math.min(0xfffe, Math.round(pt.powerW))));
     w.u32(encodeSpeedU32(pt.speedMs));
     w.u32(encodeAltitudeU32(pt.eleM));
   }

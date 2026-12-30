@@ -18,6 +18,7 @@ import {
   findChaseGroup,
   formatEventClock,
   localWindAt,
+  ridePowerW,
   selectStartGroup,
   setGroupTargetSpeed,
   skipToMainSegment,
@@ -1166,7 +1167,7 @@ export class ChaingangHud {
     if (now - this.lastPowerSampleT >= 0.5) {
       this.powerHistory.push({
         t: now,
-        w: sim.player.powerW,
+        w: ridePowerW(sim),
         targetW: !sim.ergMode ? sim.playerHoldPowerW : null,
       });
       this.lastPowerSampleT = now;

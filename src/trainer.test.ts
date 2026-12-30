@@ -90,9 +90,16 @@ describe('Wahoo KICKR CORE / FTMS BLE protocol', () => {
     vi.stubGlobal('navigator', { bluetooth: { requestDevice } });
     try {
       const trainer = new SmartTrainer();
+      const samples: number[] = [];
+      trainer.subscribe((_, watts) => {
+        if (watts !== undefined) samples.push(watts);
+      });
       expect(await trainer.connect()).toBe(true);
       bike.value = new DataView(Uint8Array.of(0x41, 0, 245, 0).buffer);
       bike.dispatchEvent(new Event('characteristicvaluechanged'));
+      bike.value = new DataView(Uint8Array.of(0x05, 0, 180, 0).buffer);
+      bike.dispatchEvent(new Event('characteristicvaluechanged'));
+      expect(samples).toEqual([245]);
       const click = new ZwiftClick(dir => trainer.shift(dir), vi.fn());
       await click.toggle();
       expect(hello).toHaveBeenCalledWith(new TextEncoder().encode('RideOn'));
@@ -114,7 +121,10 @@ describe('Wahoo KICKR CORE / FTMS BLE protocol', () => {
       send(0x37, 8, 0, 16, 1);
       expect(trainer.virtualGear).toBe(9);
       expect(trainer.isConnected).toBe(true);
+      bike.value = new DataView(Uint8Array.of(0x41, 0, 0, 0).buffer);
+      bike.dispatchEvent(new Event('characteristicvaluechanged'));
       trainer.disconnect();
+      expect(samples).toEqual([245, 0]);
     } finally {
       vi.unstubAllGlobals();
     }

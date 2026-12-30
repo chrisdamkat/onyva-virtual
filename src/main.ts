@@ -114,7 +114,10 @@ function boot(): void {
 
   let prevTrainerStatus = trainer.telemetry.status;
   hud.setTrainerStatus(trainer.telemetry, sim);
-  trainer.subscribe((t) => {
+  trainer.subscribe((t, powerSampleW) => {
+    if (sim.player.phase === 'chaingang' && t.status === 'connected' && powerSampleW !== undefined) {
+      recorder.addPowerSample(powerSampleW);
+    }
     if (t.status !== prevTrainerStatus) {
       if (t.status === 'connected') {
         if (t.hasControl) {
@@ -317,7 +320,7 @@ function boot(): void {
     }
 
     // Don't repeat a stale reading if BLE notifications stop without a disconnect.
-    recorder.record(sim, Date.now(), now - heartRateAtMs < 5000 ? heartRateBpm : undefined);
+    recorder.record(sim, Date.now(), now - heartRateAtMs < 5000 ? heartRateBpm : undefined, trainer.isConnected);
 
     const renderAlpha = Math.max(0, Math.min(1, accumulator / FIXED_DT));
     scene.render(sim, rawDt, renderAlpha);
