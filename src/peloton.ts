@@ -10,13 +10,12 @@ import {
   computeApparentWind,
   computeDraftReduction,
   integrateRiderSpeed,
-  pelotonCornerSpeed,
   requiredPowerForSpeed,
   requiredPowerWithAccel,
   type WindConfig,
 } from './physics.ts';
 import { sampleRoute, type Route, type RouteSample, type RouteWaypoints } from './route.ts';
-import { ROAD_PROFILE, smoothRoadHalfWidthAt } from './roadProfile.ts';
+import { buildRidingLine, lineHalfWidth, lineValue, type RidingLine } from './ridingLine.ts';
 
 export type RidePhase = 'assembly' | 'warmup' | 'chaingang' | 'finished';
 
@@ -88,7 +87,7 @@ export interface SimEventNotice {
 }
 
 export interface PelotonSim {
-  route: Route;
+  route: RidingLine;
   waypoints: RouteWaypoints;
   wind: WindConfig;
   /** Seconds relative to 19:00:00 (negative = before 19:00). */
@@ -212,8 +211,6 @@ function generateRiderProfile(
 
 const _sample: RouteSample = { x: 0, z: 0, ele: 0, heading: 0, grade: 0, radius: 10000, ground: 0 };
 const CALM_WIND: WindConfig = { speedMs: 0, fromDeg: 0 };
-const CORNER_LOOKAHEAD_M = [0, 20, 40, 60] as const;
-const CORNER_BRAKE_DECEL = 1.6; // m/s^2 comfortable peloton braking into bends
 const POSITION_TARGET_FORECAST_SEC = 3;
 const POSITION_TARGET_FORECAST_STEP_SEC = 0.25;
 const _powerForecastSample: RouteSample = { x: 0, z: 0, ele: 0, heading: 0, grade: 0, radius: 10000, ground: 0 };
@@ -242,7 +239,7 @@ export function echelonLateralForOffset(
   const centerShift = Math.max(-0.32, Math.min(0.32, -wakeSlope * 0.9)) * echelonStrength;
 
   // Limit the shared centre, not individual riders: keep both rows apart at the edge.
-  const limit = Math.min(halfWidth, ROAD_HALF_WIDTH_M) - 0.45 - rowGap * 0.5;
+  const limit = Math.max(0, Math.min(halfWidth, ROAD_HALF_WIDTH_M) - 0.45 - rowGap * 0.5);
   const center = Math.max(-limit, Math.min(limit, centerShift + d * gentleSlope));
   const echelonLeft = center - rowGap * 0.5;
   const echelonRight = center + rowGap * 0.5;
@@ -355,7 +352,7 @@ function openPlayerSlot(sim: PelotonSim, g: GroupState) {
   const p = sim.player;
   const joining = p.groupId === null;
   const count = g.slotCount + (joining ? 1 : 0);
-  const halfWidth = smoothRoadHalfWidthAt(ROAD_PROFILE, p.s);
+  const halfWidth = lineHalfWidth(sim.route, p.s);
   const distance = (slot: ReturnType<typeof doublePacelineSlot>) =>
     Math.hypot(g.leadS + slot.ds - p.s, slot.lateral - p.lateral);
   let index = joining ? 0 : p.slotIndex;
@@ -470,7 +467,7 @@ export function createPelotonSim(
   }
 
   return {
-    route,
+    route: buildRidingLine(route),
     waypoints,
     wind,
     simTimeSec: startTimeSec,
@@ -600,7 +597,7 @@ function forecastGroupSlotPosition(sim: PelotonSim, group: GroupState, slotIndex
     group.fastLaneSign,
     group.wakeSlope,
     group.echelonStrength,
-    smoothRoadHalfWidthAt(ROAD_PROFILE, leadS),
+    lineHalfWidth(sim.route, leadS),
   );
   return leadS + slot.ds;
 }
@@ -609,6 +606,12 @@ function ergTargetPower(previousW: number, watts: number, grade: number, dt: num
   const targetW = Math.min(720, watts);
   const tau = grade < 0 && targetW < previousW ? 0.45 : 1.6;
   return previousW + (targetW - previousW) * Math.min(1, dt / tau);
+}
+
+function followLane(rider: RiderState, target: number, dt: number, maxSpeed = 1.8): void {
+  // Limit lane changes to about ten degrees off the line, including at walking speed.
+  const step = Math.min(maxSpeed * dt, Math.max(0, rider.s - rider.prevS) * 0.18);
+  rider.lateral += Math.max(-step, Math.min(step, target - rider.lateral));
 }
 
 /** Advance simulation by dt seconds (fixed timestep, e.g. 1/60 s). */
@@ -671,14 +674,7 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
     g.wakeSlope += (targetWakeSlope - g.wakeSlope) * adaptAlpha;
     g.echelonStrength += (targetEchelon - g.echelonStrength) * adaptAlpha;
 
-    // Look-ahead corner braking: compute maximum safe speed for upcoming bends
-    let cornerCap = 35;
-    for (const lookM of CORNER_LOOKAHEAD_M) {
-      sampleRoute(sim.route, g.leadS + lookM, _sample);
-      const vTurn = pelotonCornerSpeed(_sample.radius);
-      const vAllow = lookM === 0 ? vTurn : Math.sqrt(vTurn * vTurn + 2 * CORNER_BRAKE_DECEL * lookM);
-      if (vAllow < cornerCap) cornerCap = vAllow;
-    }
+    const cornerCap = lineValue(sim.route, sim.route.cornerSpeed, g.leadS);
 
     // Mass-integrated group-leader physics (F = m_eff * a):
     // Carries real momentum into bridge ramps, accelerates naturally out of corners and into tailwinds.
@@ -819,7 +815,7 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
       g.fastLaneSign,
       g.wakeSlope,
       g.echelonStrength,
-      smoothRoadHalfWidthAt(ROAD_PROFILE, r.s),
+      lineHalfWidth(sim.route, r.s),
     );
     const speedScale = Math.min(1, Math.max(0, (g.speed - 2.5) / 4.0));
     const baseRotRate =
@@ -850,8 +846,7 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
     r.powerW = Math.max(0, Math.min(MAX_AI_POWER_W, steadyW + Math.max(0, accel) * DEFAULT_RIDER_AERO.massKg * r.speed));
 
     // Smooth lateral tracking into paceline/echelon slot
-    const latErr = slot.lateral - r.lateral;
-    r.lateral += Math.sign(latErr) * Math.min(Math.abs(latErr), 1.8 * dt);
+    followLane(r, slot.lateral, dt);
     r.cadenceRpm = r.speed > 0.5 ? Math.min(110, 68 + r.speed * 2.1) : 0;
 
     if (r.s >= sim.waypoints.finishS && r.finishedTimeSec === null) {
@@ -921,14 +916,13 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
         );
         sim.playerHoldPowerW = p.powerW;
 
-        const latErr = targetLat - p.lateral;
-        p.lateral += Math.sign(latErr) * Math.min(Math.abs(latErr), 1.8 * dt);
+        followLane(p, targetLat, dt);
       } else {
         // Active cadence modulation or measured power outside neutral ERG.
         const dsBehind = Math.max(0, currentGroup.frontS - p.s);
         const lanePosition = (line: PacelineColumn) => echelonLateralForOffset(
           dsBehind, line, currentGroup.fastLaneSign, currentGroup.wakeSlope,
-          currentGroup.echelonStrength, smoothRoadHalfWidthAt(ROAD_PROFILE, p.s),
+          currentGroup.echelonStrength, lineHalfWidth(sim.route, p.s),
         );
         // AI positions already include this step. Compare at the same instant.
         const projectedS = p.s + p.speed * dt;
@@ -1039,10 +1033,6 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
           p.powerW = sim.playerTargetPowerW;
         }
 
-        const latErr = targetLat - p.lateral;
-        const lateralSpeed = merging ? 2 * PACELINE_LANE_OFFSET_M / MERGE_TIME_SEC : 1.8;
-        p.lateral += Math.sign(latErr) * Math.min(Math.abs(latErr), lateralSpeed * dt);
-
         p.speed = integrateRiderSpeed(
           p.speed,
           p.powerW,
@@ -1060,6 +1050,7 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
           p.speed = Math.max(0, p.speed - brakeDecel * dt);
         }
         p.s = Math.min(sim.route.length - 5, p.s + p.speed * dt);
+        followLane(p, targetLat, dt, merging ? 2 * PACELINE_LANE_OFFSET_M / MERGE_TIME_SEC : undefined);
       }
     } else {
       // Solo riding (dropped or finished)
@@ -1117,9 +1108,6 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
         p.powerW = sim.playerTargetPowerW;
       }
 
-      const latErr = targetLat - p.lateral;
-      p.lateral += Math.sign(latErr) * Math.min(Math.abs(latErr), 1.8 * dt);
-
       p.speed = integrateRiderSpeed(
         p.speed,
         p.powerW,
@@ -1132,6 +1120,7 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
         DEFAULT_RIDER_AERO,
       );
       p.s = Math.min(sim.route.length - 5, p.s + p.speed * dt);
+      followLane(p, targetLat, dt);
     }
     p.cadenceRpm =
       p.speed > 0.3
@@ -1270,7 +1259,7 @@ export function skipToMainSegment(sim: PelotonSim): void {
         grp.fastLaneSign,
         grp.wakeSlope,
         grp.echelonStrength,
-        smoothRoadHalfWidthAt(ROAD_PROFILE, r.s),
+        lineHalfWidth(sim.route, r.s),
       );
       r.s = grp.leadS + slot.ds;
       r.lateral = slot.lateral;

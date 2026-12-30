@@ -132,13 +132,13 @@ export function computeDraftReduction(
 /** Maximum safe cornering speed (m/s) for a solo rider at a given turn radius. */
 export function maxCornerSpeed(radiusM: number): number {
   if (radiusM >= 500) return 35;
-  return Math.sqrt(CORNER_MU * GRAVITY * Math.max(6, radiusM));
+  return Math.sqrt(CORNER_MU * GRAVITY * Math.max(2, radiusM));
 }
 
 /** Realistic cornering speed (m/s) for a 10-rider double paceline riding two-abreast. */
 export function pelotonCornerSpeed(radiusM: number): number {
   if (radiusM >= 250) return 35;
-  return Math.sqrt(PELOTON_CORNER_MU * GRAVITY * Math.max(6, radiusM));
+  return Math.sqrt(PELOTON_CORNER_MU * GRAVITY * Math.max(2, radiusM));
 }
 
 /** Steady-state mechanical power (W) required to maintain speedMs. */

@@ -115,7 +115,7 @@ Conversely, given mechanical power $P$, longitudinal acceleration is integrated 
   a = \frac{\eta P / \max(v, 1.8) - F_{\text{aero}} - F_{\text{roll}} - F_{\text{grav}}}{m_{\text{eff}}},
   \label{eq:accel}
 \end{equation}
-subject to a lateral-grip cornering speed cap $v_{\text{corner}}(R) = \sqrt{\mu g_0 \max(6, R)}$, with $\mu_{\text{solo}} = 0.65$ for individual riders and a more conservative $\mu_{\text{pel}} = 0.30$ for a two-abreast 10-rider double paceline.
+subject to a lateral-grip cornering speed cap $v_{\text{corner}}(R) = \sqrt{\mu g_0 \max(2, R)}$, with $\mu_{\text{solo}} = 0.65$ for individual riders and a more conservative $\mu_{\text{pel}} = 0.30$ for a two-abreast 10-rider double paceline.
 
 \section{Fuzzy 2D Turbulent Wake Drafting}
 \label{sec:draft}
@@ -219,7 +219,7 @@ with symmetric negative extension $-L - a_{\text{ext}}\sin(\pi t)$ at the tail, 
 \subsection{Mass-Integrated Group Leader and AI Tracking}
 Rather than enforcing a constant cruise speed, each group's virtual leader integrates Eq.~\eqref{eq:accel} directly from a front-pull mechanical power baseline $P_{\text{calm}}(v_{\text{nom}})$ corresponding to the group's nominal calm-flat speed (e.g., 42\,km/h for Group~1). Thus the nominal speed is an emergent average: speed rises to $\sim48\,\mathrm{km/h}$ in tailwinds and drops to $\sim36\,\mathrm{km/h}$ in headwinds or on bridge climbs. Front effort ramps gradually during rollout and over the first 400\,m of the main segment, applies a modest grit factor $1 + 0.012 w_\parallel + 2.2\max(0,g)$ clamped to $[0.93, 1.14]$, and adds a $+15\%$ corner-exit kick when below $0.92\,v_{\text{nom}}$.
 
-Upcoming corners are handled via multi-point look-ahead braking at $\delta \in \{0, 20, 40, 60\}\,\mathrm{m}$ ahead:
+The pack follows a shared cubic B-spline sampled at one-metre route intervals. Lateral offsets favour the outside on entry and exit and the inside at the apex, reserving space for both columns. Riders keep right on out-and-back reversals. The line's curvature determines the corner radius; a backward pass precomputes the braking envelope over upcoming samples at distance $\delta$:
 \begin{equation}
   v_{\text{cap}} = \min_{\delta} \sqrt{v_{\text{pel}}(R(s+\delta))^2 + 2 a_{\text{brk}}\delta}, \quad
   a_{\text{brk}} = 1.6\,\mathrm{m/s^2}.
@@ -243,7 +243,7 @@ Manual lateral steering is intentionally omitted so that effort alone governs po
 \label{sec:scene}
 The 60 Hz physics loop is decoupled from the browser's \texttt{requestAnimationFrame} render loop. To sustain 60 FPS across 60 cyclists and 60\,km of scenery, all repeated geometry uses Three.js \texttt{InstancedMesh}:
 \begin{itemize}
-  \item \textbf{Articulated Cyclists:} Merged racing road-bike frames (diamond tubes, fork, drop bars, saddle), hollow 700c torus wheels, bib shorts, aero-tucked jerseys, arms to the hoods, aero helmets, subtle corner banking lean, and analytical 2-bone leg inverse kinematics driven by each rider's accumulated crank phase.
+  \item \textbf{Articulated Cyclists:} Merged racing road-bike frames (diamond tubes, fork, drop bars, saddle), hollow 700c torus wheels, bib shorts, aero-tucked jerseys, arms to the hoods, aero helmets, and analytical 2-bone leg inverse kinematics driven by each rider's accumulated crank phase. Bikes follow the line tangent plus lateral movement. For signed curvature $\kappa$ at the rider's offset and wheelbase $L$, steering follows $\arctan(L\kappa)$ and lean follows $\arctan(v^2\kappa/g_0)$ up to the lateral grip limit.
   \item \textbf{Topographic World:} Pre-baked PDOK BRT TOP10NL and Locatieserver data provide 266 land-cover biome segments (250\,m resolution: Kempen pine/oak woods, open polder farmland, villages, and Eindhoven Airport), 4{,}117 real side roads (asphalt, red \emph{fietspaden}, unpaved tracks, runway), 231 junctions with give-way markings and street signs, 307 carved/flat water bodies, and concrete bridge/viaduct meshes. A rider-centered elevation-following terrain tile renders biome ground colors and carved canal channels without flat-plane clipping.
   \item \textbf{HUD:} Includes a heading-up/overview minimap with live road network and upcoming junction/bridge callouts, a 2D paceline radar with feathered Gaussian wake clouds, and a 3-minute zone-colored temporal power graph.
 \end{itemize}

@@ -33,6 +33,7 @@ import { WaterIndex, buildStructureMeshes, buildWaterMeshes, isOnDeck } from './
 import { RouteHeightField, vergeHeight } from './terrain.ts';
 import { WARMUP_BGT_MAX_S, buildWarmupBgtScenery, nearBuilding } from './warmupBgt.ts';
 import type { PelotonSim } from './peloton.ts';
+import { bikeCornering } from './ridingLine.ts';
 import {
   routeToWorld,
   sampleRoute,
@@ -1720,7 +1721,6 @@ export class ChaingangScene {
   private readonly shadowInst: THREE.InstancedMesh;
   private readonly playerRing: THREE.Mesh;
 
-  private readonly route: Route;
   private readonly crankPhases: Float32Array;
   private readonly dummy = new THREE.Object3D();
   private readonly riderMatrix = new THREE.Matrix4();
@@ -1735,7 +1735,6 @@ export class ChaingangScene {
   private readonly upAxis = new THREE.Vector3(0, 1, 0);
 
   private readonly sample: RouteSample = { x: 0, z: 0, ele: 0, heading: 0, grade: 0, radius: 10000, ground: 0 };
-  private readonly sampleAhead: RouteSample = { x: 0, z: 0, ele: 0, heading: 0, grade: 0, radius: 10000, ground: 0 };
   private readonly worldPos = { x: 0, y: 0, z: 0 };
   private readonly zeroMatrix = new THREE.Matrix4().makeScale(0, 0, 0);
   private camHeading = 0;
@@ -1751,7 +1750,6 @@ export class ChaingangScene {
   public cameraMode: CameraMode = 'chase';
 
   constructor(container: HTMLElement, route: Route, waypoints: RouteWaypoints, riderCount: number) {
-    this.route = route;
     this.crankPhases = new Float32Array(riderCount);
     for (let i = 0; i < riderCount; i++) {
       this.crankPhases[i] = i * 1.7;
@@ -2165,11 +2163,12 @@ export class ChaingangScene {
         continue;
       }
 
-      sampleRoute(this.route, renderS, this.sample);
-      sampleRoute(this.route, renderS + 12, this.sampleAhead);
+      sampleRoute(sim.route, renderS, this.sample);
       routeToWorld(this.sample, renderLat, this.worldPos);
 
-      const yaw = -this.sample.heading;
+      const ds = r.s - r.prevS;
+      const drift = ds > 0.001 ? Math.atan2(r.lateral - r.prevLateral, ds) : 0;
+      const yaw = -this.sample.heading - drift;
       const x = this.worldPos.x;
       const y = this.worldPos.y + junctionLift(renderS);
       const z = this.worldPos.z;
@@ -2180,12 +2179,8 @@ export class ChaingangScene {
       const frameScaleY = 0.85 + 0.15 * hScale; // taller riders have taller frames / higher saddles
       const tuckDrop = (r.tuckFactor - 0.5) * 0.12;
 
-      // Subtle corner banking lean based on upcoming heading turn & speed
-      const dHeading = Math.atan2(
-        Math.sin(this.sampleAhead.heading - this.sample.heading),
-        Math.cos(this.sampleAhead.heading - this.sample.heading),
-      );
-      const lean = Math.max(-0.26, Math.min(0.26, -dHeading * (r.speed / 12) * 1.4));
+      const wheelZ = 0.94 + 0.06 * hScale;
+      const { lean, steer } = bikeCornering(sim.route, renderS, renderLat, r.speed, wheelZ);
 
       // Contact shadow stays flat on asphalt, scaled with rider build
       this.dummy.position.set(x, y + 0.08, z);
@@ -2196,13 +2191,14 @@ export class ChaingangScene {
 
       // Rider base transform (forward = -Z, up = +Y, right = +X)
       this.dummy.position.set(x, y + 0.06, z);
-      this.dummy.rotation.set(0, yaw, lean, 'YXZ');
+      // The riding line passes midway between the rear and steered front contact patches.
+      this.dummy.rotation.set(0, yaw - steer * 0.5, lean, 'YXZ');
       this.dummy.scale.set(1, 1, 1);
       this.dummy.updateMatrix();
       this.riderMatrix.copy(this.dummy.matrix);
 
       // Road bike frame scaled subtly for rider height (wheels remain standard 700c)
-      this.localMatrix.makeScale(1, frameScaleY, 0.94 + 0.06 * hScale);
+      this.localMatrix.makeScale(1, frameScaleY, wheelZ);
       this.composedMatrix.multiplyMatrices(this.riderMatrix, this.localMatrix);
       const frames = this.frames[r.bike];
       const wheels = this.wheels[r.bike];
@@ -2216,7 +2212,6 @@ export class ChaingangScene {
           (this.crankPhases[i] + dt * (r.cadenceRpm / 60) * Math.PI * 2) % (Math.PI * 2);
       }
       const crankAngle = this.crankPhases[i];
-      const wheelZ = 0.94 + 0.06 * hScale;
       const bbY = 0.30 * frameScaleY;
       const bbZ = 0.04 * wheelZ;
       this.localMatrix.makeRotationX(-crankAngle).setPosition(0, bbY, bbZ);
@@ -2227,11 +2222,11 @@ export class ChaingangScene {
       const wheelSpin = -renderS / 0.34;
 
       // Front & rear 700c wheels + spinning aero spoke discs
-      this.localMatrix.makeTranslation(0, 0.34, -0.52 * wheelZ);
+      this.localMatrix.makeRotationY(steer).setPosition(0, 0.34, -0.52 * wheelZ);
       this.composedMatrix.multiplyMatrices(this.riderMatrix, this.localMatrix);
       wheels.setMatrixAt(wheels.count++, this.composedMatrix);
       this.dummy.position.set(0, 0.34, -0.52 * wheelZ);
-      this.dummy.rotation.set(wheelSpin, 0, 0);
+      this.dummy.rotation.set(wheelSpin, steer, 0, 'YXZ');
       this.dummy.scale.set(1, 1, 1);
       this.dummy.updateMatrix();
       this.composedMatrix.multiplyMatrices(this.riderMatrix, this.dummy.matrix);
@@ -2440,7 +2435,7 @@ export class ChaingangScene {
     const p = sim.player;
     const pRenderS = p.prevS + (p.s - p.prevS) * renderAlpha;
     const pRenderLat = p.prevLateral + (p.lateral - p.prevLateral) * renderAlpha;
-    sampleRoute(this.route, pRenderS, this.sample);
+    sampleRoute(sim.route, pRenderS, this.sample);
     routeToWorld(this.sample, pRenderLat, this.worldPos);
 
     this.terrain.update(this.worldPos.x, this.worldPos.z, this.worldPos.y);

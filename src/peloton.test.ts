@@ -10,6 +10,7 @@ import {
   stepPelotonSim,
 } from './peloton.ts';
 import { DEFAULT_RIDER_AERO, DRIVETRAIN_EFF, integrateRiderSpeed, requiredPowerForSpeed } from './physics.ts';
+import { bikeCornering, buildRidingLine } from './ridingLine.ts';
 import { buildRoute, sampleRoute, type GpxPoint } from './route.ts';
 
 function makeStraightRoute(lengthKm = 15): ReturnType<typeof buildRoute> {
@@ -188,8 +189,10 @@ describe('double paceline & multi-group simulation', () => {
     // stationary rider should NOT magically snap into a moving group
     sim.player.s = 650; // ahead of collection so Group 2 is already at full warm-up speed (~8.3 m/s)
     sim.player.speed = 0;
+    sim.player.lateral = -0.5;
     advanceSimTime(sim, 115); // t = 145, Group 2 passed 650 at ~8.3 m/s while player stood still
     expect(sim.player.groupId).toBeNull();
+    expect(sim.player.lateral).toBe(-0.5);
 
     // Now place player just ahead of Group 3 (launches at t=240) and spin up to match speed
     advanceSimTime(sim, 95); // t = 240, Group 3 launches
@@ -205,8 +208,36 @@ describe('double paceline & multi-group simulation', () => {
     expect(sim.player.groupId).toBe(3);
   });
 
-  it('varies pack speed with wind direction and slows through corners before accelerating out', () => {
-    // Route heading north (0 rad) with a 90-degree turn to east at km 3.0
+  it.each([-1, 1])('follows the pavement and steers into a mirrored right-angle turn (%i)', (side) => {
+    const points = makeCornerPoints(side);
+    const road = buildRoute(points, 5);
+    const line = buildRidingLine(road);
+    const offset = (s: number) => {
+      const i = s / road.step;
+      const j = s / line.step;
+      return (line.x[j] - road.x[i]) * Math.cos(road.heading[i]) +
+        (line.z[j] - road.z[i]) * Math.sin(road.heading[i]);
+    };
+    expect(side * offset(2970)).toBeLessThan(0);
+    expect(side * offset(3000)).toBeGreaterThan(0);
+    expect(side * offset(3030)).toBeLessThan(0);
+    for (let s = 2960; s <= 3040; s++) {
+      const i = Math.round(s / line.step);
+      expect(line.halfWidth[i]).toBeGreaterThan(0.72 + 0.3);
+      const dx = line.x[i + 1] - line.x[i - 1];
+      const dz = line.z[i + 1] - line.z[i - 1];
+      expect(dx * Math.cos(line.heading[i]) + dz * Math.sin(line.heading[i])).toBeCloseTo(0, 5);
+    }
+    const slow = bikeCornering(line, 3000, 0, 2, 1);
+    const fast = bikeCornering(line, 3000, 0, 4, 1);
+    expect(side * slow.steer).toBeLessThan(0);
+    expect(side * fast.lean).toBeLessThan(side * slow.lean);
+    expect(fast.steer).toBeCloseTo(slow.steer);
+    expect(bikeCornering(line, 3000, 0, 0, 1).lean).toBeCloseTo(0);
+  });
+
+  function makeCornerPoints(side: number): GpxPoint[] {
+    // Route heading north with a 90-degree turn at km 3.0
     const pts: GpxPoint[] = [];
     const degLat = 1 / 111.195;
     const degLon = 1 / (111.195 * Math.cos((51.45 * Math.PI) / 180));
@@ -214,9 +245,13 @@ describe('double paceline & multi-group simulation', () => {
       pts.push({ lat: 51.45 + i * 0.01 * degLat, lon: 5.42, ele: 17 });
     }
     for (let i = 1; i <= 300; i++) {
-      pts.push({ lat: 51.45 + 3.0 * degLat, lon: 5.42 + i * 0.01 * degLon, ele: 17 });
+      pts.push({ lat: 51.45 + 3.0 * degLat, lon: 5.42 + side * i * 0.01 * degLon, ele: 17 });
     }
-    const route = buildRoute(pts, 5);
+    return pts;
+  }
+
+  it('varies pack speed with wind direction and slows through corners before accelerating out', () => {
+    const route = buildRoute(makeCornerPoints(1), 5);
     const wp = { collectionS: 100, startS: 200, finishS: 5500 };
 
     // Compare headwind (from N = 0 deg) vs tailwind (from S = 180 deg) on the north-bound straight

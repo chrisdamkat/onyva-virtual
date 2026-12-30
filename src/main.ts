@@ -304,7 +304,7 @@ function boot(): void {
         if (sim.ergMode) {
           trainer.setErgPower(sim.playerErgTargetW, now);
         } else {
-          sampleRoute(route, sim.player.s, trainerSample);
+          sampleRoute(sim.route, sim.player.s, trainerSample);
           const aw = computeApparentWind(sim.player.speed, trainerSample.heading, sim.wind);
           const gradePct = sim.player.phase === 'assembly' ? 0 : trainerSample.grade * 100;
           const cdaEff = DEFAULT_RIDER_AERO.baseCda * (1 - sim.player.draftReduction);
