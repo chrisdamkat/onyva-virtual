@@ -144,9 +144,8 @@ export function echelonTailPassSide(
   return fastLaneSign === -1 ? 'left' : 'right';
 }
 
-const ROTATION_SLOTS_PER_SEC = 0.16;
+const ROTATION_SLOTS_PER_SEC = 0.10;
 const WARMUP_ROTATION_SLOTS_PER_SEC = 0.08;
-const MAX_AI_POWER_W = 580;
 
 export const DEFAULT_GROUP_CONFIGS: readonly GroupConfig[] = [
   { id: 1, name: 'Group 1', targetKmh: 42, rolloutSec: 0, colorHex: 0xef4444, cssColor: '#ef4444' },
@@ -273,59 +272,41 @@ export function doublePacelineSlot(
   const trans = Math.min(1.25, half * 0.45);
   const span = Math.max(0.25, half - trans);
   const vStraight = packLength / span;
-  // Exact C1 velocity match at both ends of the semicircular turnarounds
-  const arcExt = (vStraight * trans) / Math.PI;
   // +1 = clockwise (left advances, right drops); -1 = counter-clockwise (right advances, left drops)
   const rotDir = -fastLaneSign;
 
   const leftLatAt = (d: number) => echelonLateralForOffset(d, 'fast', -1, wakeSlope, echelonStrength, halfWidth);
   const rightLatAt = (d: number) => echelonLateralForOffset(d, 'slow', -1, wakeSlope, echelonStrength, halfWidth);
 
-  if (wrapped < span) {
-    // Left column (ds increases with +u)
-    const dsBehind = packLength - vStraight * wrapped;
+  const frontHalf = wrapped < half;
+  const phase = frontHalf ? wrapped : wrapped - half;
+  const direction = frontHalf ? rotDir : -rotDir;
+  if (phase < span) {
+    const dsBehind = frontHalf ? packLength - vStraight * phase : vStraight * phase;
     return {
       ds: -dsBehind,
-      lateral: leftLatAt(dsBehind),
-      isAdvancing: rotDir > 0,
-      dsPerSlot: rotDir * vStraight,
+      lateral: frontHalf ? leftLatAt(dsBehind) : rightLatAt(dsBehind),
+      isAdvancing: direction > 0,
+      dsPerSlot: direction * vStraight,
     };
   }
-  if (wrapped < half) {
-    // Front turnaround between left and right columns
-    const t = (wrapped - span) / trans;
-    const smooth = 0.5 - 0.5 * Math.cos(Math.PI * t);
-    const ds = arcExt * Math.sin(Math.PI * t);
-    const leftLat = leftLatAt(0);
-    const rightLat = rightLatAt(0);
-    return {
-      ds,
-      lateral: leftLat + (rightLat - leftLat) * smooth,
-      isAdvancing: rotDir > 0 ? t < 0.5 : t > 0.5,
-      dsPerSlot: rotDir * vStraight * Math.cos(Math.PI * t),
-    };
-  }
-  if (wrapped < half + span) {
-    // Right column (ds decreases with +u)
-    const dsBehind = vStraight * (wrapped - half);
-    return {
-      ds: -dsBehind,
-      lateral: rightLatAt(dsBehind),
-      isAdvancing: rotDir < 0,
-      dsPerSlot: -rotDir * vStraight,
-    };
-  }
-  // Tail turnaround between right and left columns
-  const t = (wrapped - (half + span)) / trans;
-  const smooth = 0.5 - 0.5 * Math.cos(Math.PI * t);
-  const ds = -packLength - arcExt * Math.sin(Math.PI * t);
-  const rightLat = rightLatAt(packLength);
-  const leftLat = leftLatAt(packLength);
+
+  // Hold column speed until clear, then reverse relative velocity over half a slot.
+  // Integrating that linear ramp gives a parabola tangent to both straights.
+  const turn = Math.min(0.5, trans);
+  const x = phase - span - trans / 2;
+  const t = Math.max(0, Math.min(1, 0.5 + x / turn));
+  const extension = vStraight * (Math.abs(x) >= turn / 2
+    ? trans / 2 - Math.abs(x)
+    : trans / 2 - turn / 4 - x * x / turn);
+  const d = frontHalf ? 0 : packLength;
+  const across = 0.5 - 0.5 * Math.cos(Math.PI * t);
+  const left = leftLatAt(d);
   return {
-    ds,
-    lateral: rightLat + (leftLat - rightLat) * smooth,
-    isAdvancing: rotDir > 0 ? t > 0.5 : t < 0.5,
-    dsPerSlot: -rotDir * vStraight * Math.cos(Math.PI * t),
+    ds: frontHalf ? extension : -packLength - extension,
+    lateral: left + (rightLatAt(d) - left) * (frontHalf ? across : 1 - across),
+    isAdvancing: direction * x < 0,
+    dsPerSlot: direction * vStraight * (1 - 2 * t),
   };
 }
 
@@ -614,6 +595,22 @@ function followLane(rider: RiderState, target: number, dt: number, maxSpeed = 1.
   rider.lateral += Math.max(-step, Math.min(step, target - rider.lateral));
 }
 
+function advanceSlotRider(sim: PelotonSim, rider: RiderState, accel: number, road: RouteSample, dt: number): void {
+  const prevSpeed = rider.speed;
+  rider.speed = Math.max(0, prevSpeed + accel * dt);
+  rider.s = Math.min(sim.route.length - 5, rider.s + rider.speed * dt);
+
+  // Midpoint speed makes inertial work exactly equal to the change in kinetic energy.
+  rider.powerW = requiredPowerWithAccel(
+    (prevSpeed + rider.speed) / 2,
+    dt > 0 ? (rider.speed - prevSpeed) / dt : 0,
+    road.grade,
+    road.heading,
+    sim.wind,
+    rider.draftReduction,
+  );
+}
+
 /** Advance simulation by dt seconds (fixed timestep, e.g. 1/60 s). */
 export function stepPelotonSim(sim: PelotonSim, dt: number): void {
   sim.simTimeSec += dt;
@@ -831,19 +828,8 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
     // Critically damped spring-damper: zeta = 3.4 / (2 * sqrt(2.8)) ~= 1.01
     const errS = targetS - (r.s + r.speed * slotLeadTime);
     const accel = Math.max(-4.0, Math.min(2.8, 2.8 * errS + 3.4 * (desiredV - r.speed)));
-    r.speed = Math.max(0, r.speed + accel * dt);
-    r.s = Math.min(sim.route.length - 5, r.s + r.speed * dt);
-
     sampleRoute(sim.route, r.s, _sample);
-    const steadyW = requiredPowerForSpeed(
-      r.speed,
-      _sample.grade,
-      _sample.heading,
-      sim.wind,
-      r.draftReduction,
-      DEFAULT_RIDER_AERO,
-    );
-    r.powerW = Math.max(0, Math.min(MAX_AI_POWER_W, steadyW + Math.max(0, accel) * DEFAULT_RIDER_AERO.massKg * r.speed));
+    advanceSlotRider(sim, r, accel, _sample, dt);
 
     // Smooth lateral tracking into paceline/echelon slot
     followLane(r, slot.lateral, dt);
@@ -901,19 +887,7 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
         const errS = slotTargetS + cadDelta * 0.25 - (p.s + p.speed * slotLeadTime);
         const errV = slotDesiredV - p.speed;
         const accel = Math.max(-3.5, Math.min(2.2, 2.0 * errS + 2.9 * errV));
-        const prevSpeed = p.speed;
-        p.speed = Math.max(0, prevSpeed + accel * dt);
-        p.s = Math.min(sim.route.length - 5, p.s + p.speed * dt);
-
-        // Midpoint speed makes inertial work exactly equal to the change in kinetic energy.
-        p.powerW = requiredPowerWithAccel(
-          (prevSpeed + p.speed) / 2,
-          dt > 0 ? (p.speed - prevSpeed) / dt : 0,
-          _sample.grade,
-          _sample.heading,
-          sim.wind,
-          p.draftReduction,
-        );
+        advanceSlotRider(sim, p, accel, _sample, dt);
         sim.playerHoldPowerW = p.powerW;
 
         followLane(p, targetLat, dt);

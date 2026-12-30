@@ -329,7 +329,54 @@ describe('double paceline & multi-group simulation', () => {
     expect(sim.player.s).toBeGreaterThan(g.tailS - 1.5);
   });
 
-  it('accounts for kinetic energy through both turns of a tailwind rotation', () => {
+  it('keeps a steady exposed pull before each ten-second handoff at unchanged group pace', () => {
+    const sim = createPelotonSim(makeStraightRoute(6), { collectionS: 100, startS: 500, finishS: 5500 }, {
+      startTimeSec: 0, wind: { speedMs: 0, fromDeg: 0 }, groupConfigs: DEFAULT_GROUP_CONFIGS.slice(0, 1),
+    });
+    advanceSimTime(sim, 220);
+    const group = sim.groups[0];
+    const dt = 1 / 60;
+    const startS = group.leadS;
+    const pulls = new Set<number>();
+    let leader = sim.riders.reduce((a, b) => a.s > b.s ? a : b);
+    let takeover = -1;
+    let maxPowerError = 0;
+    let maxAccel = 0;
+    let maxHandoffGap = 0;
+    for (let i = 0; i < 110 / dt; i++) {
+      const before = sim.riders.map(r => r.speed);
+      stepPelotonSim(sim, dt);
+      const first = sim.riders.reduce((a, b) => a.s > b.s ? a : b);
+      if (first !== leader) {
+        if (takeover >= 0) {
+          expect((i - takeover) * dt).toBeCloseTo(10, 1);
+          pulls.add(leader.id);
+        }
+        leader = first;
+        takeover = i;
+      }
+      if (takeover >= 0 && (i - takeover) * dt < 2.4) {
+        const exposedW = requiredPowerForSpeed(leader.speed, 0, 0, sim.wind, 0);
+        maxPowerError = Math.max(maxPowerError, Math.abs(leader.powerW - exposedW));
+        expect(leader.speed).toBeGreaterThan(group.speed);
+      }
+      let advancingFront = -Infinity;
+      sim.riders.forEach((r, j) => {
+        maxAccel = Math.max(maxAccel, Math.abs(r.speed - before[j]) / dt);
+        if (r.speed > group.speed && r.speed >= before[j] - 0.005 * dt) {
+          advancingFront = Math.max(advancingFront, r.s);
+        }
+      });
+      maxHandoffGap = Math.max(maxHandoffGap, leader.s - advancingFront);
+    }
+    expect(pulls.size).toBe(sim.riders.length);
+    expect(maxPowerError).toBeLessThan(2);
+    expect(maxAccel).toBeLessThan(0.12);
+    expect(maxHandoffGap).toBeLessThan(2.5);
+    expect((group.leadS - startS) / 110 * 3.6).toBeCloseTo(42, 2);
+  });
+
+  it('accounts for kinetic energy for all riders through both turns of a tailwind rotation', () => {
     const sim = createPelotonSim(makeStraightRoute(6), { collectionS: 100, startS: 500, finishS: 5500 }, {
       startTimeSec: 0, wind: { speedMs: 3.8, fromDeg: 180 }, groupConfigs: DEFAULT_GROUP_CONFIGS.slice(0, 1),
     });
@@ -340,18 +387,21 @@ describe('double paceline & multi-group simulation', () => {
     let rearWorkJ = 0;
     let maxErrorJ = 0;
     let minClearance = Infinity;
-    for (let i = 0; i < 62.5 / dt; i++) {
-      const before = p.speed;
+    for (let i = 0; i < 100 / dt; i++) {
+      const before = sim.riders.map(r => r.speed);
       stepPelotonSim(sim, dt);
-      const steadyW = requiredPowerForSpeed((before + p.speed) / 2, 0, 0, sim.wind, p.draftReduction);
-      const workJ = (p.powerW - steadyW) * DRIVETRAIN_EFF * dt;
-      const deltaK = 0.5 * DEFAULT_RIDER_AERO.massKg * 1.02 * (p.speed ** 2 - before ** 2);
-      maxErrorJ = Math.max(maxErrorJ, Math.abs(workJ - deltaK));
-      if (p.s >= sim.groups[0].frontS) frontWorkJ += workJ;
-      if (p.s <= sim.groups[0].tailS) rearWorkJ += workJ;
-      for (const r of sim.riders) {
-        if (r !== p) minClearance = Math.min(minClearance, Math.hypot(p.s - r.s, p.lateral - r.lateral));
-      }
+      sim.riders.forEach((r, j) => {
+        const steadyW = requiredPowerForSpeed((before[j] + r.speed) / 2, 0, 0, sim.wind, r.draftReduction);
+        const workJ = (r.powerW - steadyW) * DRIVETRAIN_EFF * dt;
+        const deltaK = 0.5 * DEFAULT_RIDER_AERO.massKg * 1.02 * (r.speed ** 2 - before[j] ** 2);
+        maxErrorJ = Math.max(maxErrorJ, Math.abs(workJ - deltaK));
+        if (r === p && p.s >= sim.groups[0].frontS) frontWorkJ += workJ;
+        if (r === p && p.s <= sim.groups[0].tailS) rearWorkJ += workJ;
+        for (let k = 0; k < j; k++) {
+          const other = sim.riders[k];
+          minClearance = Math.min(minClearance, Math.hypot(r.s - other.s, r.lateral - other.lateral));
+        }
+      });
     }
     expect(frontWorkJ).toBeLessThan(0);
     expect(rearWorkJ).toBeGreaterThan(0);
