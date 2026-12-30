@@ -226,7 +226,13 @@ The pack follows a shared cubic B-spline sampled at one-metre route intervals. L
   \sqrt{v_{\text{cap}}(s+\delta)^2 + 2 a_{\text{brk}}\delta}\right), \quad
   a_{\text{brk}} = 0.55\,\mathrm{m/s^2}.
 \end{equation}
-The leader eases towards the envelope 1.5\,s ahead while checking the next step separately so a short apex cannot be skipped. In the main segment, braking accumulates a kinetic energy deficit $E$. After the pace ramp the extra exit effort is $\min(0.9P_{\text{target}}, E/(2.5\,\mathrm{s}\cdot\eta))$, independent of wind pacing. The deficit falls by the greater of kinetic energy regained and extra work delivered at the wheel, so a descent can end the effort early and a headwind cannot sustain it indefinitely.
+For consecutive speed minima $v_1,v_2$ separated by $D\leq L=120\,\mathrm{m}$, we treat the bends as one sequence. At fractional distance $t$ between the minima, we further limit the squared speed to
+\begin{equation}
+  (1-t)v_1^2+t v_2^2 + a_{\text{brk}}(D^2/L)t(1-t).
+\end{equation}
+This interpolates kinetic energy with less room to accelerate on shorter straights. At distance $d$ after the final apex, the squared speed limit rises progressively as $v_2^2+a_{\text{brk}}d^2/(15\,\mathrm{m})$ over the next 120\,m. Neither adjustment raises the original braking envelope.
+
+The leader eases towards the envelope 1.5\,s ahead while checking the next step separately so a short apex cannot be skipped. In the main segment, braking accumulates a kinetic energy deficit $E$. After the pace ramp the extra exit effort is $\min(0.9P_{\text{target}}, E/(2.5\,\mathrm{s}\cdot\eta))$, independent of wind pacing. While the envelope constrains speed, only actual changes in kinetic energy update the deficit. Once clear, the deficit falls by the greater of kinetic energy regained and extra work delivered at the wheel, so a descent can end the effort early and a headwind cannot sustain it indefinitely.
 
 Individual AI riders track their rotating slot target $(s_k^*, v_k^*)$ via a critically damped spring-damper ($\zeta = 3.4 / (2\sqrt{2.8}) \approx 1.01$):
 \begin{equation}

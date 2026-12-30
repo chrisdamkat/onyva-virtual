@@ -93,7 +93,40 @@ export function buildRidingLine(road: Route): RidingLine {
       Math.sqrt(next * next + 2 * braking * step),
     );
   }
+  linkCloseBends(line, braking);
   return line;
+}
+
+function linkCloseBends({ cornerSpeed: speed, step }: RidingLine, braking: number): void {
+  const lookAheadM = 120;
+  const apexes: number[] = [];
+  for (let i = 1; i < speed.length - 1; i++) {
+    if (speed[i] <= speed[i - 1] && speed[i] < speed[i + 1]) apexes.push(i);
+  }
+  for (let k = 1; k < apexes.length; k++) {
+    const start = apexes[k - 1];
+    const end = apexes[k];
+    const gap = (end - start) * step;
+    if (gap > lookAheadM) continue;
+
+    // Interpolate kinetic energy between apexes. Short gaps leave little room
+    // to build speed before braking again, even if the road briefly straightens.
+    for (let j = start + 1; j < end; j++) {
+      const t = (j - start) / (end - start);
+      const v2 = (1 - t) * speed[start] ** 2 + t * speed[end] ** 2;
+      const room = braking * gap ** 2 / lookAheadM * t * (1 - t);
+      speed[j] = Math.min(speed[j], Math.sqrt(v2 + room));
+    }
+
+    // At the last bend, progressively release the envelope over the exit
+    // instead of demanding full recovery power in the first pedal stroke.
+    if (k + 1 < apexes.length && (apexes[k + 1] - end) * step <= lookAheadM) continue;
+    const releaseM = 15;
+    for (let j = end + 1; j < speed.length && (j - end) * step <= lookAheadM; j++) {
+      const distance = (j - end) * step;
+      speed[j] = Math.min(speed[j], Math.sqrt(speed[end] ** 2 + braking * distance ** 2 / releaseM));
+    }
+  }
 }
 
 export function lineValue(line: RidingLine, values: Float32Array, s: number): number {

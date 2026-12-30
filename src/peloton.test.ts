@@ -268,6 +268,35 @@ describe('double paceline & multi-group simulation', () => {
     expect(apexKmh(150)).toBeLessThan(17);
   });
 
+  it('holds a steady pace between linked bends and builds effort after the last apex', () => {
+    const points = makeCornerPoints(1).slice(0, 308);
+    const secondTurn = points[307];
+    for (let i = 1; i <= 150; i++) {
+      points.push({ ...secondTurn, lat: secondTurn.lat + i * 0.01 / 111.195 });
+    }
+    const sim = createPelotonSim(buildRoute(points, 5), { collectionS: 100, startS: 200, finishS: 4400 }, {
+      startTimeSec: 0, wind: { speedMs: 0, fromDeg: 0 }, groupConfigs: DEFAULT_GROUP_CONFIGS.slice(0, 1),
+    });
+    advanceSimTime(sim, 240);
+    const g = sim.groups[0];
+    const between: number[] = [];
+    const exit: number[] = [];
+    let peakBetweenW = 0;
+    for (let i = 0; i < 90 * 60 && g.leadS < 3150; i++) {
+      stepPelotonSim(sim, 1 / 60);
+      if (g.leadS >= 3000 && g.leadS < 3070) {
+        between.push(g.speed * 3.6);
+        peakBetweenW = Math.max(peakBetweenW, sim.player.powerW);
+      }
+      if (g.leadS >= 3065) exit.push(sim.player.powerW);
+    }
+    expect(Math.max(...between) - Math.min(...between)).toBeLessThan(3);
+    expect(peakBetweenW).toBeLessThan(400);
+    expect(Math.max(...exit)).toBeGreaterThan(500);
+    expect(Math.max(...exit.slice(30).map((w, i) => w - exit[i]))).toBeLessThan(300);
+    expect(g.speed * 3.6).toBeGreaterThan(37);
+  });
+
   it('varies pack speed with wind direction and slows through corners before accelerating out', () => {
     const route = buildRoute(makeCornerPoints(1), 5);
     const wp = { collectionS: 100, startS: 200, finishS: 5500 };

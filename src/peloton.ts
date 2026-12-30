@@ -772,13 +772,14 @@ export function stepPelotonSim(sim: PelotonSim, dt: number): void {
       const cap = lineValue(sim.route, sim.route.cornerSpeed, g.leadS + nextSpeed * dt);
       const ahead = lineValue(sim.route, sim.route.cornerSpeed, g.leadS + g.speed * preview);
       const limit = Math.min(cap, g.speed + (ahead - g.speed) * dt / preview);
-      const braking = limit < nextSpeed && limit < g.speed;
+      const cornerLimited = limit < nextSpeed;
       nextSpeed = Math.min(nextSpeed, Math.max(g.speed - 2.8 * dt, limit));
       if (g.phase === 'chaingang') {
         const deltaK = 0.5 * DEFAULT_RIDER_AERO.massKg * 1.02 * (nextSpeed ** 2 - g.speed ** 2);
-        // A descent can restore speed sooner; a headwind must not prolong the effort indefinitely.
-        if (braking) g.cornerEnergyJ -= deltaK;
-        else g.cornerEnergyJ = Math.max(0, g.cornerEnergyJ - Math.max(deltaK, exitW * DRIVETRAIN_EFF * dt));
+        // A bend can prevent the planned exit effort. Count only actual kinetic energy
+        // changes while constrained, and work against wind or grade once clear.
+        const recovered = cornerLimited ? deltaK : Math.max(deltaK, exitW * DRIVETRAIN_EFF * dt);
+        g.cornerEnergyJ = Math.max(0, g.cornerEnergyJ - recovered);
       }
     }
     g.speed = nextSpeed;
