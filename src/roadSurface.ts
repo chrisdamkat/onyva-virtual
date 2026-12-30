@@ -573,7 +573,7 @@ function buildAdaptiveStations(route: Route, startS: number, endS: number): Arra
     const seg = roadSegmentAt(ROAD_PROFILE, s);
     let matKey = routeMaterialAt(seg, s);
     // Rouwven and the airport approach have red fietssuggestiestroken on both sides.
-    if ((biomeAt(ROUTE_ENV, s) === 'airport' || s >= 53390) &&
+    if ((biomeAt(ROUTE_ENV, s) === 'airport' || s >= 52361) &&
         (matKey === 'asphalt_rural60' || matKey === 'asphalt_lane' || matKey === 'asphalt_sandy')) {
       matKey = 'asphalt_cyclelane';
     }
@@ -764,14 +764,14 @@ function addRoadChunk(
       // rather than letting aerial imagery or grass show through the crossing.
       const motor = midS >= 2304 && midS < 2336.5;
       const cycle = midS >= 2336.5 && midS < 2339.5;
-      const table = midS >= 23170 && midS < 23182;
+      const table = midS >= 22141 && midS < 22153;
       if (motor || cycle || table) {
         for (const side of [-1, 1]) {
           if (cycle && side < 0) continue;
           const apron = motor ? crossing : table ? tableLink : cycleLink;
           for (const corner of side > 0 ? [0, 1, 2, 1, 3, 2] : [0, 2, 1, 1, 2, 3]) {
             const row = corner >= 2 ? next : st;
-            const reach = table ? 2.6 - Math.max(0, Math.abs(row.s - 23176) - 3) * 0.8 : 1.9;
+            const reach = table ? 2.6 - Math.max(0, Math.abs(row.s - 22147) - 3) * 0.8 : 1.9;
             const outer = corner % 2 !== 0;
             const lat = side * (row.halfW + (outer ? reach : -0.02));
             apron.push(row.x + Math.cos(row.heading) * lat,
@@ -1164,7 +1164,7 @@ export function buildTexturedSideRoads(
     // The A58 carries a parallel local road on the same deck, right of the ridden path.
     const lateral = (i: number) => (xs[i] - route.x[midIdx]) * Math.cos(route.heading[midIdx]) +
       (zs[i] - route.z[midIdx]) * Math.sin(route.heading[midIdx]);
-    const parallel = road.kind === RoadKind.Paved && midS > 9740 && midS < 10090 &&
+    const parallel = road.kind === RoadKind.Paved && midS > 8711 && midS < 9061 &&
       lateral(xs.length >> 1) > 4 && lateral(xs.length >> 1) < 10 && Math.abs(lateral(xs.length - 1) - lateral(0)) < 4;
     const half = parallel ? 3.35 : road.width / 2;
     const fallback = route.groundEle[Math.max(0, midIdx)];

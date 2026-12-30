@@ -44,20 +44,20 @@ export function biomeAt(env: RouteEnvironment, s: number): BiomeType {
 
 /** Street View shows a field opposite a wooded bank on these otherwise single-biome stretches. */
 export function roadsideBiome(s: number, side: number): BiomeType {
-  if (s >= 25420 && s < 25600) return side < 0 ? 'urban' : 'farmland';
-  if ((s >= 37630 && s < 37870) || (s >= 39290 && s < 39540)) return side < 0 ? 'farmland' : 'forest';
-  if (s >= 47100 && s < 47300) return side < 0 ? 'forest' : 'farmland';
-  if (s >= 57790 && s < 58870) return 'airport';
-  if (s >= 43970 && s < 44270) return 'forest';
-  if (s >= 17650 && s < 17925) return side < 0 ? 'farmland' : 'forest';
-  if ((s >= 20475 && s < 20600) || (s >= 21750 && s < 21875) || (s >= 30240 && s < 30360)) {
+  if (s >= 24391 && s < 24571) return side < 0 ? 'urban' : 'farmland';
+  if ((s >= 36601 && s < 36841) || (s >= 38261 && s < 38511)) return side < 0 ? 'farmland' : 'forest';
+  if (s >= 46071 && s < 46271) return side < 0 ? 'forest' : 'farmland';
+  if (s >= 56761 && s < 57841) return 'airport';
+  if (s >= 42941 && s < 43241) return 'forest';
+  if (s >= 16621 && s < 16896) return side < 0 ? 'farmland' : 'forest';
+  if ((s >= 19446 && s < 19571) || (s >= 20721 && s < 20846) || (s >= 29211 && s < 29331)) {
     return side < 0 ? 'forest' : 'farmland';
   }
-  if (s >= 24765 && s < 24875) return 'urban';
-  if ((s >= 24710 && s < 24765) || (s >= 15535 && s < 15625)) return side < 0 ? 'farmland' : 'urban';
-  if (s >= 36630 && s < 36900) return 'farmland';
-  if (s >= 44275 && s < 44400) return side < 0 ? 'forest' : 'farmland';
-  if (s >= 53390 && s < 53565) return side < 0 ? 'farmland' : 'urban';
+  if (s >= 23736 && s < 23846) return 'urban';
+  if ((s >= 23681 && s < 23736) || (s >= 14506 && s < 14596)) return side < 0 ? 'farmland' : 'urban';
+  if (s >= 35601 && s < 35871) return 'farmland';
+  if (s >= 43246 && s < 43371) return side < 0 ? 'forest' : 'farmland';
+  if (s >= 52361 && s < 52536) return side < 0 ? 'farmland' : 'urban';
   return biomeAt(ROUTE_ENV, s);
 }
 

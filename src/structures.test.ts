@@ -119,9 +119,9 @@ describe('bridge and underpass elevation profiles', () => {
 
   it('elevates the parallel carriageway beside the A58 cycle deck but not the motorway underneath', () => {
     const route = straightRoute(11, () => 17);
-    const bridge: RouteStructure = { type: 'overroad', s0: 9877, s1: 9960, rise: 6.5 };
+    const bridge: RouteStructure = { type: 'overroad', s0: 8848, s1: 8931, rise: 6.5 };
     applyStructures(route, [bridge]);
-    const z = route.z[9920 / route.step];
+    const z = route.z[8890 / route.step];
     const network = new RoadNetwork({
       roads: [
         { k: RoadKind.Paved, w: 5.4, p: [7, z - 25, 7, z + 25] },
@@ -131,7 +131,7 @@ describe('bridge and underpass elevation profiles', () => {
     });
     const mat = new THREE.MeshStandardMaterial();
     const field = new RouteHeightField(route, s => isOnDeck([bridge], s));
-    const group = buildTexturedSideRoads(network, field, route, 9800, 10000, {
+    const group = buildTexturedSideRoads(network, field, route, 8770, 8970, {
       sideMaterials: [mat, mat, mat, mat, mat, mat],
     });
     expect(group.children).toHaveLength(2);

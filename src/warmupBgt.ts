@@ -90,7 +90,7 @@ function mulberry32(seed: number): () => number {
 }
 
 /**
- * Build route-wide BGT buildings and survey-grade warmup geometry (s = 0..6750 m):
+ * Build route-wide BGT buildings and survey-grade warmup geometry (s = 0..5721 m):
  * - Exact BGT road/intersection/park-path polygons (`wegdeel`) with PBR textures
  * - Exact BGT traffic islands (`verkeerseiland`) with raised curbs & grass
  * - Simplified BGT footprints (`pand`), with estimated heights and Street View-inspired materials
@@ -371,7 +371,7 @@ function addBuildings(
     const farm = heersdijk || pallande || mousten;
     const eaves = farm ? 3.25 : rural && !lopenseHouse ? (hall ? 4.6 : Math.min(3.7, bldg.h)) : bldg.h;
     const eaveY = groundY + eaves;
-    const plaster = heersdijk || (Math.abs(station - 24755) < 15 && bldg.h === 7.4);
+    const plaster = heersdijk || (Math.abs(station - 23726) < 15 && bldg.h === 7.4);
     const wallColorHex = plaster ? 0xfff8ee : lopenseHouse ? 0xbba58d :
       pallande || mousten ? 0x765849 : brickPalette[Math.floor(rand() * brickPalette.length)];
     tmpCol.setHex(wallColorHex);

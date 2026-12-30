@@ -27,7 +27,7 @@
 \maketitle
 
 \begin{abstract}
-We present the mathematical formulation, software architecture, and empirical validation of \emph{Onyva Virtual}, a browser-based 3D cycling simulator modeling a multi-group rotating chaingang along the Eindhoven--Veldhoven--Kempen route (\texttt{ONYVA27.gpx}, 66.30\,km). The simulator couples a 60\,Hz fixed-timestep longitudinal physics engine with a fuzzy 2D apparent-wind wake drafting model, $C^1$-smooth stadium-loop double-paceline rotation that dynamically adapts into crosswind echelons (\emph{waaiers}), mass-integrated group-leader inertia, and an ERG-plus-cadence-modulation rider controller designed for smart-trainer responsiveness. Real-world topographic features---including 4{,}117 side roads, 231 junctions, 307 water bodies, and 14 bridges, viaducts, and underpasses with synthetic elevation ramps---are baked from official Dutch Kadaster PDOK BRT TOP10NL datasets and rendered at interactive frame rates in Three.js using instanced geometry and 2-bone inverse kinematics. Headless 1\,Hz validation against a real recorded 54.2\,km group ride (\texttt{Onyva.gpx}) reproduces elapsed duration within 12\,s (79.1\,min vs.\ 79.3\,min), mean speed within 0.1\,km/h (41.1 vs.\ 41.0\,km/h), and mean power within 4.3\% (286.7\,W vs.\ 299.6\,W) while maintaining smooth, Wahoo KICKR-compatible ERG power transitions.
+We present the mathematical formulation, software architecture, and empirical validation of \emph{Onyva Virtual}, a browser-based 3D cycling simulator modeling a multi-group rotating chaingang along the Eindhoven--Veldhoven--Kempen route (\texttt{ONYVA27.gpx}, 65.27\,km). The simulator couples a 60\,Hz fixed-timestep longitudinal physics engine with a fuzzy 2D apparent-wind wake drafting model, $C^1$-smooth stadium-loop double-paceline rotation that dynamically adapts into crosswind echelons (\emph{waaiers}), mass-integrated group-leader inertia, and an ERG-plus-cadence-modulation rider controller designed for smart-trainer responsiveness. Real-world topographic features---including 4{,}117 side roads, 231 junctions, 307 water bodies, and 14 bridges, viaducts, and underpasses with synthetic elevation ramps---are baked from official Dutch Kadaster PDOK BRT TOP10NL datasets and rendered at interactive frame rates in Three.js using instanced geometry and 2-bone inverse kinematics. Headless 1\,Hz validation against a real recorded 54.2\,km group ride (\texttt{Onyva.gpx}) reproduces elapsed duration within 12\,s (79.1\,min vs.\ 79.3\,min), mean speed within 0.1\,km/h (41.1 vs.\ 41.0\,km/h), and mean power within 4.3\% (286.7\,W vs.\ 299.6\,W) while maintaining smooth, Wahoo KICKR-compatible ERG power transitions.
 \end{abstract}
 
 \section{Introduction and Event Structure}
@@ -37,7 +37,7 @@ Group road cycling on flat, wind-exposed terrain is governed primarily by aerody
 
 \begin{table}[t]
 \centering
-\caption{Route waypoints and staggered group configuration on \texttt{ONYVA27.gpx} (66.30\,km total).}
+\caption{Route waypoints and staggered group configuration on \texttt{ONYVA27.gpx} (65.27\,km total).}
 \label{tab:event}
 \small
 \begin{tabular}{@{}lrr@{}}
@@ -45,8 +45,8 @@ Group road cycling on flat, wind-exposed terrain is governed primarily by aerody
 \textbf{Event Waypoint / Group} & \textbf{Distance / Pace} & \textbf{Schedule / Role} \\
 \midrule
 Collection Point & 0.10\,km & Assembly (\texttt{19:00}) \\
-Main Segment Start & 6.53\,km & End warm-up (30\,km/h) \\
-Finish & 58.49\,km & 51.95\,km main segment \\
+Main Segment Start & 5.70\,km & End warm-up (30\,km/h) \\
+Finish & 57.66\,km & 51.96\,km main segment \\
 \midrule
 Group 1 -- Group 5 & 42--34\,km/h & \texttt{19:00}--\texttt{19:08} (+2 min) \\
 Group 6 (Peloton Plaisir) & 32\,km/h & \texttt{19:10} rollout \\
@@ -58,7 +58,7 @@ Group 6 (Peloton Plaisir) & 32\,km/h & \texttt{19:10} rollout \\
 \label{sec:route}
 
 \subsection{Local Tangent-Plane Projection}
-Trackpoints $(\varphi_i, \lambda_i, h_i)$ from \texttt{ONYVA27.gpx} ($1{,}175$ planned points) are accumulated by great-circle Haversine distance $s_i$ and resampled uniformly at $\Delta s = 5\,\mathrm{m}$ into a local East--Up--South Cartesian frame anchored at $(\varphi_0, \lambda_0)$:
+Trackpoints $(\varphi_i, \lambda_i, h_i)$ from \texttt{ONYVA27.gpx} ($1{,}163$ planned points) are accumulated by great-circle Haversine distance $s_i$ and resampled uniformly at $\Delta s = 5\,\mathrm{m}$ into a local East--Up--South Cartesian frame anchored at $(\varphi_0, \lambda_0)$:
 \begin{equation}
   x(s) = (\lambda(s) - \lambda_0)\, R_\oplus \frac{\pi}{180}\cos\varphi_0, \qquad
   z(s) = -(\varphi(s) - \varphi_0)\, R_\oplus \frac{\pi}{180},

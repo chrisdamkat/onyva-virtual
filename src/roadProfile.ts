@@ -130,8 +130,8 @@ export type RoadMaterialKey =
 
 // Street View approach bars at Nieuwedijk and Achterste Heistraat, in live route metres.
 export const junctionTables = [
-  { start: 23161, end: 23191, ramp: 4 },
-  { start: 31119, end: 31129, ramp: 3 },
+  { start: 22132, end: 22162, ramp: 4 },
+  { start: 30090, end: 30100, ramp: 3 },
 ];
 
 export function junctionLift(s: number): number {
@@ -146,12 +146,12 @@ export function routeSurfaceAt(seg: RoadSegment, s: number): RoadSurface {
   if (s >= 96 && s <= 117) return 'klinkers';
   if (s > 117 && s < 1211) return 'fietspad';
   if (s >= 2295 && s < 2370) return 'fietspad';
-  if (s >= 31119 && s < 31129) return 'asphalt';
+  if (s >= 30090 && s < 30100) return 'asphalt';
   if (s >= 4270 && s <= 4480) return 'fietspad';
-  if (s >= 9740 && s < 10090) return 'fietspad';
-  if (s >= 18390 && s < 19310) return 'fietspad';
-  if (s >= 11355 && s < 11420) return 'asphalt';
-  return s >= 30230 && s <= 30360 && seg.surface === 'klinkers' ? 'asphalt' : seg.surface;
+  if (s >= 8711 && s < 9061) return 'fietspad';
+  if (s >= 17361 && s < 18281) return 'fietspad';
+  if (s >= 10326 && s < 10391) return 'asphalt';
+  return s >= 29201 && s <= 29331 && seg.surface === 'klinkers' ? 'asphalt' : seg.surface;
 }
 
 export function routeMaterialAt(seg: RoadSegment, s: number): RoadMaterialKey {
@@ -159,15 +159,15 @@ export function routeMaterialAt(seg: RoadSegment, s: number): RoadMaterialKey {
   if (s < 1211) return 'park_path';
   if (s >= 2304 && s < 2336.5) return 'asphalt_urban';
   if (s >= 2295 && s < 2370) return 'park_path';
-  if (s >= 23159 && s < 23193) return 'red_table';
-  if (s >= 31119 && s < 31129) return 'asphalt_urban';
+  if (s >= 22130 && s < 22164) return 'red_table';
+  if (s >= 30090 && s < 30100) return 'asphalt_urban';
   if (s >= 3260 && s <= 3420) return 'underpass';
-  if (s >= 43970 && s < 44270) return 'asphalt_urban';
-  if (s >= 36440 && s < 36630) return 'asphalt_sandy';
+  if (s >= 42941 && s < 43241) return 'asphalt_urban';
+  if (s >= 35411 && s < 35601) return 'asphalt_sandy';
   if (s >= 4270 && s <= 4480) return 'fietspad_grey';
-  if (s >= 9740 && s < 10090) return 'asphalt_urban';
-  if (s >= 18390 && s < 19310) return 'park_path';
-  if ((s >= 11355 && s < 11420) || (s >= 27765 && s <= 27820)) return 'asphalt_urban';
+  if (s >= 8711 && s < 9061) return 'asphalt_urban';
+  if (s >= 17361 && s < 18281) return 'park_path';
+  if ((s >= 10326 && s < 10391) || (s >= 26736 && s <= 26791)) return 'asphalt_urban';
   if (routeSurfaceAt(seg, s) !== seg.surface) return 'asphalt_lane';
   return roadMaterialKey(seg);
 }
@@ -175,9 +175,9 @@ export function routeMaterialAt(seg: RoadSegment, s: number): RoadMaterialKey {
 export function roadMaterialKey(seg: RoadSegment): RoadMaterialKey {
   if (seg.surface === 'fietspad') {
     // Stroomkesberg: the path left of the marked motor road is grey and unmarked.
-    if (seg.s0 < 44305 && seg.s1 > 44305) return 'asphalt_sandy';
+    if (seg.s0 < 43276 && seg.s1 > 43276) return 'asphalt_sandy';
     // The separate Eindhovensedijk path alongside the road to the A58 has grey paving.
-    return seg.s0 < 8500 && seg.s1 > 8500 ? 'fietspad_grey' : 'fietspad';
+    return seg.s0 < 7471 && seg.s1 > 7471 ? 'fietspad_grey' : 'fietspad';
   }
 
   if (seg.surface === 'klinkers') return 'klinkers';

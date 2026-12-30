@@ -371,9 +371,9 @@ export function buildOnyvaRoadsideBanners(
   const specs: RoadsideBannerSpec[] = [
     { s: collectionS + 320, side: 1, copy: { top: 'GAS EROP!', bottom: 'ONYVA' } },
     { s: startS - 180, side: 1, copy: { top: 'KOP OVER KOP!', bottom: 'ONYVA' } },
-    { s: 18500, side: -1, copy: { top: 'NIET ZEIKEN!', bottom: 'ONYVA' } },
-    { s: 40500, side: 1, copy: { top: 'IN HET WIEL!', bottom: 'ONYVA' } },
-    { s: 53500, side: -1, copy: { top: 'BIJNA BIER!', bottom: 'ONYVA' } },
+    { s: 17471, side: -1, copy: { top: 'NIET ZEIKEN!', bottom: 'ONYVA' } },
+    { s: 39471, side: 1, copy: { top: 'IN HET WIEL!', bottom: 'ONYVA' } },
+    { s: 52471, side: -1, copy: { top: 'BIJNA BIER!', bottom: 'ONYVA' } },
   ];
 
   const isOnBridgeDeck = (s: number, pad: number): boolean => {

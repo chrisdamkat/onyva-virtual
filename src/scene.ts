@@ -229,7 +229,7 @@ function buildJunctions(network: RoadNetwork, route: Route, startS: number, endS
     // Never paint give-way shark teeth or mount junction signs on elevated bridge ramps or underpass cuttings
     if (Math.abs(sample.ele - sample.ground) > 0.45) continue;
     const sides: Array<-1 | 1> = j.side === 0 ? [-1, 1] : [j.side];
-    const unmarkedTable = j.name === 'Brandsbeemdseweg' && Math.abs(j.s - 23176) < 5;
+    const unmarkedTable = j.name === 'Brandsbeemdseweg' && Math.abs(j.s - 22147) < 5;
     const span = j.kind === RoadKind.Major ? 3.2 : j.kind === RoadKind.Cycle ? 1.3 : 1.9;
     for (const side of sides) {
       if (unmarkedTable && side < 0) continue;
@@ -548,8 +548,8 @@ function buildBrabantScenery(
       });
     }
   }
-  const paardseheide = (s: number) => s >= 36630 && s < 36900;
-  const rouwven = (s: number) => s >= 53390 && s < 53565;
+  const paardseheide = (s: number) => s >= 35601 && s < 35871;
+  const rouwven = (s: number) => s >= 52361 && s < 52536;
   const gardenAt = (side: number, halfW: number) => {
     routeToWorld(sample, side * (halfW + 16), world);
     return nearBuilding(world.x, world.z, 11);
@@ -575,7 +575,7 @@ function buildBrabantScenery(
       if ((garden || biome === 'urban') && !roadSegmentAt(ROAD_PROFILE, s).curbs) {
         const offset = side * (halfW + (biome === 'farmland' ? 6 : 3.4));
         const len = garden ? 10 + gardenRand() * 5 : 8;
-        const lowGarden = s >= 15535 && s < 15625;
+        const lowGarden = s >= 14506 && s < 14596;
         const clear = [-len / 2, 0, len / 2].every(along => {
           routeToWorld(sample, offset, world);
           const x = world.x + along * Math.sin(sample.heading);
@@ -829,7 +829,7 @@ function buildBrabantScenery(
   const vergeTufts: Array<{ s: number; x: number; y: number; z: number; scale: number; yaw: number; tint: number }> = [];
   const grassRand = mulberry32(9137);
   for (let s = Math.max(startS, WARMUP_BGT_MAX_S); s <= endS; s += 2.4) {
-    if (s >= 23169 && s <= 23183) continue;
+    if (s >= 22140 && s <= 22154) continue;
     if (isOnDeck(ROUTE_STRUCTURES, s, 4)) continue;
     if (roadSegmentAt(ROAD_PROFILE, s).curbs) continue;
     sampleRoute(route, s, sample);
@@ -971,7 +971,7 @@ function buildBrabantScenery(
   const airportFencePosts: Array<{ s: number; x: number; y: number; z: number; h: number }> = [];
 
   for (let s = startS; s <= endS; s += 45) {
-    if (s >= 23169 && s <= 23184) continue;
+    if (s >= 22140 && s <= 22155) continue;
     if (isOnDeck(ROUTE_STRUCTURES, s, 4)) continue;
     const segment = roadSegmentAt(ROAD_PROFILE, s);
     if (segment.curbs || routeSurfaceAt(segment, s) === 'fietspad' || segment.width < 5 || s < 1211) continue;
@@ -1001,7 +1001,7 @@ function buildBrabantScenery(
   );
 
   // White concrete Dutch bermblokken (verge stones) along tight rural curves (matching Broekeindsedijk Street View)
-  for (const s of [23166, 23169]) {
+  for (const s of [22137, 22140]) {
     if (s < startS || s > endS) continue;
     sampleRoute(route, s, sample);
     routeToWorld(sample, smoothRoadHalfWidthAt(ROAD_PROFILE, s) + 0.42, world);
@@ -1012,7 +1012,7 @@ function buildBrabantScenery(
     if (roadSegmentAt(ROAD_PROFILE, s).curbs) continue;
     sampleRoute(route, s, sample);
     if (sample.radius > 140 || Math.abs(sample.ele - sample.ground) > 0.45) continue;
-    if (Math.abs(s - 11955) < 80 || Math.abs(s - 31105) < 80) continue;
+    if (Math.abs(s - 10926) < 80 || Math.abs(s - 30076) < 80) continue;
     const halfW = smoothRoadHalfWidthAt(ROAD_PROFILE, s);
     for (const side of [-1, 1]) {
       if (drives.overlaps(s, side, 0.5)) continue;

@@ -362,7 +362,7 @@ export function buildStructureMeshes(
 
     const depth = st.type === 'stream' || st.type === 'minor' ? 0.55 : 1.3;
     const halfW = Math.max(...[st.s0, (st.s0 + st.s1) / 2, st.s1].map(s => smoothRoadHalfWidthAt(ROAD_PROFILE, s))) + 0.18;
-    const sharedA58 = st.type === 'overroad' && st.s0 < 9920 && st.s1 > 9920;
+    const sharedA58 = st.type === 'overroad' && st.s0 < 8891 && st.s1 > 8891;
     const rightEdge = sharedA58 ? 10.9 : halfW;
     const extra = rightEdge - halfW;
     const members = memberBatch(group);
@@ -505,7 +505,7 @@ export function buildStructureMeshes(
       }
     }
 
-    // Iconic sage-green steel pony-truss sides on the Wilhelminakanaal fixed bridge (De Rijt, 11.1 km)
+    // Iconic sage-green steel pony-truss sides on the Wilhelminakanaal fixed bridge (De Rijt)
     // Sampled bay-by-bay along the route curve so the truss always hugs the bridge edge cleanly
     if (st.type === 'canal' && st.name === 'Wilhelminakanaal') {
       const spanLen = st.s1 - st.s0;

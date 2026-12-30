@@ -87,7 +87,7 @@ def main():
         return crowns
 
     boxes = []
-    for s in range(6700, int(route.length), 800):
+    for s in range(5671, int(route.length), 800):
         points = [route.interpolate(i) for i in range(s, s+801, 20)]
         x0, z0, x1, z1 = LineString(points).bounds
         boxes.append(f"{lon+(x0-25)/kx},{lat-(z1+25)/kz},{lon+(x1+25)/kx},{lat-(z0-25)/kz}")

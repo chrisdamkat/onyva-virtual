@@ -27,7 +27,7 @@ def main():
     drives = json.loads((data / "onyva27-roadside.json").read_text())["drives"]
     entrances = STRtree([Point(x, z) for x, z, _, _ in drives])
     boxes = []
-    for s in range(6600, int(route.length), 800):
+    for s in range(5571, int(route.length), 800):
         section = LineString(route.interpolate(i) for i in range(s, s+801, 20))
         if not len(entrances.query(section, "dwithin", distance=15)):
             continue

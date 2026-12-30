@@ -1224,7 +1224,7 @@ export function skipToPlayerRollout(sim: PelotonSim): void {
   }
 }
 
-/** Warp directly to just before the Main Segment Start (8.08 km) with the player's group. */
+/** Warp directly to just before the Main Segment Start with the player's group. */
 export function skipToMainSegment(sim: PelotonSim): void {
   const targetS = Math.max(sim.waypoints.collectionS + 50, sim.waypoints.startS - 100);
   const g = sim.groups[(sim.player.groupId ?? sim.playerStartGroupId) - 1];

@@ -1,4 +1,4 @@
-"""Bake high-precision 1:500 PDOK BGT geometry for the ONYVA warmup section (s = 0..6700 m).
+"""Bake high-precision 1:500 PDOK BGT geometry for the ONYVA warmup section (s = 0..5721 m).
 
 Outputs src/data/onyva27-warmup-bgt.json containing:
 - roads: exact 1:500 BGT `wegdeel` polygons (roads, square intersections, parking bays,
@@ -31,7 +31,7 @@ BGT_BASE = "https://api.pdok.nl/lv/bgt/ogc/v1/collections"
 ACTIVE_FILTER = "datetime=2026-06-01T00:00:00Z"
 EARTH_R = 6371000.0
 DEG = math.pi / 180.0
-WARMUP_MAX_S = 6750.0
+WARMUP_MAX_S = 5721.217
 CORRIDOR_M = 175.0
 COLLECTION_CORRIDOR_M = 230.0
 
